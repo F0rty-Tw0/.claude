@@ -7,7 +7,9 @@ import { after, describe, it } from 'node:test';
 
 const LOCK_SCRIPT = join(import.meta.dirname, 'cpu-lock');
 const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
-const env = { ...process.env, CPU_LOCK_FILE: join(dir, 'l.lock') };
+// CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
+const { CPU_LOCK_HELD, ...outer } = process.env;
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock') };
 const run = (...args) => spawnSync('timeout', ['1', LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const held = () => spawnSync('flock', ['-n', '-x', env.CPU_LOCK_FILE, 'true']).status !== 0;
