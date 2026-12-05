@@ -5,6 +5,8 @@
 //   2. Modify: paths that do not exist (error), Create: paths that already exist (warn)
 //   3. Run: commands naming a repo file that neither exists nor sits on a Create: / Test: line
 //   4. Modify: files at or over 85% of the size cap (default 150, doubled for spec and test files)
+//   5. Run: `cargo test` with no --test / --lib target (warn): a name filter alone still builds and
+//      starts every test binary, a full-suite run per task (2026-12-05: 79% of implementer time)
 // A path on any Create: line of the plan does not exist yet, so checks 1-3 accept it.
 // Fenced code blocks are skipped, except Run: lines. Exit 1 on any error, 2 on bad usage.
 'use strict';
@@ -20,6 +22,8 @@ const RUN_LINE = /^\s*Run:\s*`([^`]+)`/;
 const CITE = /^(.+?):(\d+)(?:-(\d+))?$/;
 const FENCE = /^\s*(`{3,}|~{3,})/;
 const TEST_NAME = /\.spec\.|\.test\.|_test\./;
+const CARGO_TEST = /\bcargo\s+test\b/;
+const CARGO_TARGET = /\s--(?:test|lib|bin|bins|doc|example|no-run)\b/;
 
 function isPath(text) {
   const isPlain = !/[\s()*<>]/.test(text) && !text.includes('://');
@@ -95,6 +99,9 @@ function sizeWarning(path, lines, cap) {
 }
 
 function lintRun(command, context, report) {
+  if (CARGO_TEST.test(command) && !CARGO_TARGET.test(command)) {
+    report('warn', 'cargo test with no --test <bin> or --lib builds and starts every test binary: name the target (the full suite runs only at the commit point)');
+  }
   for (const word of command.split(/\s+/)) {
     const token = word.replace(/^['"]|['"]$/g, '');
     if (!isRunFile(token)) continue;
