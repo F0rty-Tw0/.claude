@@ -29,6 +29,22 @@ describe('cpu-lock', () => {
     gate.kill();
   });
 
+  it('WHEN a bench waits behind a gate THEN a new gate yields to it, and a nested gate does not', async () => {
+    const gate = spawn(LOCK_SCRIPT, ['gate', 'sleep', '3'], { env });
+    await untilHeld();
+    const bench = spawn(LOCK_SCRIPT, ['bench', 'true'], { env });
+    const benchWaits = () => spawnSync('pgrep', ['-a', '-x', 'flock'], { encoding: 'utf8' }).stdout.includes(`flock -o -x ${env.CPU_LOCK_FILE}`);
+    for (let tries = 0; tries < 100 && !benchWaits(); tries++) await sleep(20);
+    assert.ok(benchWaits(), 'the bench never queued for the lock');
+    const late = run('gate', 'true');
+    assert.equal(late.status, 124);
+    assert.match(late.stderr, /a bench holds or waits for the lock; gate yields/);
+    const nested = spawnSync('timeout', ['1', LOCK_SCRIPT, 'gate', 'true'], { env: { ...env, CPU_LOCK_HELD: '1' } });
+    assert.equal(nested.status, 0);
+    gate.kill();
+    bench.kill();
+  });
+
   it('WHEN a gate command exits leaving a background child THEN the lock is free for a bench', async () => {
     // stdio ignored: an inherited pipe would make spawnSync wait for the child too.
     spawnSync(LOCK_SCRIPT, ['gate', 'bash', '-c', 'sleep 2 & true'], { env, stdio: 'ignore' });

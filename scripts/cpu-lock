@@ -19,6 +19,20 @@ esac
 command -v flock >/dev/null || { echo "cpu-lock: flock not found, running unlocked" >&2; exec "$@"; }
 
 mkdir -p "$(dirname "$LOCK")"
+# Bench priority: flock lets new shared holders in past a waiting exclusive one, so overlapping
+# gates can starve a bench forever (2026-11-17: a cqt row waited 15+ min behind another repo's mutation runs).
+# A new gate therefore yields while any bench holds or waits for the lock. A gate nested inside
+# a gate (CPU_LOCK_HELD set) skips the yield: its parent already holds the lock, so waiting would deadlock.
+if [ "$mode" = gate ] && [ -z "${CPU_LOCK_HELD:-}" ] && command -v pgrep >/dev/null; then
+  said=
+  # -x flock: only real flock processes, never a shell whose command text quotes this string.
+  # No grep -q: under pipefail an early grep exit would SIGPIPE pgrep and read as "no bench".
+  while pgrep -a -x flock | grep -F -- "flock -o -x $LOCK" >/dev/null; do
+    [ -n "$said" ] || { echo "cpu-lock: a bench holds or waits for the lock; gate yields" >&2; said=1; }
+    sleep 5
+  done
+fi
+export CPU_LOCK_HELD=1
 # Say why the call stalls instead of hanging silently behind a peer's lock.
 flock -n "$flag" "$LOCK" true || echo "cpu-lock: waiting for the $mode lock ($LOCK)" >&2
 # -o: the lock frees when CMD exits, not when a child it left running in the background does.
