@@ -20,7 +20,7 @@ Build slice N+1 while slice N's gate or CI runs. Gate and CI results arrive as b
 ## Decisions in force
 
 - **D1** Each push needs the user's approval (AskUserQuestion), asked at push time. One approval covers: `git push` of that slice, `gh pr create` for it, and `gh pr edit` of bodies (`## Stack`, `## Proof`) on PRs in the same stack. Force-push is never covered. While the question waits, building pauses; that is an allowed wait.
-- **D2** A launch that authorizes commits authorizes every commit and every `git merge` in the run, including turns re-invoked by background jobs with no user message. Every commit (task, fix, call-site repair) follows skill:meaningful-commits: one change plus its test, green before commit.
+- **D2** A launch that authorizes commits authorizes every commit and every `git merge` in the run, including turns re-invoked by background jobs with no user message. Every commit (task, fix, call-site repair) follows skill:meaningful-commits: one change plus its test, no build per commit (the task already ran its touched tests; the gate builds).
 - **D3** D2's `git merge` covers every merge in the run: a parent slice into a child slice, pushed or not (local restack, Push scan step 1), and `origin/<default>` into a slice. Pushing the merged child is a normal push (D1). Merge conflict → ping + `blockedOn: "conflict"` (User blocks).
 - **D4** Babysit ticks run in report-only mode: they never touch the working tree. The stacked loop applies and commits fixes under D2.
 - **D5** Per-slice gate before open-pr proof/review: build + full test suite + the cheap CI jobs, fresh, in the slice's worktree, as a background job.
