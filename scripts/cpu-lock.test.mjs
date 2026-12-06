@@ -16,11 +16,14 @@ const run = (...args) => call(1, ...args);
 const runOk = (...args) => call(3, ...args);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const held = () => spawnSync('flock', ['-n', '-x', env.CPU_LOCK_FILE, 'true']).status !== 0;
+const flocks = () => spawnSync('pgrep', ['-a', '-x', 'flock'], { encoding: 'utf8' }).stdout;
+// The gate's own `flock -o` must be running too: cpu-lock's brief `flock -n` probe alone can read as held.
+const gateHolds = () => flocks().includes(`flock -o -s ${env.CPU_LOCK_FILE}`) && held();
 async function untilHeld() {
-  for (let tries = 0; tries < 100 && !held(); tries++) await sleep(20);
-  assert.ok(held(), 'the gate never took the lock');
+  for (let tries = 0; tries < 100 && !gateHolds(); tries++) await sleep(20);
+  assert.ok(gateHolds(), 'the gate never took the lock');
 }
-const benchWaits = () => spawnSync('pgrep', ['-a', '-x', 'flock'], { encoding: 'utf8' }).stdout.includes(`flock -o -x ${env.CPU_LOCK_FILE}`);
+const benchWaits = () => flocks().includes(`flock -o -x ${env.CPU_LOCK_FILE}`);
 async function untilBenchWaits() {
   for (let tries = 0; tries < 100 && !benchWaits(); tries++) await sleep(20);
   assert.ok(benchWaits(), 'the bench never queued for the lock');
