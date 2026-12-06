@@ -99,10 +99,20 @@ function sizeWarning(path, lines, cap) {
   return `${path} has ${count} non-blank lines (cap ${limit}): name the split`;
 }
 
+// Each chained command (&&, ||, ;, |) on its own; within one, only cargo's own flags count:
+// those from `cargo test` up to a bare `--`, after which they go to the test binary
+// (`-- --test-threads=1`). A wrapper's `--` before cargo (`systemd-run -- cargo test`) is skipped.
+function hasUntargetedCargoTest(command) {
+  return command.split(/&&|\|\||[;|]/).some((part) => {
+    const at = part.search(CARGO_TEST);
+    if (at < 0) return false;
+    const cargoArgs = part.slice(at).split(/\s--(?:\s|$)/)[0];
+    return !CARGO_TARGET.test(cargoArgs);
+  });
+}
+
 function lintRun(command, context, report) {
-  // Only cargo's own flags count: after a bare `--` they go to the test binary (`-- --test-threads=1`).
-  const cargoArgs = command.split(/\s--(?:\s|$)/)[0];
-  if (CARGO_TEST.test(cargoArgs) && !CARGO_TARGET.test(cargoArgs)) {
+  if (hasUntargetedCargoTest(command)) {
     report('warn', 'cargo test with no --test <bin> or --lib builds and starts every test binary: name the target (the full suite runs only once, as the --no-fail-fast gate before the PR or merge)');
   }
   for (const word of command.split(/\s+/)) {
