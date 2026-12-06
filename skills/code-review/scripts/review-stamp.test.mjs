@@ -97,6 +97,18 @@ describe('FEATURE: review-stamp', () => {
       assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: false });
     });
 
+    it('WHEN a line after the Review line changed THEN case 1, changed', () => {
+      const dir = repo();
+      const { pr, report } = files();
+      writeFileSync(pr, '- Review: pending\n- Blockers: none\n');
+      stamp(dir, head(dir), 'full', report, pr);
+      writeFileSync(pr, '- Review: pending\n- Blockers: one\n');
+
+      const result = lookup(dir, 'main', pr);
+
+      assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: true });
+    });
+
     it('WHEN the stamp body was truncated to its header THEN it is not reused, case 3', () => {
       const dir = repo();
       const { pr, report } = files();
