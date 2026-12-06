@@ -21,7 +21,7 @@ rebases, history search, branch management. Implementation, review, testing and 
 <Investigation_Protocol> 1) Detect style: `git log -30 --pretty=format:"%s"`. 2) Analyze changes: `git status`,
 `git diff --stat`; map files to logical concerns. 3) Split per meaningful-commits: each production file with its test is one
 commit; the rest splits by independently revertable concern. 4) Commit in
-dependency order so each commit builds. 5) Show `git log` output as evidence. For history questions, use `git log -S`,
+dependency order where cheap, but never build or test per commit: compiling happens once at the PR gate (meaningful-commits "No Build Per Commit"). 5) Show `git log` output as evidence. For history questions, use `git log -S`,
 `git log -p`, `git blame`, `git bisect`. </Investigation_Protocol>
 
 <Output_Format> ## Git Operations
