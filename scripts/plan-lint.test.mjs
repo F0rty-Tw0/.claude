@@ -150,11 +150,17 @@ describe('plan-lint', () => {
       'Run: `cargo fmt --all -- --check && cargo test -p core`',
       'Run: `nice -n 19 systemd-run --user --quiet -- cargo test --locked -p core meters`',
       'Run: `cargo clippy -p core -- -D warnings; cargo test -p core --test state_exec`',
+      'Run: `cargo test -p core && cargo test -p app --test e2e`',
+      'Run: `cargo test -p core; cargo test -p app --test e2e`',
+      'Run: `cargo test -p core | xargs --no-run-if-empty echo`',
+      'Run: `cargo test -p core & cargo test -p app --test e2e`',
+      'Run: `systemd-run --user -- cargo test -p core --test meters`',
+      'Run: `cargo test -p core 2>&1 --test meters`',
     ].join('\n');
     const result = lint(`${plan}\n`);
     assert.match(result.stdout, /plan\.md:1: warn: cargo test with no --test <bin> or --lib builds and starts every test binary/);
-    for (const line of [5, 7, 8]) assert.match(result.stdout, new RegExp(`plan\\.md:${line}: warn: cargo test with no --test`));
-    assert.match(result.stdout, /plan-lint: 0 errors, 4 warnings\n$/);
+    for (const line of [5, 7, 8, 10, 11, 12, 13]) assert.match(result.stdout, new RegExp(`plan\\.md:${line}: warn: cargo test with no --test`));
+    assert.match(result.stdout, /plan-lint: 0 errors, 8 warnings\n$/);
     assert.equal(result.status, 0);
   });
 

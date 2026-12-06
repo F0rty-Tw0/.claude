@@ -99,11 +99,12 @@ function sizeWarning(path, lines, cap) {
   return `${path} has ${count} non-blank lines (cap ${limit}): name the split`;
 }
 
-// Each chained command (&&, ||, ;, |) on its own; within one, only cargo's own flags count:
-// those from `cargo test` up to a bare `--`, after which they go to the test binary
+// Each chained command (&&, ||, ;, |, a background &) on its own; within one, only cargo's own
+// flags count: those from `cargo test` up to a bare `--`, after which they go to the test binary
 // (`-- --test-threads=1`). A wrapper's `--` before cargo (`systemd-run -- cargo test`) is skipped.
+// Splitting on each | and & covers || and &&; the & split skips redirections (`2>&1`, `&>log`).
 function hasUntargetedCargoTest(command) {
-  return command.split(/&&|\|\||[;|]/).some((part) => {
+  return command.split(/[;|]|(?<![<>])&(?!>)/).some((part) => {
     const at = part.search(CARGO_TEST);
     if (at < 0) return false;
     const cargoArgs = part.slice(at).split(/\s--(?:\s|$)/)[0];
