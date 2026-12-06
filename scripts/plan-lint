@@ -23,7 +23,8 @@ const CITE = /^(.+?):(\d+)(?:-(\d+))?$/;
 const FENCE = /^\s*(`{3,}|~{3,})/;
 const TEST_NAME = /\.spec\.|\.test\.|_test\./;
 const CARGO_TEST = /\bcargo\s+test\b/;
-const CARGO_TARGET = /\s--(?:test|lib|bin|bins|doc|example|no-run)\b/;
+// --no-fail-fast marks the deliberate full-suite gate before the PR or merge.
+const CARGO_TARGET = /\s--(?:test|lib|bin|bins|doc|example|no-run|no-fail-fast)\b/;
 
 function isPath(text) {
   const isPlain = !/[\s()*<>]/.test(text) && !text.includes('://');
@@ -99,8 +100,10 @@ function sizeWarning(path, lines, cap) {
 }
 
 function lintRun(command, context, report) {
-  if (CARGO_TEST.test(command) && !CARGO_TARGET.test(command)) {
-    report('warn', 'cargo test with no --test <bin> or --lib builds and starts every test binary: name the target (the full suite runs only at the commit point)');
+  // Only cargo's own flags count: after a bare `--` they go to the test binary (`-- --test-threads=1`).
+  const cargoArgs = command.split(/\s--(?:\s|$)/)[0];
+  if (CARGO_TEST.test(cargoArgs) && !CARGO_TARGET.test(cargoArgs)) {
+    report('warn', 'cargo test with no --test <bin> or --lib builds and starts every test binary: name the target (the full suite runs only once, as the --no-fail-fast gate before the PR or merge)');
   }
   for (const word of command.split(/\s+/)) {
     const token = word.replace(/^['"]|['"]$/g, '');

@@ -139,16 +139,19 @@ describe('plan-lint', () => {
     assert.equal(result.status, 1);
   });
 
-  it('WHEN a cargo test Run line names no test target THEN it is a warning, and --test / --lib / --no-run are clean', () => {
+  it('WHEN a cargo test Run line names no test target THEN it is a warning, and --test / --lib / --no-run / --no-fail-fast are clean', () => {
     const plan = [
       'Run: `cargo test -p core --profile uitest builtin`',
       'Run: `cargo test -p core --test state_exec`',
       'Run: `set -o pipefail; cargo test -p core --lib docs::list 2>&1 | tail -5`',
       'Run: `cargo test -p core --no-run`',
+      'Run: `cargo test -p core -- --test-threads=1`',
+      'Run: `set -o pipefail; cargo test --workspace --no-fail-fast 2>&1 | tee gate.log`',
     ].join('\n');
     const result = lint(`${plan}\n`);
     assert.match(result.stdout, /plan\.md:1: warn: cargo test with no --test <bin> or --lib builds and starts every test binary/);
-    assert.match(result.stdout, /plan-lint: 0 errors, 1 warnings\n$/);
+    assert.match(result.stdout, /plan\.md:5: warn: cargo test with no --test/);
+    assert.match(result.stdout, /plan-lint: 0 errors, 2 warnings\n$/);
     assert.equal(result.status, 0);
   });
 
