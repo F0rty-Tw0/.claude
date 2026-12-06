@@ -31,8 +31,9 @@ Agent tool (subagent_type: "executor"):
     Once you're clear on requirements:
     1. Implement exactly what the task specifies
     2. Write tests (following TDD if task says to)
-    3. Verify implementation works (e.g. pnpm test). Run the focused test while
-       iterating and the full suite once before reporting.
+    3. Verify implementation works: run only the tests the task names, plus the
+       linter/formatter for the touched crates or packages. Never run the full
+       suite; the controller runs it once before the PR or merge.
     4. Stage the task's files by name. Commit only if the user authorized commits: [yes/no]
     5. Report back
 

@@ -5,6 +5,8 @@
 //   2. Modify: paths that do not exist (error), Create: paths that already exist (warn)
 //   3. Run: commands naming a repo file that neither exists nor sits on a Create: / Test: line
 //   4. Modify: files at or over 85% of the size cap (default 150, doubled for spec and test files)
+//   5. Run: `cargo test` with no --test / --lib target (warn): a name filter alone still builds and
+//      starts every test binary, a full-suite run per task (2026-12-05: 79% of implementer time)
 // A path on any Create: line of the plan does not exist yet, so checks 1-3 accept it.
 // Fenced code blocks are skipped, except Run: lines. Exit 1 on any error, 2 on bad usage.
 'use strict';
@@ -20,6 +22,9 @@ const RUN_LINE = /^\s*Run:\s*`([^`]+)`/;
 const CITE = /^(.+?):(\d+)(?:-(\d+))?$/;
 const FENCE = /^\s*(`{3,}|~{3,})/;
 const TEST_NAME = /\.spec\.|\.test\.|_test\./;
+const CARGO_TEST = /\bcargo\s+test\b/;
+// --no-fail-fast marks the deliberate full-suite gate before the PR or merge.
+const CARGO_TARGET = /\s--(?:test|lib|bin|bins|doc|example|no-run|no-fail-fast)\b/;
 
 function isPath(text) {
   const isPlain = !/[\s()*<>]/.test(text) && !text.includes('://');
@@ -94,7 +99,23 @@ function sizeWarning(path, lines, cap) {
   return `${path} has ${count} non-blank lines (cap ${limit}): name the split`;
 }
 
+// Each chained command (&&, ||, ;, |, a background &) on its own; within one, only cargo's own
+// flags count: those from `cargo test` up to a bare `--`, after which they go to the test binary
+// (`-- --test-threads=1`). A wrapper's `--` before cargo (`systemd-run -- cargo test`) is skipped.
+// Splitting on each | and & covers || and &&; the & split skips redirections (`2>&1`, `&>log`).
+function hasUntargetedCargoTest(command) {
+  return command.split(/[;|]|(?<![<>])&(?!>)/).some((part) => {
+    const at = part.search(CARGO_TEST);
+    if (at < 0) return false;
+    const cargoArgs = part.slice(at).split(/\s--(?:\s|$)/)[0];
+    return !CARGO_TARGET.test(cargoArgs);
+  });
+}
+
 function lintRun(command, context, report) {
+  if (hasUntargetedCargoTest(command)) {
+    report('warn', 'cargo test with no --test <bin> or --lib builds and starts every test binary: name the target (the full suite runs only once, as the --no-fail-fast gate before the PR or merge)');
+  }
   for (const word of command.split(/\s+/)) {
     const token = word.replace(/^['"]|['"]$/g, '');
     if (!isRunFile(token)) continue;
