@@ -230,3 +230,15 @@ describe('Task 3.2 PR size cap', () => {
     assert.match(t, /Size-exempt: <reason>/);
   });
 });
+
+describe('Retro A wait and gate reuse in agents', () => {
+  it('executor waits with await-exit and leaves the gate to the lane', () => {
+    const t = read('agents/executor.md');
+    for (const s of ['~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`', 'Never end your turn while the run is going',
+      '`Gate: lane`', '`Check:`', "don't run `gate` yourself"]) assert.ok(t.includes(s), s);
+  });
+  it('code-reviewer reuses gate task as the proof re-run and waits with await-exit', () => {
+    const t = read('agents/code-reviewer.md');
+    for (const s of ['`.claude/gate.json`', '`~/.claude/scripts/gate task`', 'cache hit', 'tree hash', '~/.claude/scripts/await-exit <log> 260']) assert.ok(t.includes(s), s);
+  });
+});
