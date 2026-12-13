@@ -1,0 +1,604 @@
+#!/usr/bin/env node
+// gate task|full [--base <ref>] [--status <path>] [--no-cache] [--dry-run] — run a repo's own gate tiers.
+// A repo opts in with <root>/.claude/gate.json (format: ~/.claude/scripts/gate.md). Heavy steps run under
+// `cpu-lock gate` (build slot plus shared lock), so callers never wrap gate itself in cpu-lock.
+// stdout: `▶ <name>`, `✔|✘ <name> <secs>s` per step, then one `GATE <tier> <status> …` line.
+// The task tier adds generated steps after task.steps: task.cargo (touched members plus reverse deps) and task.nx.
+// A green run is cached under a content key (tree, steps, lock files, toolchain, gate.json, this file); runs
+// sharing a key queue on `<key>.lock`, so the second reads the first one's hit. Each run appends one line to
+// GATE_RUNS_FILE (default ~/.claude/state/gate-runs.jsonl).
+// Exit 0 green, 1 red or timeout, 2 usage, 3 config error, not opted in or tool missing, 4 unstable (a step changed
+// the tree), 143 SIGTERM.
+'use strict';
+
+const { spawn, spawnSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const {
+  appendFileSync, closeSync, copyFileSync, existsSync, futimesSync, globSync, mkdirSync, openSync, readdirSync,
+  readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} = require('node:fs');
+const { constants, homedir } = require('node:os');
+const { dirname, join, matchesGlob, relative, resolve } = require('node:path');
+const { parseArgs } = require('node:util');
+
+const USAGE = 'usage: gate task|full [--base <ref>] [--status <path>] [--no-cache] [--dry-run]';
+const TIERS = ['task', 'full'];
+const CONFIG = '.claude/gate.json';
+const CPU_LOCK = join(__dirname, 'cpu-lock');
+const DEFAULT_TIMEOUT_MIN = 60;
+const KILL_GRACE_MS = 10_000;
+const CACHE_TTL_MS = 14 * 24 * 3600_000;
+const LOCK_INPUTS = ['Cargo.lock', 'pnpm-lock.yaml', 'rust-toolchain*'];
+const RUST_TOOLCHAIN = ['rustc -vV', 'cargo nextest --version'];
+const NODE_TOOLCHAIN = ['node --version', 'pnpm --version'];
+const CARGO_WIDE_FILES = ['Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', 'clippy.toml', 'rustfmt.toml'];
+const METADATA_MAX_BYTES = 512 * 1024 * 1024;
+const EXIT = { green: 0, red: 1, usage: 2, config: 3, unstable: 4, aborted: 143 };
+const OPTIONS = {
+  base: { type: 'string' },
+  status: { type: 'string' },
+  'no-cache': { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
+};
+
+function fail(code, message) {
+  process.stderr.write(`gate: ${message}\n`);
+  process.exit(code);
+}
+
+function parseCli(argv) {
+  let parsed;
+  try {
+    parsed = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true, strict: true });
+  } catch (error) {
+    process.stderr.write(`gate: ${error.message}\n${USAGE}\n`);
+    process.exit(EXIT.usage);
+  }
+  const [tier, ...rest] = parsed.positionals;
+  const isUsable = TIERS.includes(tier) && rest.length === 0;
+  if (!isUsable) {
+    process.stderr.write(`${USAGE}\n`);
+    process.exit(EXIT.usage);
+  }
+
+  return { tier, options: parsed.values };
+}
+
+// Trimmed stdout, or null when git fails.
+function git(cwd, args) {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
+
+  return result.status === 0 ? result.stdout.trim() : null;
+}
+
+function gitNames(root, args) {
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  if (result.status !== 0) fail(EXIT.config, `git ${args.join(' ')} failed: ${result.stderr.trim()}`);
+
+  return result.stdout.split('\0').filter(Boolean);
+}
+
+function readConfig(root) {
+  const path = join(root, CONFIG);
+  if (!existsSync(path)) fail(EXIT.config, `no ${CONFIG} in ${root}; see ~/.claude/scripts/gate.md`);
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    return fail(EXIT.config, `${CONFIG} is not valid JSON: ${error.message}`);
+  }
+}
+
+function validateSteps(steps, tier) {
+  steps.forEach((step, index) => {
+    const where = `${tier}.steps[${index}]`;
+    const isObject = step !== null && typeof step === 'object';
+    if (!isObject) fail(EXIT.config, `${where} in ${CONFIG} is not an object`);
+    if (typeof step.name !== 'string' || !step.name) fail(EXIT.config, `${where} in ${CONFIG} has no "name"`);
+    if (typeof step.run !== 'string' || !step.run) fail(EXIT.config, `${where} in ${CONFIG} has no "run"`);
+    const isGlobList = step.when === undefined || Array.isArray(step.when);
+    if (!isGlobList) fail(EXIT.config, `${where}.when in ${CONFIG} must be a list of globs`);
+  });
+}
+
+function loadConfig(root, tier) {
+  const config = readConfig(root);
+  const isObject = config !== null && typeof config === 'object' && !Array.isArray(config);
+  if (!isObject) fail(EXIT.config, `${CONFIG} is not a JSON object`);
+  const version = JSON.stringify(config.version);
+  if (config.version !== 1) fail(EXIT.config, `"version" in ${CONFIG} must be 1, got ${version}`);
+  const section = config[tier];
+  if (!section) fail(EXIT.config, `no "${tier}" tier in ${CONFIG}`);
+  const hasSteps = Array.isArray(section.steps) && section.steps.length > 0;
+  const hasGenerator = tier === 'task' && Boolean(section.cargo || section.nx);
+  if (!hasSteps && !hasGenerator) fail(EXIT.config, `"${tier}" tier in ${CONFIG} has no steps or generators`);
+  validateSteps(section.steps ?? [], tier);
+  for (const field of ['setup', 'cacheInputs', 'toolchain']) {
+    const isList = config[field] === undefined || Array.isArray(config[field]);
+    if (!isList) fail(EXIT.config, `"${field}" in ${CONFIG} must be a list`);
+  }
+  if (tier === 'task' && section.nx) validateNx(root, section.nx);
+  if (tier === 'task' && section.cargo) validateCargo(root, section.cargo, { ...process.env, ...config.env });
+
+  return config;
+}
+
+const isStringList = (value) => Array.isArray(value) && value.every((item) => typeof item === 'string');
+
+function validateNx(root, nx) {
+  if (!existsSync(join(root, 'nx.json'))) fail(EXIT.config, `task.nx in ${CONFIG} needs nx.json in ${root}`);
+  const hasTargets = isStringList(nx.targets) && nx.targets.length > 0;
+  if (!hasTargets) fail(EXIT.config, `task.nx.targets in ${CONFIG} must be a non-empty list of target names`);
+}
+
+function validateCargo(root, cargo, env) {
+  if (!existsSync(join(root, 'Cargo.toml'))) fail(EXIT.config, `task.cargo in ${CONFIG} needs Cargo.toml in ${root}`);
+  if (!isStringList(cargo.clippyArgs ?? [])) fail(EXIT.config, `task.cargo.clippyArgs in ${CONFIG} must be a list`);
+  const isGroup = (group) => isStringList(group?.packages) && isStringList(group.nextestArgs ?? []);
+  const groups = cargo.groups ?? [];
+  const isGroupList = Array.isArray(groups) && groups.every(isGroup);
+  if (!isGroupList) fail(EXIT.config, `task.cargo.groups in ${CONFIG} must be a list of {packages, env, nextestArgs}`);
+  const nextest = spawnSync('cargo', ['nextest', '--version'], { cwd: root, env, encoding: 'utf8' });
+  const hint = 'install it with `cargo install cargo-nextest --locked`';
+  if (nextest.status !== 0) fail(EXIT.config, `task.cargo in ${CONFIG} needs cargo nextest, which failed; ${hint}`);
+}
+
+function resolveBase(root, ref) {
+  const mergeBase = git(root, ['merge-base', ref, 'HEAD']);
+  if (!mergeBase) fail(EXIT.config, `base ${ref} not found`);
+
+  return mergeBase;
+}
+
+function touchedFiles(root, mergeBase) {
+  const committed = gitNames(root, ['diff', '-z', '--name-only', `${mergeBase}...HEAD`]);
+  const uncommitted = gitNames(root, ['diff', '-z', '--name-only', 'HEAD']);
+  const untracked = gitNames(root, ['ls-files', '-z', '--others', '--exclude-standard']);
+  const unique = new Set([...committed, ...uncommitted, ...untracked]);
+
+  return [...unique].sort();
+}
+
+const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
+const matchesAny = (file, globs) => globs.some((glob) => matchesGlob(file, glob));
+
+// {files}: touched files still on disk that match the step's `when` (all of them without one).
+function expandRun(step, context) {
+  const globs = step.when ?? [];
+  const onDisk = context.touched.filter((file) => existsSync(join(context.root, file)));
+  const files = globs.length > 0 ? onDisk.filter((file) => matchesAny(file, globs)) : onDisk;
+  const fileList = files.map(quote).join(' ');
+
+  return step.run.replaceAll('{base}', context.mergeBase).replaceAll('{files}', fileList);
+}
+
+function toStep(step, context) {
+  const run = expandRun(step, context);
+  const heavy = step.heavy !== false;
+  const timeoutMin = step.timeoutMin ?? DEFAULT_TIMEOUT_MIN;
+
+  return { name: step.name, run, heavy, env: step.env ?? {}, timeoutMin };
+}
+
+function selectSteps(config, tier, context) {
+  const declared = config[tier].steps ?? [];
+  const isTask = tier === 'task';
+  const wanted = (step) => !isTask || !step.when || context.touched.some((file) => matchesAny(file, step.when));
+  const kept = declared.filter(wanted).map((step) => toStep(step, context));
+  const { cargo, nx } = config[tier];
+  const cargoGenerated = isTask && cargo ? cargoSteps(context.root, context.touched, config) : [];
+  const nxGenerated = isTask && nx ? nxSteps(context.touched, nx) : [];
+
+  return [...kept, ...cargoGenerated, ...nxGenerated];
+}
+
+function generatedStep(name, words, packages, env = {}) {
+  const step = { name, run: words.join(' '), heavy: true, env, timeoutMin: DEFAULT_TIMEOUT_MIN };
+
+  return { ...step, packages };
+}
+
+function cargoMetadata(root, args, env) {
+  const full = ['metadata', '--format-version', '1', ...args];
+  const result = spawnSync('cargo', full, { cwd: root, env, encoding: 'utf8', maxBuffer: METADATA_MAX_BYTES });
+  if (result.status !== 0) fail(EXIT.config, `cargo ${full.join(' ')} failed: ${result.stderr.trim()}`);
+
+  return JSON.parse(result.stdout);
+}
+
+// Workspace members: id, name, directory relative to the workspace root ('' for a root package), doctest flag.
+function cargoMembers(root, env) {
+  const metadata = cargoMetadata(root, ['--no-deps'], env);
+  const toMember = (pkg) => {
+    const dir = relative(metadata.workspace_root, dirname(pkg.manifest_path));
+    const doctest = pkg.targets.some((target) => target.doctest);
+
+    return { id: pkg.id, name: pkg.name, dir, doctest };
+  };
+
+  return metadata.packages.map(toMember);
+}
+
+// The member whose directory is the longest prefix of the file, or undefined.
+function ownerOf(file, members) {
+  const owns = (member) => member.dir === '' || file.startsWith(`${member.dir}/`);
+  const owners = members.filter(owns).sort((left, right) => right.dir.length - left.dir.length);
+
+  return owners[0];
+}
+
+// The ids plus every workspace member that depends on one of them, directly or not, by any dep kind.
+function withReverseDeps(root, env, ids, members) {
+  const memberIds = new Set(members.map((member) => member.id));
+  const nodes = cargoMetadata(root, [], env).resolve?.nodes ?? [];
+  const dependents = new Map();
+  for (const node of nodes.filter((one) => memberIds.has(one.id))) {
+    const memberDeps = node.deps.filter((dep) => memberIds.has(dep.pkg));
+    for (const dep of memberDeps) dependents.set(dep.pkg, [...(dependents.get(dep.pkg) ?? []), node.id]);
+  }
+  const closed = new Set(ids);
+  const queue = [...ids];
+  while (queue.length > 0) {
+    const next = (dependents.get(queue.shift()) ?? []).filter((id) => !closed.has(id));
+    for (const id of next) closed.add(id);
+    queue.push(...next);
+  }
+
+  return closed;
+}
+
+// Members a change touches, sorted by name: a workspace-wide file selects all, else owners plus reverse deps.
+function selectedPackages(root, touched, env) {
+  if (touched.length === 0) return [];
+  const members = cargoMembers(root, env).sort((left, right) => left.name.localeCompare(right.name));
+  if (touched.some((file) => matchesAny(file, CARGO_WIDE_FILES))) return members;
+  const owners = touched.map((file) => ownerOf(file, members)).filter(Boolean);
+  if (owners.length === 0) return [];
+  const ids = withReverseDeps(root, env, owners.map((owner) => owner.id), members);
+
+  return members.filter((member) => ids.has(member.id));
+}
+
+const packageArgs = (names) => names.flatMap((name) => ['-p', name]);
+
+// clippy, then nextest for packages outside any group, one nextest per group, then doctests.
+function cargoSteps(root, touched, config) {
+  const cargo = config.task.cargo;
+  const packages = selectedPackages(root, touched, { ...process.env, ...config.env });
+  if (packages.length === 0) return [];
+  const names = packages.map((pkg) => pkg.name);
+  const profile = cargo.profile ? ['--cargo-profile', cargo.profile] : [];
+  const nextest = (selected, extra = []) => {
+    const words = ['cargo nextest run', ...packageArgs(selected), '--no-fail-fast', ...profile, ...extra];
+
+    return words;
+  };
+  const groups = cargo.groups ?? [];
+  const grouped = new Set(groups.flatMap((group) => group.packages));
+  const ungrouped = names.filter((name) => !grouped.has(name));
+  const steps = [generatedStep('clippy', ['cargo clippy', ...packageArgs(names), ...(cargo.clippyArgs ?? [])], names)];
+  if (ungrouped.length > 0) steps.push(generatedStep('nextest', nextest(ungrouped), ungrouped));
+  for (const group of groups) {
+    const selected = names.filter((name) => group.packages.includes(name));
+    const words = nextest(selected, group.nextestArgs);
+    if (selected.length > 0) steps.push(generatedStep(`nextest ${group.packages[0]}`, words, selected, group.env));
+  }
+  const documented = packages.filter((pkg) => pkg.doctest).map((pkg) => pkg.name);
+  const hasDoctests = cargo.doctests === true && documented.length > 0;
+  if (hasDoctests) steps.push(generatedStep('doctest', ['cargo test --doc', ...packageArgs(documented)], documented));
+
+  return steps;
+}
+
+// One `nx affected` over the touched files; nx maps them to projects itself.
+function nxSteps(touched, nx) {
+  if (touched.length === 0) return [];
+  const files = `--files=${quote(touched.join(','))}`;
+  const words = ['pnpm exec nx affected -t', ...nx.targets, files, '--parallel=${BUILD_JOBS:-4}'];
+
+  return [generatedStep('nx affected', words, [])];
+}
+
+function setupSteps(config) {
+  const commands = config.setup ?? [];
+  const toSetup = (command) => {
+    const step = { name: `setup: ${command}`, run: command, heavy: false, env: {} };
+
+    return { ...step, timeoutMin: DEFAULT_TIMEOUT_MIN };
+  };
+
+  return commands.map(toSetup);
+}
+
+function commandOf(step) {
+  const shell = ['bash', '-c', step.run];
+
+  return step.heavy ? [CPU_LOCK, 'gate', ...shell] : shell;
+}
+
+function printDryRun(steps) {
+  for (const step of steps) {
+    const [file, ...args] = commandOf(step);
+    const shown = [file, ...args.slice(0, -1), quote(args.at(-1))].join(' ');
+    process.stdout.write(`DRY ${step.name}: ${shown}\n`);
+  }
+}
+
+function killGroup(pid, signal) {
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    if (error.code !== 'ESRCH') throw error;
+  }
+}
+
+// Stops the running step's group: TERM now, KILL after the grace period if it is still alive.
+function stopStep(running) {
+  killGroup(running.pid, 'SIGTERM');
+  running.killTimer = setTimeout(() => killGroup(running.pid, 'SIGKILL'), KILL_GRACE_MS);
+}
+
+function stepStatus(code, running) {
+  if (running.aborted) return 'aborted';
+  if (running.timedOut) return 'timeout';
+
+  return code === 0 ? 'green' : 'red';
+}
+
+function runStep(step, context) {
+  const [file, ...args] = commandOf(step);
+  appendFileSync(context.logFd, `\n==> ${step.name}: ${file} ${args.join(' ')}\n`);
+  const env = { ...process.env, ...context.config.env, ...step.env };
+  const stdio = ['ignore', context.logFd, context.logFd];
+  const child = spawn(file, args, { cwd: context.root, env, stdio, detached: true });
+  const running = { pid: child.pid, aborted: false, timedOut: false, killTimer: null };
+  context.running = running;
+  const onTimeout = () => { running.timedOut = true; stopStep(running); };
+  const timeoutTimer = setTimeout(onTimeout, step.timeoutMin * 60_000);
+  const started = Date.now();
+
+  return new Promise((done) => {
+    const settle = (code, signal) => {
+      clearTimeout(timeoutTimer);
+      clearTimeout(running.killTimer);
+      if (running.aborted || running.timedOut) killGroup(running.pid, 'SIGKILL');
+      context.running = null;
+      const signalCode = 128 + (constants.signals[signal] ?? 0);
+      const exit = code ?? signalCode;
+      const secs = Math.round((Date.now() - started) / 1000);
+      done({ name: step.name, cmd: step.run, exit, secs, status: stepStatus(code, running) });
+    };
+    child.on('error', () => settle(127, null));
+    child.on('exit', settle);
+  });
+}
+
+async function runSteps(steps, context) {
+  const results = [];
+  for (const step of steps) {
+    if (context.aborted) break;
+    process.stdout.write(`▶ ${step.name}\n`);
+    const result = await runStep(step, context);
+    const mark = result.status === 'green' ? '✔' : '✘';
+    process.stdout.write(`${mark} ${step.name} ${result.secs}s\n`);
+    results.push(result);
+  }
+
+  return results;
+}
+
+function writeStatus(path, data) {
+  mkdirSync(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`);
+  renameSync(temporary, path);
+}
+
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+const fileHash = (path) => sha256(readFileSync(path));
+const elapsedSecs = (from, to) => Math.round((to - from) / 1000);
+
+// Work-tree snapshot: a copy of the index plus every tracked and untracked, non-ignored file, written as a tree.
+function treeHash(root) {
+  const index = resolve(root, git(root, ['rev-parse', '--git-path', 'index']));
+  const scratchIndex = `${index}.gate-${process.pid}`;
+  if (existsSync(index)) copyFileSync(index, scratchIndex);
+  const env = { ...process.env, GIT_INDEX_FILE: scratchIndex };
+  const added = spawnSync('git', ['add', '-A'], { cwd: root, env, encoding: 'utf8' });
+  const written = added.status === 0 ? spawnSync('git', ['write-tree'], { cwd: root, env, encoding: 'utf8' }) : added;
+  rmSync(scratchIndex, { force: true });
+  if (written.status !== 0) fail(EXIT.config, `could not hash the work tree: ${written.stderr.trim()}`);
+
+  return written.stdout.trim();
+}
+
+// Lock files, rust-toolchain* and cacheInputs matches: [path, sha256] pairs, sorted by path.
+function inputHashes(root, config) {
+  const patterns = [...LOCK_INPUTS, ...(config.cacheInputs ?? [])];
+  const matches = [...new Set(globSync(patterns, { cwd: root }))].sort();
+  const isFile = (file) => statSync(join(root, file), { throwIfNoEntry: false })?.isFile() ?? false;
+
+  return matches.filter(isFile).map((file) => [file, fileHash(join(root, file))]);
+}
+
+function toolchainOutputs(root, config) {
+  const rust = existsSync(join(root, 'Cargo.toml')) ? RUST_TOOLCHAIN : [];
+  const node = existsSync(join(root, 'package.json')) ? NODE_TOOLCHAIN : [];
+  const env = { ...process.env, ...config.env };
+  const outputOf = (command) => {
+    const result = spawnSync('bash', ['-c', command], { cwd: root, env, encoding: 'utf8' });
+
+    return [command, result.status, result.stdout];
+  };
+
+  return [...rust, ...node, ...(config.toolchain ?? [])].map(outputOf);
+}
+
+function keyParts(context) {
+  const { root, tier, tree, mergeBase, config } = context;
+  const stepPart = (step) => [step.name, commandOf(step), { ...config.env, ...step.env }, step.packages ?? []];
+  const steps = [...context.setup, ...context.steps].map(stepPart);
+  const inputs = inputHashes(root, config);
+  const toolchain = toolchainOutputs(root, config);
+
+  return [tier, tree, mergeBase, steps, inputs, toolchain, fileHash(join(root, CONFIG)), fileHash(__filename)];
+}
+
+const cacheKey = (parts) => sha256(JSON.stringify(parts));
+
+// Cache dir, with entries untouched for 14 days removed.
+function openCacheDir() {
+  const cacheDir = process.env.GATE_CACHE_DIR || join(homedir(), '.cache', 'gate-cache');
+  mkdirSync(cacheDir, { recursive: true });
+  const cutoff = Date.now() - CACHE_TTL_MS;
+  for (const entry of readdirSync(cacheDir)) {
+    const path = join(cacheDir, entry);
+    const stats = statSync(path, { throwIfNoEntry: false });
+    if (stats && stats.mtimeMs < cutoff) rmSync(path, { recursive: true, force: true });
+  }
+
+  return cacheDir;
+}
+
+// Resolves once the exclusive lock is held. flock locks the open file description gate shares with it, so
+// the lock outlives flock and lasts until gate exits. Async, so SIGTERM while waiting still reaches onSigterm.
+function withKeyLock(path, context) {
+  const fd = openSync(path, 'a');
+  const now = new Date();
+  futimesSync(fd, now, now);
+
+  return new Promise((done) => {
+    const waiter = spawn('flock', ['-x', '3'], { stdio: ['ignore', 'ignore', 'inherit', fd] });
+    context.waiter = waiter;
+    let isSettled = false;
+    const settle = (warning) => {
+      if (isSettled) return;
+      isSettled = true;
+      context.waiter = null;
+      if (warning && !context.aborted) process.stderr.write(`gate: ${warning}; running unlocked\n`);
+      done();
+    };
+    waiter.on('error', (error) => settle(error.code === 'ENOENT' ? 'flock not on PATH' : error.message));
+    waiter.on('exit', (code) => settle(code === 0 ? null : `flock exited ${code}`));
+  });
+}
+
+function appendRun(row) {
+  const path = process.env.GATE_RUNS_FILE || join(homedir(), '.claude', 'state', 'gate-runs.jsonl');
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${JSON.stringify(row)}\n`);
+  } catch (error) {
+    process.stderr.write(`gate: run log ${path} not written: ${error.message}\n`);
+  }
+}
+
+function runRow(context, end, exit, cached) {
+  const { root: repo, tier, log } = context;
+  const row = { start: context.startedAt.toISOString(), end: end.toISOString(), repo, tier, exit, cached, log };
+
+  return row;
+}
+
+function statusLine(report, secs, statusPath) {
+  const failedNames = report.steps.filter((step) => step.status !== 'green').map((step) => step.name);
+  const failed = failedNames.length > 0 ? failedNames.join(',') : '-';
+  const hashes = `key=${report.key.slice(0, 12)} tree=${report.tree.slice(0, 12)}`;
+  const counts = `steps=${report.steps.length} failed=${failed} cached=${report.cached ? 'yes' : 'no'} secs=${secs}`;
+
+  return `GATE ${report.tier} ${report.status} ${hashes} ${counts} log=${report.log} json=${statusPath}\n`;
+}
+
+function runStatus(results, context) {
+  if (context.aborted) return 'aborted';
+  if (context.treeAfter !== context.tree) return 'unstable';
+  const allGreen = results.every((result) => result.status === 'green');
+
+  return allGreen ? 'green' : 'red';
+}
+
+function finish(results, context) {
+  const status = runStatus(results, context);
+  const finishedAt = new Date();
+  const { tier, key, tree, mergeBase: base, head, log, statusPath } = context;
+  const startedAt = context.startedAt.toISOString();
+  const report = {
+    version: 1, tier, status, key, tree, base, head, cached: false,
+    startedAt, finishedAt: finishedAt.toISOString(), log, steps: results,
+  };
+  writeStatus(statusPath, report);
+  if (status === 'green') writeStatus(join(context.cacheDir, `${key}.json`), report);
+  if (context.logFd !== null) closeSync(context.logFd);
+  appendRun(runRow(context, finishedAt, EXIT[status], false));
+  process.stdout.write(statusLine(report, elapsedSecs(context.startedAt, finishedAt), statusPath));
+  process.exit(EXIT[status]);
+}
+
+// A stored green report for this key, or null (absent, unreadable or corrupt → miss).
+function readStored(context) {
+  try {
+    return JSON.parse(readFileSync(join(context.cacheDir, `${context.key}.json`), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function replayHit(stored, context) {
+  const report = { ...stored, cached: true };
+  writeStatus(context.statusPath, report);
+  appendRun(runRow(context, context.startedAt, EXIT.green, true));
+  process.stdout.write(statusLine(report, elapsedSecs(context.startedAt, new Date()), context.statusPath));
+  process.exit(EXIT.green);
+}
+
+// SIGTERM: stop the lock wait or the running step's group; run() then reaches finish(), which writes `aborted`.
+function onSigterm(context) {
+  context.aborted = true;
+  if (context.waiter) context.waiter.kill('SIGTERM');
+  if (!context.running) return;
+  context.running.aborted = true;
+  stopStep(context.running);
+}
+
+async function run(context) {
+  await withKeyLock(join(context.cacheDir, `${context.key}.lock`), context);
+  if (context.aborted) return finish([], context);
+  const stored = context.noCache ? null : readStored(context);
+  if (stored) return replayHit(stored, context);
+  context.logFd = openSync(context.log, 'w');
+  const setupResults = await runSteps(context.setup, context);
+  const setupGreen = setupResults.every((result) => result.status === 'green');
+  const stepResults = setupGreen ? await runSteps(context.steps, context) : [];
+  context.treeAfter = context.aborted ? context.tree : treeHash(context.root);
+
+  return finish([...setupResults, ...stepResults], context);
+}
+
+function main() {
+  const { tier, options } = parseCli(process.argv.slice(2));
+  const root = git(process.cwd(), ['rev-parse', '--show-toplevel']);
+  if (!root) fail(EXIT.config, 'not a git repository');
+  const isDryRun = Boolean(options['dry-run']);
+  const gitDir = git(root, ['rev-parse', '--absolute-git-dir']);
+  const statusPath = options.status ? resolve(options.status) : join(gitDir, 'gate', `${tier}-last.json`);
+  if (!isDryRun) rmSync(statusPath, { force: true });
+  const config = loadConfig(root, tier);
+  const mergeBase = resolveBase(root, options.base ?? config.base ?? 'origin/HEAD');
+  const touched = tier === 'task' ? touchedFiles(root, mergeBase) : [];
+  const selection = { root, mergeBase, touched };
+  const setup = setupSteps(config);
+  const steps = selectSteps(config, tier, selection);
+  if (isDryRun) return printDryRun([...setup, ...steps]);
+  const state = { startedAt: new Date(), aborted: false, running: null, waiter: null, logFd: null };
+  const head = git(root, ['rev-parse', 'HEAD']);
+  const noCache = Boolean(options['no-cache']);
+  const context = { ...selection, ...state, tier, config, head, statusPath, setup, steps, noCache };
+  process.on('SIGTERM', () => onSigterm(context));
+  context.cacheDir = openCacheDir();
+  context.tree = treeHash(root);
+  context.key = cacheKey(keyParts(context));
+  context.log = join(context.cacheDir, `${context.key}.log`);
+
+  return run(context);
+}
+
+main();
