@@ -7,7 +7,7 @@ It keeps history clean, reviewable, and easy to revert.
 
 - Enforces `production file + test file` commit units
 - Prevents unrelated changes from leaking into commits
-- Promotes frequent verification before each commit
+- No build or test run per commit: the task runs its own tests, the PR gate builds and runs the full suite
 
 ---
 
