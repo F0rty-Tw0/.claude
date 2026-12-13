@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 // merge-batch [--target <b>] [--mode local|pr] [--remote origin] [--no-bisect] [--status <path>] <branch>@<sha>[#<pr>] …
+// merge-batch --stale [--hours 48]
 // Merges approved branches, in the given order, in a script-owned integration worktree
-// (<main root>/.claude/worktrees/merge-batch), runs one `gate full` on the result and publishes it to the target.
+// (<main root>/.claude/worktrees/merge-batch), runs one `gate full` on the result and publishes it to the target
+// (local: ff-only or compare-and-swap; pr: `gh pr merge --match-head-commit` per item, never a push).
+// A red batch is bisected: the base is gated, then the smallest red prefix names a culprit, and the rest is rebuilt
+// and gated again, up to 2 culprits. Every probe tree is a gate cache key, so no tree is gated twice.
 // Destructive git commands (checkout --force, clean -ffd, merge --abort) run only inside that worktree.
+// --stale prints [{branch, oldestAt, ageH}] for local branches whose oldest unmerged commit is over N hours old.
 // The last stdout line is `MERGE-BATCH <status> merged=<n>/<m> rejected=<branch:reason,…|-> head=<12> verified=… json=…`.
 // Exit 0 merged, 1 partial or nothing, 2 usage, 3 precondition or gate error, 5 base-red, 6 publish-blocked or
 // publish-partial, 7 red. MERGE_BATCH_PRE_PUBLISH (tests only) is run with bash in the main root before publishing.
@@ -15,20 +20,25 @@ const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 
 const USAGE = 'usage: merge-batch [--target <b>] [--mode local|pr] [--remote origin] [--no-bisect] [--status <path>] '
-  + '<branch>@<sha>[#<pr>] ...';
+  + '<branch>@<sha>[#<pr>] ...\n       merge-batch --stale [--hours 48] [--target <b>] [--mode local|pr] [--remote origin]';
 const ITEM = /^([^@#\s]+)@([0-9a-f]{7,40})(?:#(\d+))?$/;
 const CONFIG = '.claude/gate.json';
 const GATE = join(__dirname, 'gate');
 const WORKTREES = '.claude/worktrees';
 const MODES = ['local', 'pr'];
 const REJECTED = ['moved', 'conflict', 'culprit', 'depends'];
-const EXIT = { merged: 0, partial: 1, nothing: 1, error: 3, 'base-red': 5, 'publish-blocked': 6, red: 7 };
+const EXIT = {
+  merged: 0, partial: 1, nothing: 1, error: 3, 'base-red': 5, 'publish-blocked': 6, 'publish-partial': 6, red: 7,
+};
+const MAX_CULPRITS = 2;
 const OPTIONS = {
   target: { type: 'string' },
   mode: { type: 'string' },
   remote: { type: 'string' },
   'no-bisect': { type: 'boolean' },
   status: { type: 'string' },
+  stale: { type: 'boolean' },
+  hours: { type: 'string' },
 };
 
 // The run's status JSON, once the CLI parsed; fail() and finish() write it.
@@ -52,6 +62,15 @@ function parseItems(positionals) {
   return positionals.map(toItem);
 }
 
+function parseStale(values, positionals) {
+  if (positionals.length > 0) usage('--stale takes no items');
+  const hours = Number(values.hours ?? 48);
+  const isHours = values.hours !== '' && Number.isFinite(hours) && hours >= 0;
+  if (!isHours) usage(`--hours must be a number >= 0, got ${values.hours}`);
+
+  return { options: { ...values, hours }, items: [] };
+}
+
 function parseCli(argv) {
   let parsed;
   try {
@@ -60,9 +79,11 @@ function parseCli(argv) {
     return usage(error.message);
   }
   const { values, positionals } = parsed;
-  if (positionals.length === 0) usage();
   const isKnownMode = values.mode === undefined || MODES.includes(values.mode);
   if (!isKnownMode) usage(`--mode must be local or pr, got ${values.mode}`);
+  if (values.stale) return parseStale(values, positionals);
+  if (values.hours !== undefined) usage('--hours needs --stale');
+  if (positionals.length === 0) usage();
   const items = parseItems(positionals);
   const lacksPr = values.mode === 'pr' && items.some((item) => item.pr === null);
   if (lacksPr) usage('--mode pr needs <branch>@<sha>#<pr> for every item');
@@ -152,7 +173,6 @@ function loadRepo(options) {
   if (!target) fail(`no target: pass --target or set "merge.target" in ${CONFIG}`);
   const mode = options.mode ?? merge.mode ?? 'local';
   if (!MODES.includes(mode)) fail(`"merge.mode" in ${CONFIG} must be local or pr, got ${mode}`);
-  if (mode === 'pr') fail('--mode pr is not supported yet');
   const commonDir = git(toplevel, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   const root = dirname(commonDir);
   const repo = { toplevel, root, commonDir, target, mode, remote: options.remote ?? 'origin' };
@@ -200,7 +220,12 @@ function prepareWorktree(repo, base) {
   const wt = repo.wt;
   if (!existsSync(join(wt, '.git'))) mustGit(repo.root, ['worktree', 'add', '-q', '--detach', wt, base]);
   if (commitOf(wt, 'MERGE_HEAD')) gitRun(wt, ['merge', '--abort']);
-  mustGit(wt, ['checkout', '-q', '--detach', '--force', base]);
+  resetTo(wt, base);
+}
+
+// Clean checkout of commit in the integration worktree; ignored build output stays warm.
+function resetTo(wt, commit) {
+  mustGit(wt, ['checkout', '-q', '--detach', '--force', commit]);
   mustGit(wt, ['clean', '-ffdq']);
 }
 
@@ -248,6 +273,72 @@ function runGate(wt, statusDir, name) {
   return { code: result.status ?? 128, gateJson, log };
 }
 
+const isBatched = (item) => item.status === 'batched';
+
+// Gates the worktree HEAD; red is a result, any other non-zero exit stops the run with exit 3.
+function gateHead(wt, name) {
+  const gate = runGate(wt, dirname(report.statusPath), name);
+  const isError = gate.code !== 0 && gate.code !== 1;
+  if (isError) fail(`gate exited ${gate.code}; see ${gate.log}`);
+
+  return { ...gate, isRed: gate.code === 1 };
+}
+
+// Gates the merged batch; every batched item points at its log.
+function gateBatch(wt, items) {
+  const gate = gateHead(wt, 'batch.json');
+  report.gateJson = gate.gateJson;
+  for (const item of items.filter(isBatched)) item.log = gate.log;
+
+  return gate;
+}
+
+// Binary search over prefix[] (1-based k = prefix[k - 1]): k = lo is green, k = hi is red.
+// Returns the smallest red k and the log of the gate that found it red.
+function smallestRedPrefix(wt, prefix, batchLog) {
+  let lo = 0;
+  let hi = prefix.length;
+  let log = batchLog;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    resetTo(wt, prefix[mid - 1]);
+    const probe = gateHead(wt, `probe-${mid}.json`);
+    if (probe.isRed) [hi, log] = [mid, probe.log];
+    else lo = mid;
+  }
+
+  return { hi, log };
+}
+
+// Merges the still-open items onto the base again; a new conflict rejects as usual. Returns the new prefix[].
+function rebuild(wt, base, items) {
+  for (const item of items.filter(isBatched)) item.status = 'pending';
+  resetTo(wt, base);
+  const prefix = mergeItems(wt, items);
+  report.head = prefix.at(-1) ?? base;
+
+  return prefix;
+}
+
+// Red batch: gate the base, then reject the culprit of the smallest red prefix and gate the rebuilt rest, up to
+// MAX_CULPRITS. Returns once the batch is green; base-red, red and nothing-left finish the run.
+function bisect(wt, base, items, batchPrefix, batchGate) {
+  resetTo(wt, base);
+  if (gateHead(wt, 'probe-base.json').isRed) return finish('base-red', 'unmerged');
+  let [prefix, gate] = [batchPrefix, batchGate];
+  for (let culprits = 1; ; culprits += 1) {
+    const { hi, log } = smallestRedPrefix(wt, prefix, gate.log);
+    const culprit = items.filter(isBatched)[hi - 1];
+    Object.assign(culprit, { status: 'culprit', reason: 'culprit', log });
+    rejectDependents(wt, items, items.indexOf(culprit));
+    prefix = rebuild(wt, base, items);
+    if (prefix.length === 0) return finish('nothing', 'unmerged');
+    gate = gateBatch(wt, items);
+    if (!gate.isRed) return gate;
+    if (culprits === MAX_CULPRITS) return finish('red', 'unmerged');
+  }
+}
+
 const shellWord = (text) => (/^[\w@%+=:,./-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
 
 // The work tree that has refs/heads/<target> checked out, or null.
@@ -283,6 +374,60 @@ function publishLocal(repo, head, base) {
   return isForwarded ? null : { why: `${target} moved since ${base.slice(0, 12)}; ff-only refused`, command };
 }
 
+function finishPublished(items) {
+  const isPartial = items.some((item) => REJECTED.includes(item.status));
+
+  return finish(isPartial ? 'partial' : 'merged', 'merged');
+}
+
+// gh refused item: it and every later batched item stay queued; gh's first stderr line is the reason.
+function refuse(item, result) {
+  const stderr = result.stderr ?? '';
+  process.stderr.write(stderr);
+  item.reason = stderr.trim().split('\n')[0] || (result.error?.message ?? `gh exited ${result.status}`);
+
+  return finish('publish-partial', 'queued');
+}
+
+// gh merges each batched item in order, pinned to its sha; merge-batch never pushes or updates a branch.
+// All accepted → verified says whether <remote>/<target> now holds the gated tree.
+function publishPr(repo, items) {
+  for (const item of items.filter(isBatched)) {
+    const args = ['pr', 'merge', String(item.pr), '--merge', '--match-head-commit', item.sha];
+    const result = spawnSync('gh', args, { cwd: repo.root, encoding: 'utf8' });
+    if (result.status !== 0) return refuse(item, result);
+    item.status = 'merged';
+  }
+  mustGit(repo.root, ['fetch', '-q', repo.remote]);
+  const published = git(repo.root, ['rev-parse', `${repo.remote}/${repo.target}^{tree}`]);
+  report.verified = published === mustGit(repo.wt, ['rev-parse', `${report.head}^{tree}`]);
+
+  return finishPublished(items);
+}
+
+// {branch, oldestAt, ageH} when the branch's oldest commit missing from ref is over maxS seconds old, else null.
+function staleRow(root, ref, branch, maxS) {
+  const times = git(root, ['log', '--format=%ct', `${ref}..refs/heads/${branch}`, '--']);
+  if (!times) return null;
+  const oldest = times.split('\n').map(Number).reduce((min, time) => Math.min(min, time));
+  const ageS = Date.now() / 1000 - oldest;
+  if (ageS <= maxS) return null;
+
+  return { branch, oldestAt: new Date(oldest * 1000).toISOString(), ageH: Math.round(ageS / 360) / 10 };
+}
+
+// Prints the JSON array of stale local branches, oldest first, and exits 0.
+function stale(repo, hours) {
+  const ref = repo.mode === 'pr' ? `${repo.remote}/${repo.target}` : repo.target;
+  resolveBase(repo);
+  const listing = mustGit(repo.root, ['for-each-ref', '--format=%(refname:lstrip=2)%00', 'refs/heads/']);
+  const branches = listing.split('\0').map((name) => name.trim()).filter((name) => name && name !== repo.target);
+  const rows = branches.map((branch) => staleRow(repo.root, ref, branch, hours * 3600)).filter(Boolean);
+  rows.sort((one, other) => other.ageH - one.ageH);
+  process.stdout.write(`${JSON.stringify(rows)}\n`);
+  process.exit(0);
+}
+
 function startReport(options, items) {
   const statusPath = options.status ? resolve(options.status) : null;
   if (statusPath) rmSync(statusPath, { force: true });
@@ -302,6 +447,7 @@ function defaultStatusPath(wt) {
 
 function main() {
   const { options, items } = parseCli(process.argv.slice(2));
+  if (options.stale) return stale(loadRepo(options), options.hours);
   report = startReport(options, items);
   const repo = loadRepo(options);
   Object.assign(report, { target: repo.target, mode: repo.mode, remote: repo.remote });
@@ -313,19 +459,17 @@ function main() {
   const prefix = mergeItems(repo.wt, items);
   if (prefix.length === 0) return finish('nothing', 'unmerged');
   report.head = prefix.at(-1);
-  const gate = runGate(repo.wt, dirname(report.statusPath), 'batch.json');
-  report.gateJson = gate.gateJson;
-  for (const item of items.filter((one) => one.status === 'batched')) item.log = gate.log;
-  if (gate.code === 1) return finish('red', 'unmerged');
-  if (gate.code !== 0) fail(`gate exited ${gate.code}; see ${gate.log}`);
+  const gate = gateBatch(repo.wt, items);
+  if (gate.isRed && options['no-bisect']) return finish('red', 'unmerged');
+  if (gate.isRed) bisect(repo.wt, base, items, prefix, gate);
+  if (repo.mode === 'pr') return publishPr(repo, items);
   const blocked = publishLocal(repo, report.head, base);
   if (blocked) {
     process.stdout.write(`merge-batch: publish blocked (${blocked.why}); run: ${blocked.command}\n`);
     return finish('publish-blocked', 'queued');
   }
-  const isPartial = items.some((item) => REJECTED.includes(item.status));
 
-  return finish(isPartial ? 'partial' : 'merged', 'merged');
+  return finishPublished(items);
 }
 
 main();

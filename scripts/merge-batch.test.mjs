@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -86,6 +86,36 @@ function advance(dir, name, files) {
   return sha;
 }
 
+// A branch whose only commit has a committer time `hours` ago.
+function agedBranch(dir, name, hours) {
+  git(dir, 'switch', '-q', '-c', name);
+  write(dir, `${name}.txt`, name);
+  git(dir, 'add', '-A');
+  const date = new Date(Date.now() - hours * 3600e3).toISOString();
+  spawnSync('git', ['commit', '-qm', name], { cwd: dir, env: { ...env, GIT_COMMITTER_DATE: date } });
+  git(dir, 'switch', '-q', 'main');
+}
+
+// Stub `gh` first on PATH: logs its argv to GH_LOG, refuses when its argv holds the word GH_REFUSE.
+function ghStub(name) {
+  const bin = join(root, `bin-${name}`);
+  const script = [
+    '#!/bin/sh',
+    'echo "$*" >> "$GH_LOG"',
+    'if [ -n "$GH_REFUSE" ]; then',
+    '  case " $* " in *" $GH_REFUSE "*) echo "the head branch is not up to date with the base branch" >&2; exit 1;; esac',
+    'fi',
+    'exit 0',
+  ];
+  write(bin, 'gh', `${script.join('\n')}\n`);
+  chmodSync(join(bin, 'gh'), 0o755);
+  const log = join(root, `gh-${name}.log`);
+
+  return { log, env: { PATH: `${bin}:${process.env.PATH}`, GH_LOG: log } };
+}
+
+const readLines = (path) => readFileSync(path, 'utf8').trim().split('\n');
+
 function worktreeCount(dir, name) {
   const lines = git(dir, 'worktree', 'list', '--porcelain').stdout.split('\n');
 
@@ -147,6 +177,40 @@ describe('merge-batch', () => {
     assert.deepEqual(items(s3), [['a', 'moved'], ['b', 'merged']]);
   });
 
+  it('4 WHEN one item adds BAD THEN --no-bisect is red, and bisect rejects it as culprit and publishes the rest', () => {
+    const dir = repo();
+    const s4 = statusFile(4);
+    const a = branch(dir, 'a', 'main', { 'a.txt': 'a' });
+    const bad = branch(dir, 'bad', 'main', { BAD: 'bad' });
+    const c = branch(dir, 'c', 'main', { 'c.txt': 'c' });
+    const three = [`a@${a}`, `bad@${bad}`, `c@${c}`];
+    const before = rev(dir, 'main');
+    let r = mb(dir, '--no-bisect', '--status', s4, ...three);
+    assert.equal(r.status, 7, r.stderr);
+    assert.deepEqual(items(s4).map(([, s]) => s), ['unmerged', 'unmerged', 'unmerged']);
+    assert.equal(rev(dir, 'main'), before);
+    r = mb(dir, '--status', s4, ...three);
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(last(r), /^MERGE-BATCH partial merged=2\/3 rejected=bad:culprit /);
+    assert.deepEqual(items(s4), [['a', 'merged'], ['bad', 'culprit'], ['c', 'merged']]);
+    assert.ok(st(s4).items[1].log);
+    for (const sha of [a, c]) assert.equal(git(dir, 'merge-base', '--is-ancestor', sha, 'main').status, 0);
+    assert.notEqual(git(dir, 'merge-base', '--is-ancestor', bad, 'main').status, 0);
+  });
+
+  it('5 WHEN the base already has BAD THEN base-red, exit 5, main unchanged', () => {
+    const dir = repo();
+    const s5 = statusFile(5);
+    commitFiles(dir, { BAD: 'bad' }, 'main goes red');
+    const a = branch(dir, 'a', 'main', { 'a.txt': 'a' });
+    const before = rev(dir, 'main');
+    const r = mb(dir, '--status', s5, `a@${a}`);
+    assert.equal(r.status, 5, r.stderr);
+    assert.match(last(r), /^MERGE-BATCH base-red /);
+    assert.equal(rev(dir, 'main'), before);
+    assert.deepEqual(items(s5), [['a', 'unmerged']]);
+  });
+
   it('6 WHEN main is checked out dirty in the main root THEN publish-blocked, exit 6, main unchanged', () => {
     const dir = repo();
     const s6 = statusFile(6);
@@ -159,6 +223,78 @@ describe('merge-batch', () => {
     assert.match(last(r), /^MERGE-BATCH publish-blocked merged=0\/1 /);
     assert.equal(rev(dir, 'main'), before);
     assert.deepEqual(items(s6), [['a', 'queued']]);
+  });
+
+  it('7 WHEN PR mode THEN gh merges in order with --match-head-commit, a refusal is publish-partial, nothing is pushed', () => {
+    const dir = repo();
+    const s7 = statusFile(7);
+    const bare = join(root, 'remote7.git');
+    git(root, 'init', '-q', '--bare', bare);
+    const [a, b, c] = ['a', 'b', 'c'].map((n) => branch(dir, n, 'main', { [`${n}.txt`]: n }));
+    git(dir, 'remote', 'add', 'origin', bare);
+    git(dir, 'push', '-q', 'origin', 'main', 'a', 'b', 'c');
+    const gh = ghStub(7);
+    const refsBefore = git(bare, 'for-each-ref').stdout;
+    const before = rev(dir, 'main');
+    const prItems = [`a@${a}#11`, `b@${b}#12`, `c@${c}#13`];
+    let r = mb(dir, '--mode', 'pr', '--status', s7, ...prItems, { ...gh.env, GH_REFUSE: '12' });
+    assert.equal(r.status, 6, r.stderr);
+    const calls = [`pr merge 11 --merge --match-head-commit ${a}`, `pr merge 12 --merge --match-head-commit ${b}`];
+    assert.deepEqual(readLines(gh.log), calls);
+    assert.deepEqual(items(s7), [['a', 'merged'], ['b', 'queued'], ['c', 'queued']]);
+    assert.match(st(s7).items[1].reason, /not up to date/);
+    assert.match(last(r), /^MERGE-BATCH publish-partial .* verified=n\/a /);
+    assert.equal(git(bare, 'for-each-ref').stdout, refsBefore);
+    assert.equal(rev(dir, 'main'), before);
+    r = mb(dir, '--mode', 'pr', '--status', s7, ...prItems, gh.env);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(last(r), /^MERGE-BATCH merged merged=3\/3 .* verified=no /);
+    assert.equal(st(s7).verified, false);
+  });
+
+  it('8 WHEN --stale THEN hours 0 lists the branch and hours 9999 lists none', () => {
+    const dir = repo();
+    agedBranch(dir, 'old', 3);
+    git(dir, 'branch', 'same');
+    const r = mb(dir, '--stale', '--hours', '0');
+    assert.equal(r.status, 0, r.stderr);
+    const zero = JSON.parse(r.stdout);
+    assert.deepEqual(zero.map((x) => x.branch), ['old']);
+    assert.deepEqual(Object.keys(zero[0]).sort(), ['ageH', 'branch', 'oldestAt']);
+    assert.ok(zero[0].ageH >= 3);
+    assert.deepEqual(JSON.parse(mb(dir, '--stale', '--hours', '9999').stdout), []);
+  });
+
+  it('9 WHEN PR mode gets an item without #<pr> THEN exit 2 and nothing merges', () => {
+    const dir = repo();
+    const s9 = statusFile(9);
+    const a = branch(dir, 'a', 'main', { 'a.txt': 'a' });
+    const before = rev(dir, 'main');
+    const r = mb(dir, '--mode', 'pr', '--status', s9, `a@${a}`);
+    assert.equal(r.status, 2);
+    assert.equal(rev(dir, 'main'), before);
+    assert.ok(!existsSync(join(dir, '.claude/worktrees/merge-batch')));
+  });
+
+  it('10 WHEN two items add BAD THEN 2 culprits and the clean one is published; three bad → red, exit 7', () => {
+    const dir = repo();
+    const s10 = statusFile(10);
+    const x1 = branch(dir, 'x1', 'main', { BAD: 'bad' });
+    const x2 = branch(dir, 'x2', 'main', { BAD: 'bad' });
+    const c = branch(dir, 'c', 'main', { 'c.txt': 'c' });
+    const r = mb(dir, '--status', s10, `x1@${x1}`, `x2@${x2}`, `c@${c}`);
+    assert.equal(r.status, 1, r.stderr);
+    assert.deepEqual(items(s10), [['x1', 'culprit'], ['x2', 'culprit'], ['c', 'merged']]);
+    assert.equal(git(dir, 'merge-base', '--is-ancestor', c, 'main').status, 0);
+    const dir2 = repo();
+    const s10b = statusFile('10b');
+    const ys = ['y1', 'y2', 'y3'].map((n) => `${n}@${branch(dir2, n, 'main', { BAD: 'bad' })}`);
+    const before2 = rev(dir2, 'main');
+    const r2 = mb(dir2, '--status', s10b, ...ys);
+    assert.equal(r2.status, 7, r2.stderr);
+    assert.match(last(r2), /^MERGE-BATCH red merged=0\/3 /);
+    assert.deepEqual(items(s10b), [['y1', 'culprit'], ['y2', 'culprit'], ['y3', 'unmerged']]);
+    assert.equal(rev(dir2, 'main'), before2);
   });
 
   it('11 WHEN item B branched from A and A conflicts THEN B is rejected as depends:A', () => {
