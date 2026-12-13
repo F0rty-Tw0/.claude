@@ -250,3 +250,19 @@ describe('Retro M critic pin', () => {
     assert.match(line.split('`inherit`')[0], /critic/);
   });
 });
+
+describe('Retro G workflow library', () => {
+  it('CLAUDE.md Time budget starts the wf-overrun watcher after a Workflow launch', () => {
+    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Time budget.**'));
+    assert.ok(line.includes('Workflow runs: start `wf-overrun <dir> --watch 60` in the background after launch (skill:workflow-library).'));
+  });
+  it('workflow-library points at the tracked library in ≤ 40 lines, with a README and no machine path', () => {
+    const t = read('skills/workflow-library/SKILL.md');
+    assert.ok(t.split('\n').length <= 40);
+    for (const s of ['name: workflow-library', 'workflows/RULES.md', 'args.rules', 'lane.js', 'wf-overrun', '--watch 60', 'skill:workflow-authoring', 'fable'])
+      assert.ok(t.includes(s), s);
+    assert.match(t, /never copy/i);
+    assert.ok(existsSync(join(ROOT, 'skills/workflow-library/README.md')));
+    assert.doesNotMatch(t, /(?<![\w.-])\/home\/[a-z0-9_-]+\//);
+  });
+});
