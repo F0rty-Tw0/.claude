@@ -8,7 +8,7 @@
 // sharing a key queue on `<key>.lock`, so the second reads the first one's hit. Each run appends one line to
 // GATE_RUNS_FILE (default ~/.claude/state/gate-runs.jsonl).
 // Exit 0 green, 1 red or timeout, 2 usage, 3 config error, not opted in or tool missing, 4 unstable (a step changed
-// the tree), 143 SIGTERM.
+// the tree), 143 SIGTERM, SIGINT or SIGHUP.
 'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
@@ -28,6 +28,9 @@ const CPU_LOCK = join(__dirname, 'cpu-lock');
 const DEFAULT_TIMEOUT_MIN = 60;
 const KILL_GRACE_MS = 10_000;
 const CACHE_TTL_MS = 14 * 24 * 3600_000;
+// Names gate writes in the cache dir: <key>.json (plus its rename temp), <key>.log, <key>.lock.
+const CACHE_ENTRY = /^[0-9a-f]{64}\.(json|log|lock)(\.\d+\.tmp)?$/;
+const STOP_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 const LOCK_INPUTS = ['Cargo.lock', 'pnpm-lock.yaml', 'rust-toolchain*'];
 const RUST_TOOLCHAIN = ['rustc -vV', 'cargo nextest --version'];
 const NODE_TOOLCHAIN = ['node --version', 'pnpm --version'];
@@ -160,11 +163,12 @@ function touchedFiles(root, mergeBase) {
 
 const quote = (text) => `'${text.replaceAll("'", "'\\''")}'`;
 const matchesAny = (file, globs) => globs.some((glob) => matchesGlob(file, glob));
+const onDiskFiles = (context) => context.touched.filter((file) => existsSync(join(context.root, file)));
 
 // {files}: touched files still on disk that match the step's `when` (all of them without one).
 function expandRun(step, context) {
   const globs = step.when ?? [];
-  const onDisk = context.touched.filter((file) => existsSync(join(context.root, file)));
+  const onDisk = onDiskFiles(context);
   const files = globs.length > 0 ? onDisk.filter((file) => matchesAny(file, globs)) : onDisk;
   const fileList = files.map(quote).join(' ');
 
@@ -182,7 +186,8 @@ function toStep(step, context) {
 function selectSteps(config, tier, context) {
   const declared = config[tier].steps ?? [];
   const isTask = tier === 'task';
-  const wanted = (step) => !isTask || !step.when || context.touched.some((file) => matchesAny(file, step.when));
+  const onDisk = onDiskFiles(context);
+  const wanted = (step) => !isTask || !step.when || onDisk.some((file) => matchesAny(file, step.when));
   const kept = declared.filter(wanted).map((step) => toStep(step, context));
   const { cargo, nx } = config[tier];
   const cargoGenerated = isTask && cargo ? cargoSteps(context.root, context.touched, config) : [];
@@ -445,12 +450,12 @@ function keyParts(context) {
 
 const cacheKey = (parts) => sha256(JSON.stringify(parts));
 
-// Cache dir, with entries untouched for 14 days removed.
+// Cache dir, with gate's own entries untouched for 14 days removed; any other name is left alone.
 function openCacheDir() {
   const cacheDir = process.env.GATE_CACHE_DIR || join(homedir(), '.cache', 'gate-cache');
   mkdirSync(cacheDir, { recursive: true });
   const cutoff = Date.now() - CACHE_TTL_MS;
-  for (const entry of readdirSync(cacheDir)) {
+  for (const entry of readdirSync(cacheDir).filter((name) => CACHE_ENTRY.test(name))) {
     const path = join(cacheDir, entry);
     const stats = statSync(path, { throwIfNoEntry: false });
     if (stats && stats.mtimeMs < cutoff) rmSync(path, { recursive: true, force: true });
@@ -460,7 +465,7 @@ function openCacheDir() {
 }
 
 // Resolves once the exclusive lock is held. flock locks the open file description gate shares with it, so
-// the lock outlives flock and lasts until gate exits. Async, so SIGTERM while waiting still reaches onSigterm.
+// the lock outlives flock and lasts until gate exits. Async, so SIGTERM while waiting still reaches onStop.
 function withKeyLock(path, context) {
   const fd = openSync(path, 'a');
   const now = new Date();
@@ -550,8 +555,9 @@ function replayHit(stored, context) {
   process.exit(EXIT.green);
 }
 
-// SIGTERM: stop the lock wait or the running step's group; run() then reaches finish(), which writes `aborted`.
-function onSigterm(context) {
+// SIGTERM, SIGINT or SIGHUP: stop the lock wait or the running step's group; run() then reaches finish(), which
+// writes `aborted`.
+function onStop(context) {
   context.aborted = true;
   if (context.waiter) context.waiter.kill('SIGTERM');
   if (!context.running) return;
@@ -592,7 +598,7 @@ function main() {
   const head = git(root, ['rev-parse', 'HEAD']);
   const noCache = Boolean(options['no-cache']);
   const context = { ...selection, ...state, tier, config, head, statusPath, setup, steps, noCache };
-  process.on('SIGTERM', () => onSigterm(context));
+  for (const signal of STOP_SIGNALS) process.on(signal, () => onStop(context));
   context.cacheDir = openCacheDir();
   context.tree = treeHash(root);
   context.key = cacheKey(keyParts(context));

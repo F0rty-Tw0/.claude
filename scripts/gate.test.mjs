@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -223,19 +224,21 @@ describe('gate', () => {
     assert.equal(results.filter((result) => / cached=yes /.test(result.stdout)).length, 1);
   });
 
-  it('9 WHEN SIGTERM arrives mid-step THEN aborted, exit 143, the step process is gone', async () => {
-    const pidFile = join(root, 'pid9');
-    const step = { name: 'hang', run: `echo $$ > '${pidFile}'; exec sleep 30`, heavy: false };
-    const dir = repo({ version: 1, base: 'base', task: { steps: [step] } });
-    const child = spawn(GATE, ['task'], { cwd: dir, env });
-    const exited = new Promise((resolve) => child.on('exit', resolve));
-    await untilFile(pidFile);
-    const stepPid = Number(readFileSync(pidFile, 'utf8'));
-    child.kill('SIGTERM');
-    const code = await exited;
-    assert.equal(code, 143);
-    assert.equal(statusJson(dir, 'task').status, 'aborted');
-    assert.throws(() => process.kill(stepPid, 0), { code: 'ESRCH' });
+  it('9 WHEN SIGTERM, SIGINT or SIGHUP arrives mid-step THEN aborted, exit 143, the step process is gone', async () => {
+    for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+      const pidFile = join(root, `pid9-${signal}`);
+      const step = { name: 'hang', run: `echo $$ > '${pidFile}'; exec sleep 30`, heavy: false };
+      const dir = repo({ version: 1, base: 'base', task: { steps: [step] } });
+      const child = spawn(GATE, ['task'], { cwd: dir, env });
+      const exited = new Promise((resolve) => child.on('exit', resolve));
+      await untilFile(pidFile);
+      const stepPid = Number(readFileSync(pidFile, 'utf8'));
+      child.kill(signal);
+      const code = await exited;
+      assert.equal(code, 143, signal);
+      assert.equal(statusJson(dir, 'task').status, 'aborted', signal);
+      assert.throws(() => process.kill(stepPid, 0), { code: 'ESRCH' }, signal);
+    }
   });
 
   it('10 WHEN --dry-run on a 3-crate workspace (c→b→a) THEN reverse deps, root files and groups select right', () => {
@@ -323,5 +326,31 @@ describe('gate', () => {
     assert.equal(r.status, 1);
     assert.match(last(r), /^GATE task red .* failed=setup: exit 1 cached=no /);
     assert.ok(!existsSync(c14));
+  });
+
+  it('15 WHEN the cache dir holds old entries THEN only gate-named ones are pruned', () => {
+    const caseEnv = freshEnv('case15');
+    const cacheDir = caseEnv.GATE_CACHE_DIR;
+    const stale = new Date(Date.now() - 15 * 24 * 3600_000);
+    const own = join(cacheDir, `${'a'.repeat(64)}.log`);
+    const foreign = join(cacheDir, 'notes');
+    mkdirSync(foreign, { recursive: true });
+    writeFileSync(own, 'x\n');
+    for (const path of [own, foreign]) utimesSync(path, stale, stale);
+    const dir = repo({ version: 1, base: 'base', task: { steps: [ok] } });
+    assert.equal(gateIn(caseEnv, dir, 'task').status, 0);
+    assert.ok(!existsSync(own), 'the stale gate entry was kept');
+    assert.ok(existsSync(foreign), 'a name gate never writes was pruned');
+  });
+
+  it('16 WHEN the only file matching a `when` glob was deleted THEN that step does not run', () => {
+    const c16 = join(root, 'c16');
+    const lua = { name: 'lua', when: ['**/*.lua'], run: `echo {files} >> '${c16}'`, heavy: false };
+    const dir = repo({ version: 1, base: 'base', task: { steps: [lua, ok] } }, { 'gone.lua': 'x\n' });
+    rmSync(join(dir, 'gone.lua'));
+    const r = gate(dir, 'task');
+    assert.equal(r.status, 0);
+    assert.match(last(r), /^GATE task green .* steps=1 failed=- /);
+    assert.ok(!existsSync(c16));
   });
 });

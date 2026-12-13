@@ -73,7 +73,7 @@ A tier needs at least one step or (task tier only) a generator. Asking for a tie
   `bash -c '<run>'`. Mark only quick, low-CPU steps (fmt checks, linters on a few files) `"heavy": false`.
 - `timeoutMin` defaults to 60. On timeout gate kills the step's process group (TERM, then KILL after 10 s); the step's
   status is `timeout`, which counts as red.
-- `when` (task tier only) is a list of globs. The step runs only when a touched file matches one. Globs do not match
+- `when` (task tier only) is a list of globs. The step runs only when a touched file still on disk matches one. Globs do not match
   dot-dirs through `**`: write `.hidden/**/*.lua` for those.
 - `env` (optional) adds variables for this step only.
 
@@ -183,7 +183,8 @@ setup; each step's name, final command, merged env and packages; the merge-base;
 then each `toolchain` command); `gate.json`; and the gate script itself.
 
 - Entries live in `GATE_CACHE_DIR` (default `~/.cache/gate-cache`) as `<key>.json`, `<key>.log` and `<key>.lock`.
-  Only green runs are stored. Entries untouched for 14 days are removed at the start of a run.
+  Only green runs are stored. Entries untouched for 14 days are removed at the start of a run; other names in
+  the dir are never touched.
 - Runs with the same key queue on `<key>.lock`: the second waits for the first and then reads its hit.
 - `--no-cache` skips the lookup; a green result is still stored.
 - After the steps gate hashes the tree again. A step that changed it makes the run `unstable` (exit 4), not cached.
@@ -216,7 +217,7 @@ Every run that reaches the lookup appends one line to `GATE_RUNS_FILE` (default 
 | 2 | usage error |
 | 3 | config error, not opted in, or tool missing |
 | 4 | unstable: a step changed the tree |
-| 143 | SIGTERM: the step's group is killed, status `aborted`, nothing cached |
+| 143 | SIGTERM, SIGINT or SIGHUP: the step's group is killed, status `aborted`, nothing cached |
 
 ## Reviewer reuse
 
