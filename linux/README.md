@@ -24,7 +24,7 @@ Not backed up: `.zsh/` (plugin git repos), `.omp/` (oh-my-posh binary) — reins
 
 `claude-shell.zsh` sets `nonomatch` when `CLAUDECODE` is set, so an unmatched glob (`echo 100*141/118`) passes through literally, like bash, instead of `zsh: no matches found`. Human shells keep zsh's strict default.
 
-Copy the source line from `.zshrc` into the live `~/.zshrc`, then start a new Claude Code session (the shell snapshot is built at start).
+`.zshenv` (one line) sources it. The Claude Code tool shell runs `zsh -c`, which reads `~/.zshenv` but never `~/.zshrc`, so the line goes into the live `~/.zshenv`: `grep -qF claude-shell.zsh ~/.zshenv || cat ~/.claude/linux/.zshenv >> ~/.zshenv`. It takes effect in the next Bash call, with no session restart. Append it; never copy `.zshenv` over the live file.
 
 `find` in agent shells is a function Claude Code injects into its snapshot (embedded bfs), so no rc file can unset it. A bare `-dir` fails for real `find` too; use `find ./-dir`.
 
