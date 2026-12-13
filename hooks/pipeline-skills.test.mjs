@@ -41,6 +41,13 @@ describe('handoff skill', () => {
     assert.match(finish, /wc -c/);
     assert.match(finish, /20480/);
   });
+  test('sign-off digest: was: field, archive file, user: items close only on the user\'s words, no .bak', () => {
+    assert.match(skill, /· was: <what to verify>/);
+    assert.match(skill, /<project>-SIGNOFFS-archive\.md/);
+    assert.match(skill, /closes only as `- \[x\] <id> · closed <date> · user "<their words>" · was: user: …`/);
+    assert.match(skill, /never write `\.bak` copies/);
+    assert.match(skill, /signoff-sweep <project> --page/);
+  });
 });
 
 describe('flow skill', () => {
