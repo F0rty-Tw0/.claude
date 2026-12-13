@@ -68,4 +68,11 @@ describe('tool-friction', () => {
       assert.doesNotMatch(rule, destructive, rule);
     }
   });
+
+  it('retro A settings.json caps foreground Bash at 270 s and leaves the default unset', () => {
+    const env = JSON.parse(read('settings.json')).env;
+    assert.equal(env.BASH_MAX_TIMEOUT_MS, '270000');
+    // 2.F12: a BASH_DEFAULT_TIMEOUT_MS above 270000 would raise the ceiling and void the cap.
+    assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, undefined);
+  });
 });
