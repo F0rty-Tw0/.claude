@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -30,7 +30,8 @@ function homeWith(lines, project = 'P') {
 }
 
 function sweep(home, ...args) {
-  const env = { HOME: home, PATH: process.env.PATH, SIGNOFF_TODAY: '2026-12-13' };
+  const extra = typeof args.at(-1) === 'object' ? args.pop() : {};
+  const env = { HOME: home, PATH: process.env.PATH, SIGNOFF_TODAY: '2026-12-13', ...extra };
 
   return spawnSync(process.execPath, [SCRIPT, ...args], { env, encoding: 'utf8' });
 }
@@ -136,6 +137,35 @@ describe('signoff-sweep', () => {
       assert.match(spaced.stdout, /^signoff-sweep: Boom Ba: open 1 · closed-to-archive 0 · user: open 1$/m);
       assert.equal(missing.status, 2);
       assert.match(missing.stderr, /signoff-sweep: no file/);
+    });
+  });
+
+  describe('GIVEN a <project> that is a path', () => {
+    it('THEN exits 2 and writes no page outside html-reports/<project>', () => {
+      const home = homeWith(['# P', OPEN_USER]);
+      writeFileSync(join(handoffs(home), '..-SIGNOFFS.md'), text(OPEN_USER));
+      for (const project of ['../P', '..', '-P']) {
+        const result = sweep(home, '--page', '--', project);
+
+        assert.equal(result.status, 2, project);
+        assert.match(result.stderr, /<project> must be a name, not a path/, project);
+      }
+      assert.equal(existsSync(join(home, '2026-12-13-signoffs.html')), false);
+    });
+  });
+
+  describe('GIVEN a line appended to the live file mid-sweep WHEN run with --apply', () => {
+    it('THEN exits 1, keeps the appended line, and writes no archive', () => {
+      const home = homeWith(['# P', OPEN_USER, SELF]);
+      const added = '- [ ] V9 · first seen 2026-12-13 · tests · late';
+      const env = { SIGNOFF_BEFORE_SWAP: `printf '%s\\n' '${added}' >> '${live(home)}'` };
+      const result = sweep(home, 'P', '--apply', env);
+
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /changed during the sweep; nothing written/);
+      assert.equal(readFileSync(live(home), 'utf8'), text('# P', OPEN_USER, SELF, added));
+      assert.equal(existsSync(archive(home)), false);
+      assert.deepEqual(readdirSync(handoffs(home)).filter((file) => file.endsWith('.tmp')), []);
     });
   });
 });

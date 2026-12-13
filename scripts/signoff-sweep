@@ -6,10 +6,16 @@
 // --apply moves closed lines, with their indented continuations, to <project>-SIGNOFFS-archive.md.
 // --page writes ~/html-reports/<project>/<YYYY-MM-DD>-signoffs.html, the open user: items oldest first.
 // Never deletes a file: the .bak list is report-only. SIGNOFF_TODAY (YYYY-MM-DD) overrides today, for tests.
-// Exit 2 on bad usage or a missing live file.
+// <project> is a name, not a path: a word character first, then word characters, spaces, dots or dashes.
+// --apply swaps the live file in by rename and writes nothing when the file changed since it was read.
+// SIGNOFF_BEFORE_SWAP (tests only) is run with bash just before that check.
+// Exit 1 when the live file changed during --apply, 2 on bad usage or a missing live file.
 'use strict';
 
-const { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const {
+  appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} = require('node:fs');
 const { join } = require('node:path');
 const { parseArgs } = require('node:util');
 
@@ -20,6 +26,7 @@ const OPEN = /^- \[ \] (.+)$/;
 const CLOSED = /^- \[x\] (.+)$/;
 const FIRST_SEEN = /^first seen (\d{4}-\d{2}-\d{2})$/;
 const CLOSED_ON = /^closed \d{4}-\d{2}-\d{2}$/;
+const PROJECT = /^\w[\w .-]*$/;
 const REPLY_FORMAT = 'Reply with one line per item: S3 ok · S4 no: <why> · S5 skip';
 
 function usage(message) {
@@ -134,14 +141,23 @@ function writePage(project, rows, today) {
   return path;
 }
 
-// Appends the closed lines to the archive (created on the first move) and keeps the rest live, in order.
-function applyArchive(livePath, archivePath, rows) {
+// Appends the closed lines to the archive (created on the first move) and keeps the rest live, in order. The new
+// live file is written beside it and renamed in, after a re-read shows nothing was added since `text` was read.
+function applyArchive(livePath, archivePath, rows, text) {
   const moved = rows.filter((row) => row.toArchive).map((row) => row.line);
   const kept = rows.filter((row) => !row.toArchive).map((row) => row.line);
-  if (moved.length > 0) {
-    appendFileSync(archivePath, `${moved.join('\n')}\n`);
-    writeFileSync(livePath, kept.length > 0 ? `${kept.join('\n')}\n` : '');
+  if (moved.length === 0) return `archived 0 lines to ${archivePath}`;
+  const temporary = `${livePath}.${process.pid}.tmp`;
+  writeFileSync(temporary, kept.length > 0 ? `${kept.join('\n')}\n` : '');
+  const hook = process.env.SIGNOFF_BEFORE_SWAP;
+  if (hook) spawnSync('bash', ['-c', hook], { stdio: 'inherit' });
+  if (readFileSync(livePath, 'utf8') !== text) {
+    rmSync(temporary);
+    process.stderr.write(`signoff-sweep: ${livePath} changed during the sweep; nothing written, run it again\n`);
+    process.exit(1);
   }
+  appendFileSync(archivePath, `${moved.join('\n')}\n`);
+  renameSync(temporary, livePath);
 
   return `archived ${moved.length} lines to ${archivePath}`;
 }
@@ -172,6 +188,7 @@ function main() {
   const { values, positionals } = parsed;
   if (positionals.length !== 1 || positionals[0] === '') usage('expected one <project>');
   const project = positionals[0];
+  if (!PROJECT.test(project)) usage(`<project> must be a name, not a path: ${JSON.stringify(project)}`);
   const dir = join(process.env.HOME, '.claude', 'handoffs');
   const name = `${project}-SIGNOFFS.md`;
   const livePath = join(dir, name);
@@ -183,7 +200,7 @@ function main() {
   const rows = text === '' ? [] : sortLines(lines);
   const out = [...findings(rows), ...bakLines(dir, name), countsLine(project, rows)];
   if (values.page) out.push(writePage(project, rows, today));
-  if (values.apply) out.push(applyArchive(livePath, join(dir, `${project}-SIGNOFFS-archive.md`), rows));
+  if (values.apply) out.push(applyArchive(livePath, join(dir, `${project}-SIGNOFFS-archive.md`), rows, text));
   process.stdout.write(`${out.join('\n')}\n`);
 }
 
