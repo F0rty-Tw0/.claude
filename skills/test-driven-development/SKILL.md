@@ -49,9 +49,7 @@ The simplest code that passes. No options, features, or refactors beyond the tes
 
 ### Verify GREEN
 
-The test passes, other tests still pass, and output is clean (no errors or warnings). Test fails → fix the code, not the test.
-
-Before calling the change done, run the project's full test command (e.g. `pnpm test`), even when the task named one spec file. A task's scope limits what you build, not what you verify. Report every failure that run shows by name, including ones you didn't cause.
+The test passes, other tests still pass, and output is clean (no errors or warnings). Test fails → fix the code, not the test. Run only the tests the change touches (`~/.claude/scripts/gate task` where the repo has `.claude/gate.json`); the full suite runs once before the PR or merge (AGENTS.md Evidence). Report every failure by name, including ones you didn't cause.
 
 ### REFACTOR
 
