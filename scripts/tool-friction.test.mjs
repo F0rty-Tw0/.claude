@@ -75,4 +75,10 @@ describe('tool-friction', () => {
     // 2.F12: a BASH_DEFAULT_TIMEOUT_MS above 270000 would raise the ceiling and void the cap.
     assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, undefined);
   });
+
+  it('retro A AGENTS.md: 270 s cap, EXIT= launch, subagents wait with await-exit', () => {
+    const line = read('AGENTS.md').split('\n').find((l) => l.startsWith('- Waiting:'));
+    for (const s of ['past 270 s', 'echo "EXIT=$?" >> <log>', '~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`',
+      'again on exit 124', 'never wrapped in `cpu-lock`', 'Main session: wait for the notification', 'Why:']) assert.ok(line.includes(s), s);
+  });
 });
