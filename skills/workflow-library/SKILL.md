@@ -9,7 +9,7 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
 
 - **API reference:** skill:workflow-authoring.
 - **Rules:** read `~/.claude/workflows/RULES.md` and pass its text as `args.rules`. Ad-hoc scripts prefix it to every agent prompt too, followed by `Expected: <N> min`.
-- **Plan execution:** `Workflow({scriptPath: <absolute path of ~/.claude/workflows/lane.js>, args})`.
+- **Plan execution:** only when the user authorized commits for this run (lane agents commit; lane.js refuses `commit` other than `true`): `Workflow({scriptPath: <absolute path of ~/.claude/workflows/lane.js>, args})`.
   - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`.
   - Returns `{done: [{id, branch, commit, tree}], failed: [{id, stage, reason, log}], stopped: [id], skipped: [{id, because}]}`.
   - Parse the plan's tasks and `Needs:` lines into `args.tasks`.

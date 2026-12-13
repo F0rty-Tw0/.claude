@@ -251,4 +251,30 @@ describe('FEATURE: lane.js', () => {
     ]) assert.ok(text.includes(key), key);
     assert.doesNotMatch(text, /(?<![\w.-])\/home\/[a-z0-9_-]+\//);
   });
+
+  for (const [name, patch, reason] of [
+    ['branch with ;', { branch: 'b;touch /tmp/x' }, /unsafe branch/],
+    ['branch with $()', { branch: 'b$(id)' }, /unsafe branch/],
+    ['branch starting with -', { branch: '--upload-pack=x' }, /unsafe branch/],
+    ['relative workdir', { workdir: 'w/A' }, /unsafe workdir/],
+    ['workdir with $()', { workdir: '/w/$(id)' }, /unsafe workdir/],
+  ]) {
+    it(`16. WHEN impl returns a ${name} THEN the task fails at impl, its dependents are skipped and no later prompt carries it`, async () => {
+      const tasks = [t('A'), t('B', ['A'])];
+      const impl = { ...defaults('impl:A'), ...patch };
+      const { result, calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'impl:A': impl });
+
+      assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'impl']]);
+      assert.match(result.failed[0].reason, reason);
+      assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
+      assert.deepEqual(labels(calls), ['impl:A']);
+    });
+  }
+
+  it('17. WHEN impl returns a Windows absolute workdir THEN the task runs on', async () => {
+    const impl = { ...defaults('impl:A'), workdir: 'C:\\w\\A' };
+    const { result } = await runLane(base(), { 'impl:A': impl });
+
+    assert.equal(result.done.length, 1);
+  });
 });

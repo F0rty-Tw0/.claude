@@ -43,6 +43,18 @@ const isPositiveInt = (n) => Number.isInteger(n) && n > 0;
 
 const isText = (s) => typeof s === 'string' && s.trim() !== '';
 
+// Agent-returned branch and workdir go into later prompts as `git merge` and `cd` lines: no shell metacharacters, no leading dash.
+const SAFE_BRANCH = /^\w[\w./-]*$/;
+
+const SAFE_WORKDIR = /^(?:[A-Za-z]:)?[\\/][\w.\\/-]*$/;
+
+function unsafeImpl(impl) {
+  if (!SAFE_BRANCH.test(String(impl.branch))) return `unsafe branch ${JSON.stringify(impl.branch)}`;
+  if (!SAFE_WORKDIR.test(String(impl.workdir))) return `unsafe workdir ${JSON.stringify(impl.workdir)}`;
+
+  return null;
+}
+
 function validateTask(task, ids) {
   const id = task?.id;
   if (!isText(id)) fail('every task needs a string id');
@@ -174,6 +186,8 @@ async function runTask(task, at) {
   const impl = await agent(prompt(task.expectedMin, implText(task)), implOpts);
   if (impl === null) return stop('impl');
   if (impl.status !== 'DONE') return failure('impl', `impl returned ${impl.status}: ${impl.summary}`, null);
+  const unsafe = unsafeImpl(impl);
+  if (unsafe) return failure('impl', unsafe, null);
   let head = impl;
   let gated = null;
   for (let round = 0; ; round++) {
