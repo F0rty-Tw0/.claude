@@ -13,6 +13,9 @@ const PINGS = 2
 
 // A reply is needed: the harness rejects a turn with no visible output.
 export const PING_TEXT = 'Prompt-cache keepalive ping from the handoff-trigger mod. Reply with one line of at most five words saying the cache is kept warm, and do nothing else: no tools, no work.'
+// The first wake's ping: a session that stopped with a runnable Next step
+// takes it instead of idling into a handoff. PING_TEXT stays the second.
+export const WORK_PING_TEXT = 'Ping 1/2 from the handoff-trigger mod (not a user prompt). If your last reply asked the user something, reply one line and do nothing else. Otherwise, if no background task or agent is running and your last reply stated a Next step you can run now, do it. Else reply with one line.'
 // A continued session under a standing grant parked work "until the handoff"
 // it expected; the mod's continue prompts say it runs by itself.
 const PARK_NOTE = 'The handoff fires by itself while you work; never park work for it.'
@@ -586,7 +589,8 @@ async function fire($: EngineInterface, armedSpell: number): Promise<void> {
   if (pings < PINGS) {
     pings += 1
     $.ui.toast(`Keeping the prompt cache warm (${pings}/${PINGS})`)
-    const { drop } = await $.prompt.submit({ text: PING_TEXT }).catch(() => ({ drop: 'rejected' }))
+    const text = pings === 1 ? WORK_PING_TEXT : PING_TEXT
+    const { drop } = await $.prompt.submit({ text }).catch(() => ({ drop: 'rejected' }))
     // A person prompt during the submit owns the spell now.
     if (spell !== armedSpell) return
     if (!drop) return
