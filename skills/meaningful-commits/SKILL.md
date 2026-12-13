@@ -37,7 +37,7 @@ No prod+test pair (docs, config, single-file fix, already-finished work)? One co
 
 Committing compiles nothing and runs no tests. Verification lives in two places only:
 
-- **The task:** the tests its change touches, run while writing it (before any committing starts).
+- **The task:** the tests its change touches, run while writing it (before that pair is committed).
 - **The PR gate:** build, lint and the full suite, once, before opening the PR (skill:open-pr Step 0).
 
 Splitting finished work into commits never rebuilds or retests per commit, even when commits may not build alone (cross-cutting signature changes). Commit in dependency order where cheap; bisect a broken middle commit with `git bisect skip`.
