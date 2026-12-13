@@ -1,0 +1,254 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+
+const LANE = join(import.meta.dirname, 'lane.js');
+const RULES = join(import.meta.dirname, 'RULES.md');
+const AsyncFunction = (async () => {}).constructor;
+const GATE = { cmd: '~/.claude/scripts/gate task', expectedMin: 10 };
+
+const t = (id, needs = []) => ({ id, title: `title ${id}`, brief: `brief ${id}`, needs, expectedMin: 5, check: `check ${id}` });
+
+const base = (patch = {}) => ({ rules: 'RULES-TEXT', commit: true, gate: GATE, tasks: [t('A')], ...patch });
+
+function defaults(label) {
+  const [role, rest] = label.split(':');
+  const id = rest.split('#')[0];
+  const answers = {
+    impl: { status: 'DONE', branch: `b-${id}`, commit: `c-${id}`, tree: `t-${id}`, workdir: `/w/${id}`, summary: 'ok' },
+    gate: { exit: 0, log: `/logs/${id}.log`, tree: `t-${id}` },
+    review: { verdict: 'APPROVE', findings: [] },
+    fix: { status: 'DONE', commit: `c2-${id}`, tree: `t2-${id}` },
+  };
+
+  return answers[role];
+}
+
+function answerFor(answers, prompt, opts) {
+  const given = answers[opts.label];
+  if (!(opts.label in answers)) return defaults(opts.label);
+  if (typeof given === 'function') return given(prompt, opts);
+
+  return given;
+}
+
+// load() runs inside each test, so a missing lane.js fails every case on its own.
+async function runLane(args, answers = {}, { delay = 1 } = {}) {
+  const body = readFileSync(LANE, 'utf8').replace('export const meta', 'const meta');
+  const calls = [];
+  const logs = [];
+  let open = 0;
+  let maxOpen = 0;
+  const agent = async (prompt, opts) => {
+    calls.push({ prompt, opts });
+    const impl = opts.label.startsWith('impl:');
+    if (impl) maxOpen = Math.max(maxOpen, ++open);
+    await new Promise((r) => setTimeout(r, delay));
+    if (impl) open--;
+
+    return answerFor(answers, prompt, opts);
+  };
+  const fn = new AsyncFunction('agent', 'log', 'phase', 'args', 'parallel', 'pipeline', 'workflow', 'budget', body);
+  const run = fn(agent, (m) => logs.push(String(m)), () => {}, args, null, null, null, null);
+  const settled = await run.then((result) => ({ result }), (error) => ({ error }));
+
+  return { ...settled, calls, logs, maxOpen };
+}
+
+const labels = (calls) => calls.map((c) => c.opts.label);
+
+const call = (calls, label) => calls.find((c) => c.opts.label === label);
+
+const red = (log = '/logs/A.log') => ({ exit: 1, log, tree: 't-A' });
+
+describe('FEATURE: lane.js', () => {
+  for (const [name, patch, msg] of [
+    ['models.impl fable', { models: { impl: 'fable' } }, /lane: Fable is not allowed on routine roles/],
+    ['a cycle', { tasks: [t('A', ['B']), t('B', ['A'])] }, /lane: .*cycle/],
+    ['an unknown need', { tasks: [t('A', ['Z'])] }, /lane: .*unknown need Z/],
+    ['empty rules', { rules: '' }, /lane: .*rules/],
+    ['commit not true', { commit: 'yes' }, /lane: .*commit/],
+    ['duplicate ids', { tasks: [t('A'), t('A')] }, /lane: .*duplicate/],
+    ['expectedMin 0', { tasks: [{ ...t('A'), expectedMin: 0 }] }, /lane: .*expectedMin/],
+  ]) {
+    it(`1. WHEN ${name} THEN it throws before any agent call`, async () => {
+      const { error, calls } = await runLane(base(patch));
+
+      assert.match(error?.message ?? 'no throw', msg);
+      assert.equal(calls.length, 0);
+    });
+  }
+
+  it('2. WHEN T2 needs T1 THEN impl:T2 starts only after T1 is done', async () => {
+    const { result, calls } = await runLane(base({ tasks: [t('T2', ['T1']), t('T1')] }));
+    const order = labels(calls);
+
+    assert.ok(order.indexOf('impl:T2') > order.indexOf('review:T1'), order.join(' '));
+    assert.deepEqual(result.done.map((d) => d.id).sort(), ['T1', 'T2']);
+  });
+
+  it('3. WHEN a task is done THEN done carries the impl branch and the last commit and tree', async () => {
+    const plain = await runLane(base());
+    const fixed = await runLane(base(), { 'review:A': { verdict: 'CHANGES', findings: ['x'] } });
+
+    assert.deepEqual(plain.result.done, [{ id: 'A', branch: 'b-A', commit: 'c-A', tree: 't-A' }]);
+    assert.deepEqual(fixed.result.done, [{ id: 'A', branch: 'b-A', commit: 'c2-A', tree: 't2-A' }]);
+  });
+
+  it('4. WHEN 5 independent tasks run with maxParallel 2 THEN at most 2 impl agents are open', async () => {
+    const tasks = ['A', 'B', 'C', 'D', 'E'].map((id) => t(id));
+    const { result, maxOpen } = await runLane(base({ tasks, maxParallel: 2 }));
+
+    assert.equal(maxOpen, 2);
+    assert.equal(result.done.length, 5);
+  });
+
+  it('5. WHEN impl returns BLOCKED THEN dependents are skipped with because, independents still done, each skip logged', async () => {
+    const tasks = [t('A'), t('B', ['A']), t('C', ['B']), t('D')];
+    const blocked = { status: 'BLOCKED', branch: 'b-A', commit: '', tree: '', workdir: '/w/A', summary: 'stuck' };
+    const { result, logs } = await runLane(base({ tasks }), { 'impl:A': blocked });
+
+    assert.deepEqual(result.done.map((d) => d.id), ['D']);
+    assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'impl']]);
+    assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }, { id: 'C', because: 'B' }]);
+    assert.ok(logs.some((l) => /skipped B because A/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /skipped C because B/.test(l)), logs.join('\n'));
+    assert.ok(logs.some((l) => /failed A at impl/.test(l)), logs.join('\n'));
+  });
+
+  it('6. WHEN the gate is red once THEN one fix, a green gate and done; red twice THEN failed at stage gate', async () => {
+    const once = await runLane(base(), { 'gate:A': red() });
+    const twice = await runLane(base(), { 'gate:A': red(), 'gate:A#1': red('/logs/A-1.log') });
+
+    assert.deepEqual(labels(once.calls), ['impl:A', 'gate:A', 'fix:A#1', 'gate:A#1', 'review:A#1']);
+    assert.equal(once.result.done.length, 1);
+    assert.deepEqual(labels(twice.calls), ['impl:A', 'gate:A', 'fix:A#1', 'gate:A#1']);
+    assert.deepEqual(twice.result.failed.map((f) => [f.id, f.stage, f.log]), [['A', 'gate', '/logs/A-1.log']]);
+    assert.ok(twice.logs.some((l) => /failed A at gate/.test(l)), twice.logs.join('\n'));
+  });
+
+  it('7. WHEN review says CHANGES THEN fix then APPROVE is done; BLOCK THEN failed with no fix agent', async () => {
+    const changes = await runLane(base(), { 'review:A': { verdict: 'CHANGES', findings: ['rename x'] } });
+    const block = await runLane(base(), { 'review:A': { verdict: 'BLOCK', findings: ['wrong design'] } });
+
+    assert.deepEqual(labels(changes.calls), ['impl:A', 'gate:A', 'review:A', 'fix:A#1', 'gate:A#1', 'review:A#1']);
+    assert.match(call(changes.calls, 'fix:A#1').prompt, /rename x/);
+    assert.equal(changes.result.done.length, 1);
+    assert.deepEqual(labels(block.calls), ['impl:A', 'gate:A', 'review:A']);
+    assert.deepEqual(block.result.failed.map((f) => [f.id, f.stage]), [['A', 'review']]);
+    assert.match(block.result.failed[0].reason, /wrong design/);
+  });
+
+  it('8. WHEN any stage returns null THEN the task is stopped and its dependents skipped', async () => {
+    const tasks = [t('A'), t('B', ['A'])];
+    for (const stage of ['impl:A', 'gate:A', 'review:A', 'fix:A#1']) {
+      const answers = stage === 'fix:A#1' ? { 'gate:A': red(), [stage]: null } : { [stage]: null };
+      const { result } = await runLane(base({ tasks }), answers);
+
+      assert.deepEqual(result.stopped, ['A'], stage);
+      assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }], stage);
+      assert.deepEqual(result.done, [], stage);
+    }
+  });
+
+  it('9. WHEN prompts are built THEN each starts with rules and has Expected: <n> min; impl and fix carry Gate: lane, Commit: yes, Check: <check>; review has the gate log path and exit', async () => {
+    const { calls } = await runLane(base(), { 'gate:A': red(), 'gate:A#1': { exit: 0, log: '/logs/A-1.log', tree: 't2-A' } });
+
+    for (const c of calls) {
+      const n = c.opts.label.startsWith('gate:') ? 10 : 5;
+      assert.ok(c.prompt.startsWith(`RULES-TEXT\nExpected: ${n} min\n`), c.opts.label);
+    }
+    for (const label of ['impl:A', 'fix:A#1']) {
+      const prompt = call(calls, label).prompt;
+      for (const key of ['Gate: lane', 'Commit: yes', 'Check: check A']) assert.ok(prompt.includes(key), `${label} ${key}`);
+    }
+    assert.ok(call(calls, 'impl:A').prompt.includes('brief A'));
+    assert.ok(call(calls, 'fix:A#1').prompt.includes('/logs/A.log'));
+    assert.ok(call(calls, 'gate:A').prompt.includes(GATE.cmd));
+    const review = call(calls, 'review:A#1').prompt;
+    assert.ok(review.includes('/logs/A-1.log'), review);
+    assert.match(review, /exit 0/);
+    assert.ok(review.includes('c2-A') && review.includes('t2-A') && review.includes('brief A'), review);
+  });
+
+  it('10. WHEN maxParallel > 1 THEN impl uses isolation worktree and a task with needs merges each need branch in needs order; maxParallel 1 THEN no isolation and no merge lines', async () => {
+    const tasks = [t('A'), t('B'), t('C', ['A', 'B']), t('D', ['B', 'A'])];
+    const wide = await runLane(base({ tasks, maxParallel: 3 }));
+    const narrow = await runLane(base({ tasks, maxParallel: 1 }));
+    const promptC = call(wide.calls, 'impl:C').prompt;
+    const promptD = call(wide.calls, 'impl:D').prompt;
+
+    assert.equal(call(wide.calls, 'impl:A').opts.isolation, 'worktree');
+    assert.ok(promptC.indexOf('git merge --no-edit b-A') > -1, promptC);
+    assert.ok(promptC.indexOf('git merge --no-edit b-A') < promptC.indexOf('git merge --no-edit b-B'), promptC);
+    assert.ok(promptD.indexOf('git merge --no-edit b-B') < promptD.indexOf('git merge --no-edit b-A'), promptD);
+    assert.match(promptC, /conflict.*abort the merge and return BLOCKED/i);
+    assert.ok(!call(wide.calls, 'impl:A').prompt.includes('git merge'));
+    assert.equal(narrow.result.done.length, 4);
+    assert.ok(narrow.calls.every((c) => !('isolation' in c.opts)));
+    assert.ok(narrow.calls.every((c) => !c.prompt.includes('git merge')));
+  });
+
+  it('11. WHEN gate, review and fix run THEN their role text starts with cd <impl workdir> and their opts have no isolation', async () => {
+    const { calls } = await runLane(base({ maxParallel: 3 }), { 'gate:A': red() });
+    const later = calls.filter((c) => !c.opts.label.startsWith('impl:'));
+
+    assert.deepEqual(labels(later), ['gate:A', 'fix:A#1', 'gate:A#1', 'review:A#1']);
+    for (const c of later) {
+      const head = c.prompt.split('\n').slice(2).join('\n');
+      assert.ok(head.startsWith('cd /w/A'), `${c.opts.label}: ${head}`);
+      assert.ok(!('isolation' in c.opts), c.opts.label);
+    }
+  });
+
+  it('12. WHEN models are not given THEN every role is opus, the gate has effort low, impl/fix use executor and review code-reviewer; models.review overrides', async () => {
+    const plain = await runLane(base(), { 'gate:A': red() });
+    const custom = await runLane(base({ models: { review: 'sonnet' } }));
+    const byRole = (calls, role) => calls.filter((c) => c.opts.label.startsWith(`${role}:`));
+
+    assert.ok(plain.calls.every((c) => c.opts.model === 'opus'));
+    assert.ok(byRole(plain.calls, 'gate').every((c) => c.opts.effort === 'low' && !('agentType' in c.opts)));
+    assert.ok([...byRole(plain.calls, 'impl'), ...byRole(plain.calls, 'fix')].every((c) => c.opts.agentType === 'executor'));
+    assert.ok(byRole(plain.calls, 'review').every((c) => c.opts.agentType === 'code-reviewer'));
+    assert.equal(call(custom.calls, 'review:A').opts.model, 'sonnet');
+    assert.equal(call(custom.calls, 'impl:A').opts.model, 'opus');
+  });
+
+  it('13. WHEN gate is null THEN no gate agent runs and review follows impl', async () => {
+    const { result, calls } = await runLane(base({ gate: null }));
+
+    assert.deepEqual(labels(calls), ['impl:A', 'review:A']);
+    assert.match(call(calls, 'review:A').prompt, /Gate: none/);
+    assert.equal(result.done.length, 1);
+  });
+
+  it('14. WHEN lane.js is read THEN no audit/cold/recheck/critic label is used and it calls no Date.now, Math.random, argless new Date, require or import', async () => {
+    const src = readFileSync(LANE, 'utf8');
+    const { calls } = await runLane(base(), { 'review:A': { verdict: 'CHANGES', findings: ['x'] } });
+
+    assert.doesNotMatch(src, /audit|cold|recheck|critic/i);
+    assert.doesNotMatch(src, /Date\.now|Math\.random|new Date\(\s*\)|\brequire\s*\(|\bimport\b/);
+    assert.ok(labels(calls).every((l) => /^(impl|gate|review|fix):A(#\d+)?$/.test(l)), labels(calls).join(' '));
+  });
+
+  it('15. WHEN RULES.md is read THEN it is ≤ 40 lines and carries the budget, wait, check, commit, plan-review and model rules, with no machine path', () => {
+    const text = readFileSync(RULES, 'utf8');
+    const lines = text.trimEnd().split('\n');
+
+    assert.ok(lines.length <= 40, `${lines.length} lines`);
+    for (const key of [
+      'Expected: <N> min',
+      '2×N',
+      '~/.claude/scripts/await-exit <log> 260',
+      '`timeout: 270000`',
+      'gate full',
+      'Commit: yes',
+      "agentType: 'critic'",
+      "model: 'opus'",
+      'above 20 tasks',
+      'fable',
+    ]) assert.ok(text.includes(key), key);
+    assert.doesNotMatch(text, /(?<![\w.-])\/home\/[a-z0-9_-]+\//);
+  });
+});
