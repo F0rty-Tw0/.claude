@@ -9,7 +9,7 @@ const SCRIPT = join(import.meta.dirname, 'claude-resume');
 const TZ = 'Europe/Copenhagen';
 const SESSION = 'abcdef12-3456';
 const UNIT = 'claude-resume-abcdef12';
-const SUFFIX = ' Start any gate or build with run_in_background and a timeout that covers it (up to 7200000).';
+const SUFFIX = ' Start any gate or build with run_in_background and wait with ~/.claude/scripts/await-exit <log> 260.';
 const BARE_TOOLS = ['bash', 'env', 'date', 'mkdir', 'rm', 'cat', 'stat', 'head', 'cut', 'tr', 'nice', 'touch', 'printf', 'sed'];
 // 2026-12-14 19:00 CET, and the noon before it.
 const AT = 1797271200;
@@ -105,12 +105,12 @@ describe('claude-resume', () => {
     assert.equal(when(1797163200, 'resets soon').status, 2);
   });
 
-  it('arm: systemd-run argv, state file with CLAUDE_BIN, printed line', () => {
+  it('arm: systemd-run argv with the arming PATH, state file with CLAUDE_BIN, printed line', () => {
     const c = fresh();
     const out = cr(c.env, 'arm', '--session', SESSION, '--cwd', '/w dir', '--transcript', '/w/t.jsonl', '--at', String(AT), '--handoff', '~/.claude/handoffs/h.md');
     assert.equal(out.status, 0, out.stderr);
     assert.equal(out.stdout, `armed ${UNIT} ${AT}\n`);
-    const runLine = `${c.bin}/systemd-run --user --unit=${UNIT} --on-calendar=2026-12-14 19:05:00 --timer-property=AccuracySec=30s -- ${SCRIPT} fire --session ${SESSION}`;
+    const runLine = `${c.bin}/systemd-run --user --unit=${UNIT} --setenv=PATH=${c.env.PATH} --on-calendar=2026-12-14 19:05:00 --timer-property=AccuracySec=30s -- ${SCRIPT} fire --session ${SESSION}`;
     const stopLine = `${c.bin}/systemctl --user stop ${UNIT}.timer`;
     // An earlier timer for the same session goes first, so a re-arm for a new reset can reuse the unit name.
     assert.equal(c.calls(), `${stopLine}\n${runLine}\n`);

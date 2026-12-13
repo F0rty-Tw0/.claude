@@ -128,7 +128,7 @@ The main Claude Code settings file. Key sections:
 
   // Environment variables
   "env": {
-    "BASH_MAX_TIMEOUT_MS": "1800000", // 30-minute bash timeout
+    "BASH_MAX_TIMEOUT_MS": "270000", // 270 s cap per foreground call; long runs go to run_in_background
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1", // Enable native agent teams
   },
 
