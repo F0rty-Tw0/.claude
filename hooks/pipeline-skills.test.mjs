@@ -57,3 +57,27 @@ describe('test-driven-development skill', () => {
     assert.ok(skill.includes("Run only the tests the change touches (`~/.claude/scripts/gate task` where the repo has `.claude/gate.json`); the full suite runs once before the PR or merge (AGENTS.md Evidence). Report every failure by name, including ones you didn't cause."));
   });
 });
+
+describe('batched merges and gate reuse (H)', () => {
+  const sdd = read('skills/subagent-driven-development/SKILL.md');
+  const flow = read('skills/flow/SKILL.md');
+
+  test('SDD re-runs gate task with a cache hit and integrates parallel branches through merge-batch', () => {
+    assert.ok(sdd.includes("A task's spec check and each fix round re-run only the task's own tests (`gate task` when the repo has `.claude/gate.json`; the reviewer's re-run of it hits the cache)"));
+    assert.ok(sdd.includes('Their branches return after review and integrate through one `merge-batch`.'));
+  });
+
+  test('flow batches merges at FINISH, gates EXECUTE on gate full, and keeps Batched merges before Handoff chain', () => {
+    assert.ok(flow.includes('Several authorized branches from one run (lanes, parallel agents) → one `merge-batch` call, not one merge and gate each.'));
+    assert.match(flow, /^\| EXECUTE .*a repo with `\.claude\/gate\.json`: `gate full` green/m);
+    const at = flow.indexOf('\n## Batched merges\n');
+    assert.ok(at > 0 && at < flow.indexOf('\n## Handoff chain\n'));
+    const section = flow.slice(at, flow.indexOf('\n## Handoff chain\n'));
+    for (const word of ['36 h', '48 h', 'merge-batch --stale', 'publish-partial', 'publish-blocked', 'base-red', 'depends', 'never force']) assert.ok(section.includes(word), word);
+  });
+
+  test('finishing and proof.md reuse a cached gate', () => {
+    assert.ok(read('skills/finishing-a-development-branch/SKILL.md').includes('`~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once)'));
+    assert.ok(read('skills/code-review/references/proof.md').includes('that hit counts as the re-run'));
+  });
+});
