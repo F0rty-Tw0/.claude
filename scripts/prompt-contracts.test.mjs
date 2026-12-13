@@ -288,3 +288,10 @@ describe('SDD per-round report path', () => {
     for (const f of files) assert.doesNotMatch(read(join('workflows', f)), /-task-\$\{[^}]+\}\.md/, f);
   });
 });
+
+describe('html-output republish', () => {
+  it('the cloud bullet fetches the live version and skips an identical publish', () => {
+    const line = read('skills/html-output/SKILL.md').split('\n').find((l) => l.startsWith('- `true` (cloud session)'));
+    for (const s of ['live version', 'skip the publish', 'get_artifact', 'as the base']) assert.ok(line.includes(s), s);
+  });
+});
