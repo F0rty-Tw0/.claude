@@ -242,3 +242,11 @@ describe('Retro A wait and gate reuse in agents', () => {
     for (const s of ['`.claude/gate.json`', '`~/.claude/scripts/gate task`', 'cache hit', 'tree hash', '~/.claude/scripts/await-exit <log> 260']) assert.ok(t.includes(s), s);
   });
 });
+
+describe('Retro M critic pin', () => {
+  it('critic frontmatter pins model: opus and CLAUDE.md lists it with the opus agents', () => {
+    assert.match(read('agents/critic.md').split('---')[1], /^model: opus$/m);
+    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Model is per-agent.**'));
+    assert.match(line.split('`inherit`')[0], /critic/);
+  });
+});
