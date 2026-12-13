@@ -78,7 +78,7 @@ Approved branches from one run (lanes, parallel agents, a `lane.js` `done` list)
 
 - Start the merger when the queue reaches `merge.batch` (default 4), when the last building lane ends, or when a queued branch is 36 h old. APPROVEs that arrive while it runs wait for the next batch.
 - On return: merged → drop; `moved`, `conflict`, `culprit` or `depends` → a fix task for that lane with its log; `red` → the `unmerged` items stay queued with no automatic retry and one fix task gets the batch log; `base-red` → one fix task on the target, and the queue holds until the target is green.
-- `publish-partial` → re-queue the rest (their trees are cached). A branch GitHub called behind first gets `git merge --no-edit <remote>/<target>` and a plain push (never force) under the grant that names merges, then goes back in the queue with its new sha. `publish-blocked` → run the printed command once the blocker is gone; a dirty main root is the user's (under a grant put it under Blocked, else ask).
+- `publish-partial` → re-queue the rest (their trees are cached). A branch GitHub called behind first gets `git merge --no-edit <remote>/<target>` and a plain push (never force) under a grant that names pushing (else ask), then goes back in the queue with its new sha. `publish-blocked` → run the printed command once the blocker is gone; a dirty main root is the user's (under a grant put it under Blocked, else ask).
 - No branch lives over 48 h unmerged (`merge-batch --stale`). A branch at 48 h still unapproved is in no queue: under a grant, queue its reviewed prefix when every task commit on it is green, or split the remaining tasks into a new lane, and log the choice as a Decision; without a grant, ping the user.
 
 ## Handoff chain
