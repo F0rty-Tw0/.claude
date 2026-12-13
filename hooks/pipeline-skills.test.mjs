@@ -114,3 +114,11 @@ describe('CLAUDE.md CPU-heavy runs (H)', () => {
     assert.ok(read('CLAUDE.md').includes('`cpu-lock gate` also queues for one of 4 build slots (`~/.cache/build-slot/slots` changes the count live).'));
   });
 });
+
+describe('plan task format', () => {
+  test('the task template carries a Real use line and a UI task never says none', () => {
+    const format = read('skills/plan/references/task-format.md');
+    assert.ok(format.includes('**Real use:** <command that drives the real app or CLI on a real or user-supplied input> → <screenshot or output file the implementer Reads> | none — <why: no user-visible behavior>'));
+    assert.match(format, /A UI or product-facing task never says `none`/);
+  });
+});
