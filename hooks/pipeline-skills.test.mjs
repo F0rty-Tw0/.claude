@@ -48,3 +48,12 @@ describe('flow skill', () => {
     assert.match(d8, /`next: flow --stacked --resume <plan folder>` in Next step and `commits authorized: yes \(flow --stacked launch <date>\)`, plus the user's launch words verbatim, under Standing grants/);
   });
 });
+
+describe('test-driven-development skill', () => {
+  const skill = read('skills/test-driven-development/SKILL.md');
+
+  test('Verify GREEN runs only the touched tests; the full suite runs once before the PR', () => {
+    assert.doesNotMatch(skill, /full test command/);
+    assert.ok(skill.includes("Run only the tests the change touches (`~/.claude/scripts/gate task` where the repo has `.claude/gate.json`); the full suite runs once before the PR or merge (AGENTS.md Evidence). Report every failure by name, including ones you didn't cause."));
+  });
+});
