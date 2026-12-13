@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# claude-resume: resume a Claude session after a usage limit resets, through a
+# transient user systemd timer that outlives the session's process.
+#
+#   claude-resume when --reset-text 'resets Dec 14, 7pm (Europe/Copenhagen)'
+#       Print the reset as epoch seconds. Exit 2 when the text does not match.
+#   claude-resume arm --session ID --cwd DIR --transcript FILE --at EPOCH [--handoff FILE]
+#       Write ~/.claude/state/resume/ID.env and start timer claude-resume-<first 8 of ID>
+#       at EPOCH + 5 min. Prints "armed <unit> <EPOCH>".
+#   claude-resume fire --session ID
+#       Run by the timer: one headless claude run, unless cancelled, switched off
+#       (~/.claude/state/auto-resume.off) or the transcript changed since the limit.
+#   claude-resume cancel --session ID
+#       Stop the timer and remove the state file.
+#
+# Exits: 0 ok; 2 usage or no `when` match; 3 no systemd-run or claude not on PATH.
+# CLAUDE_RESUME_NOW (epoch s) stands in for the clock in tests.
+# Skipped: surviving a reboot (transient units die with the user manager). Add a
+# persistent unit if a reboot during a limit ever shows up.
+set -euo pipefail
+
+STATE_DIR="$HOME/.claude/state/resume"
+OFF_FILE="$HOME/.claude/state/auto-resume.off"
+LOG_DIR="$HOME/.cache/claude-resume"
+SUFFIX=' Start any gate or build with run_in_background and a timeout that covers it (up to 7200000).'
+NOW="${CLAUDE_RESUME_NOW:-$(date +%s)}"
+
+usage() {
+  echo "claude-resume: $1" >&2
+  exit 2
+}
+
+# Epoch seconds of "<date> <time>" read as wall time in zone $1.
+epoch_in() {
+  date -d "TZ=\"$1\" $2" +%s || usage "cannot read the date in: $2 ($1)"
+}
+
+cmd_when() {
+  local re='resets (([A-Z][a-z]{2}) ([0-9]{1,2}), )?([0-9]{1,2})(:[0-9]{2})?(am|pm) \(([^)]+)\)'
+  [[ $RESET_TEXT =~ $re ]] || usage "no reset time in: $RESET_TEXT"
+  local month="${BASH_REMATCH[2]}" day="${BASH_REMATCH[3]}" tz="${BASH_REMATCH[7]}"
+  local clock="${BASH_REMATCH[4]}${BASH_REMATCH[5]}${BASH_REMATCH[6]}"
+  local at
+
+  if [[ -n $month ]]; then
+    local year
+    year="$(TZ="$tz" date -d "@$NOW" +%Y)"
+    at="$(epoch_in "$tz" "$month $day $year $clock")"
+    ((at >= NOW - 86400)) || at="$(epoch_in "$tz" "$month $day $((year + 1)) $clock")"
+  else
+    local today tomorrow
+    today="$(TZ="$tz" date -d "@$NOW" +%F)"
+    at="$(epoch_in "$tz" "$today $clock")"
+    if ((at <= NOW)); then
+      tomorrow="$(TZ="$tz" date -d "$today + 1 day" +%F)"
+      at="$(epoch_in "$tz" "$tomorrow $clock")"
+    fi
+  fi
+
+  echo "$at"
+}
+
+cmd_arm() {
+  [[ -n $CWD && -n $TRANSCRIPT && $AT =~ ^[0-9]+$ ]] || usage 'arm needs --cwd, --transcript and a numeric --at'
+  if ! command -v systemd-run >/dev/null; then
+    echo 'claude-resume: no systemd-run' >&2
+    exit 3
+  fi
+  local claude_bin
+  if ! claude_bin="$(command -v claude)"; then
+    echo 'claude-resume: claude not on PATH' >&2
+    exit 3
+  fi
+
+  mkdir -p "$STATE_DIR"
+  {
+    printf 'SESSION=%q\n' "$SESSION"
+    printf 'CWD=%q\n' "$CWD"
+    printf 'TRANSCRIPT=%q\n' "$TRANSCRIPT"
+    printf 'HANDOFF=%q\n' "$HANDOFF"
+    printf 'LIMIT_AT=%q\n' "$NOW"
+    printf 'AT=%q\n' "$AT"
+    printf 'CLAUDE_BIN=%q\n' "$claude_bin"
+  } >"$STATE_FILE"
+
+  # A timer left from an earlier reset holds the unit name; a re-arm replaces it.
+  systemctl --user stop "$UNIT.timer" >/dev/null 2>&1 || true
+  systemd-run --user --unit="$UNIT" --on-calendar="$(date -d "@$((AT + 300))" '+%F %T')" \
+    --timer-property=AccuracySec=30s -- "$0" fire --session "$SESSION"
+  echo "armed $UNIT $AT"
+}
+
+cmd_fire() {
+  [[ -f $STATE_FILE ]] || exit 0
+  [[ ! -e $OFF_FILE ]] || exit 0
+  # shellcheck source=/dev/null
+  source "$STATE_FILE"
+  # A missing transcript counts as unchanged.
+  local mtime
+  mtime="$(stat -c %Y "$TRANSCRIPT" 2>/dev/null || echo 0)"
+  ((mtime <= LIMIT_AT + 60)) || exit 0
+
+  rm -f "$STATE_FILE"
+  mkdir -p "$LOG_DIR"
+  local text
+  local -a resume=()
+  if [[ -n $HANDOFF ]]; then
+    text="Continue from the handoff in $HANDOFF: read it, run its Verify command, then do its Next step.$SUFFIX"
+  else
+    resume=(--resume "$SESSION")
+    text="The usage limit has reset (hit at $(date -d "@$LIMIT_AT" +%H:%M)). Check what is still running (tasks, agents, git status), then continue the work from where it stopped. The handoff fires by itself while you work; never park work for it.$SUFFIX"
+  fi
+
+  # shellcheck disable=SC2153 # CLAUDE_BIN comes from the sourced state file.
+  cd "$CWD" && nice -n 10 "$CLAUDE_BIN" "${resume[@]}" -p "$text" >>"$LOG_DIR/$UNIT.log" 2>&1
+}
+
+cmd_cancel() {
+  systemctl --user stop "$UNIT.timer" >/dev/null 2>&1 || true
+  rm -f "$STATE_FILE"
+}
+
+[[ $# -ge 1 ]] || usage 'usage: claude-resume when|arm|fire|cancel [options]'
+SUBCOMMAND="$1"
+shift
+SESSION='' CWD='' TRANSCRIPT='' AT='' HANDOFF='' RESET_TEXT=''
+while [[ $# -gt 0 ]]; do
+  [[ $# -ge 2 ]] || usage "$1 needs a value"
+  case "$1" in
+    --session) SESSION="$2" ;;
+    --cwd) CWD="$2" ;;
+    --transcript) TRANSCRIPT="$2" ;;
+    --at) AT="$2" ;;
+    --handoff) HANDOFF="$2" ;;
+    --reset-text) RESET_TEXT="$2" ;;
+    *) usage "unknown option $1" ;;
+  esac
+  shift 2
+done
+
+if [[ $SUBCOMMAND == when ]]; then
+  cmd_when
+  exit 0
+fi
+
+# The session id names a file and a unit: letters, digits and dashes only.
+[[ $SESSION =~ ^[A-Za-z0-9-]+$ ]] || usage "$SUBCOMMAND needs --session <id>"
+UNIT="claude-resume-${SESSION:0:8}"
+STATE_FILE="$STATE_DIR/$SESSION.env"
+
+case "$SUBCOMMAND" in
+  arm) cmd_arm ;;
+  fire) cmd_fire ;;
+  cancel) cmd_cancel ;;
+  *) usage "unknown subcommand $SUBCOMMAND" ;;
+esac
