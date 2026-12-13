@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, FsStat, On, SessionCompactInput, SessionCompactResult, SessionMessage, SessionSendInput, SessionSendResult, ToolCallInput, TurnCompleteInput } from 'claude-code'
 
-import { HANDOFF_ARGS, PING_TEXT } from './idle'
+import { HANDOFF_ARGS, PING_TEXT, WORK_PING_TEXT } from './idle'
 
 // FLOW_MS in idle.ts: how long a vetoed flow may take before it times out.
 const FLOW_MS = 10 * 60_000
@@ -306,7 +306,8 @@ function slashed(path: string) {
 }
 
 function isPing(submit: Submit) {
-  return submit.text === PING_TEXT && submit.origin === 'plugin' && submit.asUser === undefined
+  const isPingText = submit.text === PING_TEXT || submit.text === WORK_PING_TEXT
+  return isPingText && submit.origin === 'plugin' && submit.asUser === undefined
 }
 
 test('a main auto compaction is vetoed with a toast', async ($, on) => {

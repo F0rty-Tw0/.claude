@@ -1,6 +1,6 @@
 import type { AgentInfo, AgentStatus, EngineInterface, On, SessionCompactInput, SessionCompactSkipped, SessionEndInput, TurnCompleteInput, TurnStartInput } from 'claude-code'
 
-import { BOUNDARY_SHARE, CHAIN_MAX, fillShare, isGranted } from './boundary'
+import { BOUNDARY_SHARE, CHAIN_MAX, fillShare, grantsPointer, isGranted } from './boundary'
 
 // ponytail: the prompt-cache TTL is assumed 1h, not detected. A mod can't read
 // it ($.fs.read stops at 4 MiB, $.session.usage has no TTL breakdown); on a 5m
@@ -13,6 +13,9 @@ const PINGS = 2
 
 // A reply is needed: the harness rejects a turn with no visible output.
 export const PING_TEXT = 'Prompt-cache keepalive ping from the handoff-trigger mod. Reply with one line of at most five words saying the cache is kept warm, and do nothing else: no tools, no work.'
+// The first wake's ping: a session that stopped with a runnable Next step
+// takes it instead of idling into a handoff. PING_TEXT stays the second.
+export const WORK_PING_TEXT = 'Ping 1/2 from the handoff-trigger mod (not a user prompt). If your last reply asked the user something, reply one line and do nothing else. Otherwise, if no background task or agent is running and your last reply stated a Next step you can run now, do it. Else reply with one line.'
 // A continued session under a standing grant parked work "until the handoff"
 // it expected; the mod's continue prompts say it runs by itself.
 const PARK_NOTE = 'The handoff fires by itself while you work; never park work for it.'
@@ -80,6 +83,8 @@ let continuedFrom: string | undefined
 // Bumped on every person prompt, commands too: a warm /cost moves neither
 // spell nor handoffPath.
 let personSeen = 0
+// When a person last typed. session.end keeps it: the person is still there.
+let lastPersonAt: number | undefined
 
 // --- Handoff in place of auto-compaction: state ---
 // In this file, not its own module: the loader follows $ only into functions
@@ -137,6 +142,21 @@ let isOwnClear = false
 // continue, with no person prompt since, takes the unattended cap.
 let idleVetoSeen: number | undefined
 
+type Activity = {
+  readonly spell: number
+  readonly personSeen: number
+  readonly lastPersonAt: number | undefined
+  readonly continuedFrom: string | undefined
+  readonly handoffPath: string | undefined
+}
+
+// The idle path's state the grant guard and the quota hooks read; no $.
+export function activity(): Activity {
+  const current: Activity = { spell, personSeen, lastPersonAt, continuedFrom, handoffPath }
+
+  return current
+}
+
 export function idle(on: On): void {
   lastResponseAt = undefined
   handoffPath = undefined
@@ -154,6 +174,7 @@ export function idle(on: On): void {
   unattended = 0
   continuedFrom = undefined
   personSeen = 0
+  lastPersonAt = undefined
   flowState = 'off'
   deadline = 0
   asked = new Map()
@@ -245,6 +266,7 @@ export function idle(on: On): void {
     // Both reads before check 2; no await from there to setting pending, so
     // two overlapping person prompts can't both reach check 5.
     const now = await $.clock.now()
+    lastPersonAt = now
     const sessionId = await $.session.id()
 
     if (pending) {
@@ -451,13 +473,15 @@ async function grantedFill($: EngineInterface, tokens: number | undefined, model
   const text = await readHandoff($, from)
   if (text === undefined) return 0
 
-  const isGrantedText = isGranted(text)
+  const pointer = grantsPointer(text)
+  const grants = pointer === undefined ? undefined : await readHandoff($, pointer)
+  const isGrantedText = isGranted(text, grants)
   if (!isGrantedText) return 0
 
   return fillShare(tokens, modelWindow, compactWindow)
 }
 
-// The handoff's text, `~` expanded; undefined when the home lookup or the read
+// A handoff's or grants file's text, `~` expanded; undefined when the home lookup or the read
 // fails, so either one means "not granted".
 async function readHandoff($: EngineInterface, path: string): Promise<string | undefined> {
   try {
@@ -586,7 +610,8 @@ async function fire($: EngineInterface, armedSpell: number): Promise<void> {
   if (pings < PINGS) {
     pings += 1
     $.ui.toast(`Keeping the prompt cache warm (${pings}/${PINGS})`)
-    const { drop } = await $.prompt.submit({ text: PING_TEXT }).catch(() => ({ drop: 'rejected' }))
+    const text = pings === 1 ? WORK_PING_TEXT : PING_TEXT
+    const { drop } = await $.prompt.submit({ text }).catch(() => ({ drop: 'rejected' }))
     // A person prompt during the submit owns the spell now.
     if (spell !== armedSpell) return
     if (!drop) return

@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 import type { AgentInfo, FsStat, On, PromptSubmitResult, TurnCompleteInput } from 'claude-code'
 
-import { HANDOFF_ARGS, PING_TEXT } from './idle'
+import { HANDOFF_ARGS, PING_TEXT, WORK_PING_TEXT } from './idle'
 
 // TTL_MS − LEAD_MS in idle.ts: how long an armed timer waits.
 const WAKE_MS = 55 * 60_000
@@ -319,7 +319,8 @@ function slashed(path: string) {
 }
 
 function isPing(submit: Submit) {
-  return submit.text === PING_TEXT && submit.origin === 'plugin' && submit.asUser === undefined
+  const isPingText = submit.text === PING_TEXT || submit.text === WORK_PING_TEXT
+  return isPingText && submit.origin === 'plugin' && submit.asUser === undefined
 }
 
 test('an answer turn at MIN_TOKENS arms the idle wake; below it, nothing', async ($, on) => {
@@ -678,11 +679,20 @@ test('a rejected ping runs /handoff with the agent lines and HANDOFF_ARGS on the
 
 test('pings are framed PING_TEXT submits and pass the mod without resetting the count', async ($, on) => {
   const { seen, idleUntilHandoff } = world($, on)
+  const work: Submit = { text: WORK_PING_TEXT, origin: 'plugin', asUser: undefined }
   const ping: Submit = { text: PING_TEXT, origin: 'plugin', asUser: undefined }
 
   await idleUntilHandoff()
-  expect(seen.submits).toEqual([ping, ping])
+  expect(seen.submits).toEqual([work, ping])
   expect(seen.commands).toEqual(['handoff'])
+})
+
+test('the first wake submits the work ping, the second the keepalive ping', async ($, on) => {
+  const { seen, endTurn, idle } = world($, on)
+  await endTurn(); await idle()
+  expect(seen.submits.map(s => s.text)).toEqual([WORK_PING_TEXT])
+  await endTurn(); await idle()
+  expect(seen.submits.map(s => s.text)).toEqual([WORK_PING_TEXT, PING_TEXT])
 })
 
 test('a ping dropped by cold-cache, bare or prefixed, ends the spell with no /handoff', async ($, on) => {
@@ -1112,6 +1122,21 @@ test('(a) a granted turn end past 60% runs /handoff at once, no ping; its turn c
   write(HANDOFF)
   await endTurn({ answer: `Handoff written to ${HANDOFF}` })
   expect(seen.commands).toEqual(['handoff', 'clear', 'handoff'])
+})
+
+test('(a2) a Grants file pointer hands off at the boundary only when the file it names holds a grant', async ($, on) => {
+  const { seen, endTurn, grant, full } = world($, on)
+  const grantsFile = slashed(`${HOME}/.claude/handoffs/grants/chain.md`)
+
+  await grant(HANDOFF, 'Grants file: ~/.claude/handoffs/grants/chain.md (read it before acting)')
+  full()
+  await endTurn()
+  seen.texts.set(grantsFile, '\n')
+  await endTurn()
+  expect(seen.commands).toEqual([])
+  seen.texts.set(grantsFile, `- "${GRANTED}"\n`)
+  await endTurn()
+  expect(seen.commands).toEqual(['handoff'])
 })
 
 test('(b) no continuedFrom, grants that read nothing or none, or an unreadable handoff: the idle wake arms, no /handoff', async ($, on) => {

@@ -17,13 +17,15 @@ const BULLET = /^[-*+]\s+/
 const MARKUP = /["'`“”*_()]/g
 const WORD = /[\p{L}\p{N}]/u
 
-// Granted when the first non-blank line under `## Standing grants` holds a
-// letter or digit and is not a no-grant line. A missing heading or an empty
-// section is not.
-export function isGranted(handoffText: string): boolean {
+// `Grants file: <path>` as the first grant line points at the chain's grants file.
+const POINTER = /^\**grants file:\**\s*`?([^\s`]+)/i
+
+// The first non-blank line under `## Standing grants`, bullet removed;
+// undefined for a missing heading or an empty section.
+function firstGrantLine(handoffText: string): string | undefined {
   const lines = handoffText.split(/\r?\n/)
   const start = lines.indexOf(GRANTS_HEADING)
-  if (start === -1) return false
+  if (start === -1) return undefined
 
   const after = lines.slice(start + 1)
   const nextHeading = after.findIndex((line) => line.startsWith('## '))
@@ -31,9 +33,30 @@ export function isGranted(handoffText: string): boolean {
   const section = after.slice(0, end)
   const trimmed = section.map((line) => line.trim())
   const first = trimmed.find((line) => line !== '')
-  if (first === undefined) return false
+  if (first === undefined) return undefined
 
-  const unbulleted = first.replace(BULLET, '')
+  return first.replace(BULLET, '')
+}
+
+// The path a `Grants file:` first grant line names, else undefined.
+export function grantsPointer(handoffText: string): string | undefined {
+  const first = firstGrantLine(handoffText)
+  const match = first === undefined ? null : POINTER.exec(first)
+
+  return match?.[1]
+}
+
+// Granted when the first non-blank line under `## Standing grants` holds a
+// letter or digit and is not a no-grant line. A missing heading or an empty
+// section is not. A `Grants file:` pointer is granted only when grantsText,
+// the file it names, holds a non-blank line: a missing or empty file is none.
+export function isGranted(handoffText: string, grantsText?: string): boolean {
+  const unbulleted = firstGrantLine(handoffText)
+  if (unbulleted === undefined) return false
+
+  const isPointer = POINTER.test(unbulleted)
+  if (isPointer) return grantsText !== undefined && grantsText.trim() !== ''
+
   const unmarked = unbulleted.replace(MARKUP, '')
   const lowered = unmarked.toLowerCase()
   const bare = lowered.trim()
