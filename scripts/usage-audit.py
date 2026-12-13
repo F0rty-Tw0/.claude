@@ -57,7 +57,7 @@ def claude():
     skill = {k: v["usageCount"] for k, v in cj.get("skillUsage", {}).items()}
     last = {k: datetime.datetime.fromtimestamp(v["lastUsedAt"] / 1000).date().isoformat()
             for k, v in cj.get("skillUsage", {}).items()}
-    agent, skill_tool, sessions = collections.Counter(), collections.Counter(), set()
+    agent, skill_tool, sessions, seen = collections.Counter(), collections.Counter(), set(), set()
     files = glob.glob(f"{H}/.claude/projects/*/*.jsonl")
     for f in files:
         for d in jsonl(f):
@@ -66,6 +66,9 @@ def claude():
             for c in d.get("message", {}).get("content", []) or []:
                 if not isinstance(c, dict) or c.get("type") != "tool_use":
                     continue
+                if c.get("id") in seen:  # a resumed session copies earlier tool calls: count each id once
+                    continue
+                seen.add(c.get("id"))
                 sessions.add(d.get("sessionId"))
                 inp = c.get("input") or {}
                 if c["name"] in ("Agent", "Task"):
