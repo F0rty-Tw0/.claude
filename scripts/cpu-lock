@@ -2,6 +2,7 @@
 # cpu-lock MODE CMD... — coordinate CPU-heavy work between Claude sessions on this machine.
 #   bench: exclusive lock; waits until no gate or bench holds it (timing runs, perf A/B, tripwires).
 #   gate:  shared lock; any number of gates run together, none while a bench holds it.
+#          gate mode queues for a build slot first (scripts/build-slot; BUILD_SLOT_OFF=1 skips it).
 # Replaces "perf start?" / "perf done" messages for the wait itself; the lock frees when CMD exits.
 set -euo pipefail
 
@@ -19,6 +20,12 @@ esac
 command -v flock >/dev/null || { echo "cpu-lock: flock not found, running unlocked" >&2; exec "$@"; }
 
 mkdir -p "$(dirname "$LOCK")"
+# Slot first, then yield, then lock. Inside the slot build-slot sets BUILD_SLOT_HELD=1, so the
+# re-entry skips this line, yields to a bench that began waiting meanwhile, and takes the lock.
+# BUILD_SLOT_OFF=1 skips it too: build-slot's bypass sets no BUILD_SLOT_HELD, so re-entry would loop.
+if [ "$mode" = gate ] && [ -z "${CPU_LOCK_HELD:-}" ] && [ -z "${BUILD_SLOT_HELD:-}" ] && [ "${BUILD_SLOT_OFF:-}" != 1 ]; then
+  exec "$(dirname "$0")/build-slot" "$0" gate "$@"
+fi
 # Bench priority: flock lets new shared holders in past a waiting exclusive one, so overlapping
 # gates can starve a bench forever (2026-11-17: a cqt row waited 15+ min behind another repo's mutation runs).
 # A new gate therefore yields while any bench holds or waits for the lock. A gate nested inside

@@ -228,5 +228,9 @@ describe('cpu-guard', () => {
 
       assert.equal(cliCommand('cargo test -p a', bin), null);
     });
+
+    it('24. WHEN gate or merge-batch is launched alone THEN it passes through unwrapped', () => {
+      for (const cmd of ['~/.claude/scripts/gate task', '~/.claude/scripts/gate full --status x.json', '~/.claude/scripts/merge-batch a@1']) assert.deepEqual(decide(cmd, ctx), {}, cmd);
+    }); // pin (Shared conventions): green before and after; kills adding gate/merge-batch to HEAVY
   });
 });
