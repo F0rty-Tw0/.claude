@@ -9,19 +9,24 @@
 // Destructive git commands (checkout --force, clean -ffd, merge --abort) run only inside that worktree.
 // --stale prints [{branch, oldestAt, ageH}] for local branches whose oldest unmerged commit is over N hours old.
 // The last stdout line is `MERGE-BATCH <status> merged=<n>/<m> rejected=<branch:reason,…|-> head=<12> verified=… json=…`.
-// Exit 0 merged, 1 partial or nothing, 2 usage, 3 precondition or gate error, 5 base-red, 6 publish-blocked or
-// publish-partial, 7 red. MERGE_BATCH_PRE_PUBLISH (tests only) is run with bash in the main root before publishing.
+// One run per repo at a time (flock on <git common dir>/merge-batch.lock); a second run exits 3.
+// Gate status files go to <status path>.gates/, so nothing beside the status file is overwritten.
+// Exit 0 merged, 1 partial or nothing, 2 usage, 3 precondition, gate error or another run, 5 base-red,
+// 6 publish-blocked or publish-partial, 7 red. MERGE_BATCH_PRE_PUBLISH (tests only) is run with bash in the main
+// root before publishing.
 'use strict';
 
 const { spawnSync } = require('node:child_process');
-const { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } =
-  require('node:fs');
+const {
+  appendFileSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+} = require('node:fs');
 const { dirname, join, resolve } = require('node:path');
 const { parseArgs } = require('node:util');
 
 const USAGE = 'usage: merge-batch [--target <b>] [--mode local|pr] [--remote origin] [--no-bisect] [--status <path>] '
   + '<branch>@<sha>[#<pr>] ...\n       merge-batch --stale [--hours 48] [--target <b>] [--mode local|pr] [--remote origin]';
 const ITEM = /^([^@#\s]+)@([0-9a-f]{7,40})(?:#(\d+))?$/;
+const REMOTE = /^[\w.-]+$/;
 const CONFIG = '.claude/gate.json';
 const GATE = join(__dirname, 'gate');
 const WORKTREES = '.claude/worktrees';
@@ -81,6 +86,8 @@ function parseCli(argv) {
   const { values, positionals } = parsed;
   const isKnownMode = values.mode === undefined || MODES.includes(values.mode);
   if (!isKnownMode) usage(`--mode must be local or pr, got ${values.mode}`);
+  const isRemoteName = values.remote === undefined || (REMOTE.test(values.remote) && !values.remote.startsWith('-'));
+  if (!isRemoteName) usage(`--remote must be a remote name, got ${JSON.stringify(values.remote)}`);
   if (values.stale) return parseStale(values, positionals);
   if (values.hours !== undefined) usage('--hours needs --stale');
   if (positionals.length === 0) usage();
@@ -277,7 +284,7 @@ const isBatched = (item) => item.status === 'batched';
 
 // Gates the worktree HEAD; red is a result, any other non-zero exit stops the run with exit 3.
 function gateHead(wt, name) {
-  const gate = runGate(wt, dirname(report.statusPath), name);
+  const gate = runGate(wt, `${report.statusPath}.gates`, name);
   const isError = gate.code !== 0 && gate.code !== 1;
   if (isError) fail(`gate exited ${gate.code}; see ${gate.log}`);
 
@@ -311,6 +318,7 @@ function smallestRedPrefix(wt, prefix, batchLog) {
 }
 
 // Merges the still-open items onto the base again; a new conflict rejects as usual. Returns the new prefix[].
+// An item already rejected as `conflict` is not retried, even when it conflicted only with a culprit removed since.
 function rebuild(wt, base, items) {
   for (const item of items.filter(isBatched)) item.status = 'pending';
   resetTo(wt, base);
@@ -445,9 +453,27 @@ function defaultStatusPath(wt) {
   return path;
 }
 
+// Two runs would share the integration worktree, where one's checkout --force and clean rewrite the other's tree.
+// flock locks the open file description merge-batch shares with it, so the lock lasts until merge-batch exits.
+// Taken before startReport, so a refused run leaves the running one's status file alone.
+function holdRunLock() {
+  const commonDir = git(process.cwd(), ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+  if (!commonDir) return;
+  const fd = openSync(join(commonDir, 'merge-batch.lock'), 'a');
+  const result = spawnSync('flock', ['-n', '-x', '3'], { stdio: ['ignore', 'ignore', 'inherit', fd] });
+  if (result.error) {
+    process.stderr.write(`merge-batch: ${result.error.message}; running unlocked\n`);
+    return;
+  }
+  if (result.status === 0) return;
+  process.stderr.write(`merge-batch: another merge-batch is running in ${dirname(commonDir)}\n`);
+  process.exit(EXIT.error);
+}
+
 function main() {
   const { options, items } = parseCli(process.argv.slice(2));
   if (options.stale) return stale(loadRepo(options), options.hours);
+  holdRunLock();
   report = startReport(options, items);
   const repo = loadRepo(options);
   Object.assign(report, { target: repo.target, mode: repo.mode, remote: repo.remote });

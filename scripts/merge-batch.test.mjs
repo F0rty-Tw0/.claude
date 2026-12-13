@@ -335,4 +335,44 @@ describe('merge-batch', () => {
     assert.match(last(r), /^MERGE-BATCH nothing merged=0\/2 rejected=a:moved,b:moved /);
     assert.ok(!existsSync(gatesCounter(dir)));
   });
+
+  it('14 WHEN another merge-batch holds the repo lock THEN exit 3, no worktree, its status file untouched', () => {
+    const dir = repo();
+    const s14 = statusFile(14);
+    writeFileSync(s14, 'running\n');
+    const a = branch(dir, 'a', 'main', { 'a.txt': 'a' });
+    const lock = join(dir, '.git', 'merge-batch.lock');
+    const r = spawnSync('flock', [lock, MB, '--status', s14, `a@${a}`], { cwd: dir, env, encoding: 'utf8' });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /another merge-batch is running/);
+    assert.ok(!existsSync(join(dir, '.claude/worktrees/merge-batch')));
+    assert.equal(readFileSync(s14, 'utf8'), 'running\n');
+  });
+
+  it('15 WHEN --remote is not a plain remote name THEN exit 2 before any git call', () => {
+    const dir = repo();
+    const a = branch(dir, 'a', 'main', { 'a.txt': 'a' });
+    for (const remote of ['-uevil', '--upload-pack=touch x', 'a/b']) {
+      const r = mb(dir, `--remote=${remote}`, '--mode', 'pr', `a@${a}#1`);
+      assert.equal(r.status, 2, remote);
+      assert.match(r.stderr, /--remote must be a remote name/, remote);
+    }
+    assert.ok(!existsSync(join(dir, '.claude/worktrees/merge-batch')));
+  });
+
+  it('16 WHEN --status sits beside other files THEN gate statuses go to <status>.gates and the files stay', () => {
+    const dir = repo();
+    const statusDir = join(root, 'case16');
+    mkdirSync(statusDir);
+    const s16 = join(statusDir, 'run.json');
+    const mine = join(statusDir, 'batch.json');
+    writeFileSync(mine, 'mine\n');
+    const bad = branch(dir, 'bad', 'main', { BAD: 'bad' });
+    const c = branch(dir, 'c', 'main', { 'c.txt': 'c' });
+    const r = mb(dir, '--status', s16, `bad@${bad}`, `c@${c}`);
+    assert.equal(r.status, 1, r.stderr);
+    assert.equal(readFileSync(mine, 'utf8'), 'mine\n');
+    assert.equal(st(s16).gateJson, join(`${s16}.gates`, 'batch.json'));
+    assert.ok(existsSync(join(`${s16}.gates`, 'probe-base.json')));
+  });
 });
