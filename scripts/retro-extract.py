@@ -3,13 +3,30 @@
 
 Usage:   python3 scripts/retro-extract.py --since 2026-09-29 [--until 2026-10-30] [--root DIR] --out DIR
 Windows: py -3 scripts\\retro-extract.py --since 2026-09-29 --out %TEMP%\\retro-win
+Monthly: python3 ~/.claude/scripts/retro-extract.py --since <YYYY-MM-13> --until <next YYYY-MM-13> --prs --table --out ~/.cache/retro-<YYYY-MM>
+         Launch it with Bash run_in_background (a month can pass the 270 s foreground cap); --prs makes read-only git and gh calls.
 
-Reads only transcripts (default root: ~/.claude/projects), writes only --out: mains.json, subs.json, summary.json.
---since and --until are UTC dates; --until is exclusive.
+Reads only transcripts (default root: ~/.claude/projects), writes only --out: mains.json, subs.json, summary.json, and
+table.md with --table (also printed: one row per `retro_*` key). --since and --until are UTC dates; --until is exclusive.
+--prs adds `retro_usd`, `retro_merged_prs`, `retro_usd_per_pr` and `retro_by_repo`; without it they are null.
+
+Three populations: main sessions (`<proj>/<sid>.jsonl`), subagent runs (`<proj>/<sid>/subagents/agent-<id>.jsonl`) and
+workflow agent runs (`<proj>/<sid>/subagents/workflows/<run>/agent-<id>.jsonl`). Every `req*` number and every `totals`
+key reads main + subagent only, except `totals.workflow_agent_runs` and `totals.all_kinds` (turns, tool calls and token
+fields over all three). Workflow runs get no output file. A subagent or workflow transcript copied into several sessions
+is one run (merged by kind and file name).
+
+Dedupe: files are scanned oldest mtime first. A message id (`message.id`, else file:line) belongs to the first file that
+shows it; turns, models and context buckets count once per id there, and its tokens are the per-field max over every
+record with that id, in any file. A record owned by another file adds only its timestamp. Each `tool_use` id counts once
+as a tool call (and as an ask), each `tool_result` once as a possible error; spawns, skills and writes are not deduped.
 
 summary.json holds `totals`, one flat `req<N>_<slug>` number (or null) per measurable requirement, and `unmeasurable`:
 requirements a transcript cannot show, each with the reason. Rates are normalised (per 1k tool calls, per session, shares)
 so a short re-measure compares with the 30-day baseline.
+
+`retro_*` keys (gate runs and launches, cache rewrites, asks, idle after a limit) come from scripts/retro_metrics.py,
+over main + subagent + workflow runs; `unmeasurable_retro` gives the reason for each that is null. See its docstring.
 
 Heuristics, not ground truth: `req26_*` attributes a code-reviewer spawn to the nearest earlier executor spawn of the same
 session and reads its verdict from the code-reviewer run with the same parent and description (runs sharing one description
@@ -17,8 +34,13 @@ pair with spawns in start-time order); a spawn with no model counts
 as Opus (it inherits the Opus main session, inferred). `req20_*` uses "10+ Agent spawns and no gh pr create" as a proxy.
 Teammate counts (`req10_part_fragments_*`, `req18_*`) read main sessions only: the goal is messages arriving in main.
 """
-import argparse, collections, datetime as dt, json, re, sys, tempfile
+import argparse, collections, datetime as dt, importlib.util, json, re, sys, tempfile
 from pathlib import Path
+
+sys.dont_write_bytecode = True  # .gitignore allowlists scripts/** and has no __pycache__ rule
+_spec = importlib.util.spec_from_file_location("retro_metrics", Path(__file__).with_name("retro_metrics.py"))
+rm = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rm)  # python3 -I keeps scripts/ off sys.path, so no plain import
 
 VERDICT = re.compile(r"\b(OKAY-WITH-EDITS|OKAY|REJECT|PASS|FAIL|INCOMPLETE|BLOCK|APPROVE|REQUEST[_ ]CHANGES|SHIP|NO-SHIP)\b")
 CORR = re.compile(r"(^no\b|\bwrong\b|why did you|why are you|you didn'?t|didn'?t you|not what i|you missed|you forgot|still (broken|fail|not)|doesn'?t work|not working|stop\b|again\?|i said|i told you|ffs|wtf|\bbroken\b|you skipped|you lied|glaz)", re.I)
@@ -47,6 +69,7 @@ UNMEASURABLE = {
     "req25_nonui_real_run": "PR bodies live on GitHub; Task 6.5 checks it by hand",
     "req27_check_scripts_root": "pass/fail of Task 6.8's own test, not a transcript metric",
 }
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 SKIP_TYPES = ('"type":"api-request', '"type":"attachment"', '"type":"file-history', '"type":"bridge-session"', '"type":"atis-latch"')
 
 
@@ -67,19 +90,37 @@ def text_of(content):
     return "\n".join(out)
 
 
-def scan(path: Path, is_sub: bool) -> dict:
-    s = dict(path=path, project=None, first=None, last=None, prompts=0, turns=0, models=collections.Counter(),
+def result_text(block: dict) -> str:
+    content = block.get("content")
+    return text_of(content) if isinstance(content, list) else str(content)
+
+
+def new_seen() -> dict:
+    """Dedupe state shared by every scan of one extract run (see the module docstring)."""
+    return {"msg": {}, "usage": collections.defaultdict(collections.Counter), "tool": set(), "result": set()}
+
+
+def kind_of(path: Path) -> str:
+    if "workflows" in path.parts:
+        return "workflow"
+
+    return "sub" if "subagents" in path.parts else "main"
+
+
+def scan(path: Path, kind: str, seen: dict) -> dict:
+    s = dict(path=path, kind=kind, project=None, first=None, last=None, prompts=0, turns=0, models=collections.Counter(),
              tok=collections.Counter(), skills=collections.Counter(), slash=collections.Counter(),
              agents=[], tool=collections.Counter(), err=collections.Counter(), err_samples=[],
              interrupts=0, compacts=0, api_err=collections.Counter(), corrections=[], asks=0,
              commits=0, prs=0, pushes=0, title=None, final_text="", user_texts=[],
              ctx=collections.Counter(), flags=collections.Counter(), teammate=collections.Counter(), report_head="",
              cmds=collections.Counter(), writes=collections.Counter(), deglaze=collections.Counter(),
-             skill_reads=collections.Counter())
-    pending = {}
+             skill_reads=collections.Counter(), calls=[], times=[], limits=[], gate_launches=[], gate_results=[],
+             cost_usd=None)
+    pending, logs = {}, set()
     last_report = verdict_report = ""
     with open(path, encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, 1):
             if any(t in line[:300] for t in SKIP_TYPES):
                 continue
             try:
@@ -87,6 +128,11 @@ def scan(path: Path, is_sub: bool) -> dict:
             except Exception:
                 continue
             t = d.get("type")
+            if t == "cost-state":  # cumulative session spend, no timestamp: keep the max
+                cost = d.get("totalCostUSD")
+                if isinstance(cost, (int, float)):
+                    s["cost_usd"] = max(s["cost_usd"] or 0.0, float(cost))
+                continue
             if t == "ai-title":
                 s["title"] = d.get("title") or d.get("aiTitle") or s["title"]
                 continue
@@ -94,40 +140,50 @@ def scan(path: Path, is_sub: bool) -> dict:
             if when:
                 s["first"] = s["first"] or when
                 s["last"] = when
+                s["times"].append(when)
             if d.get("cwd") and not s["project"]:
                 s["project"] = d["cwd"]
             if t == "system":
                 if d.get("subtype") == "compact_boundary":
                     s["compacts"] += 1
                 continue
+            if t not in ("assistant", "user"):
+                continue
             msg = d.get("message") or {}
+            msg_id = msg.get("id") or f"{path}:{line_no}"
+            first_sight = msg_id not in seen["msg"]
+            # A user record's path:line id can never recur in another file: skip storing it (memory on 30-day runs).
+            owner = seen["msg"].setdefault(msg_id, path) if t == "assistant" or msg.get("id") else path
             if t == "assistant":
-                s["turns"] += 1
-                if msg.get("model"):
-                    s["models"][msg["model"]] += 1
                 u = msg.get("usage") or {}
-                for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
-                    s["tok"][k] += u.get(k) or 0
-                if d.get("isApiErrorMessage") or d.get("error"):
-                    s["api_err"][(text_of(msg.get("content"))[:80] or str(d.get("error")))] += 1
-                bucket = ctx_bucket(sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
-                if bucket:
-                    s["ctx"][bucket] += 1
+                usage = seen["usage"][msg_id]
+                for k in TOKEN_FIELDS:
+                    usage[k] = max(usage[k], u.get(k) or 0)
+            if owner != path:  # copied from an earlier-scanned transcript: only its timestamp counts
+                continue
+            if t == "assistant":
+                if first_sight:
+                    count_turn(s, d, msg, u)
+                    if when:
+                        s["calls"].append((when, msg.get("model"), u.get("cache_creation_input_tokens") or 0))
                 txt = text_of(msg.get("content"))
                 if txt.strip():
+                    s["limits"] += [when] if when and rm.LIMIT_RE.search(txt) else []
                     s["final_text"] = txt
                     last_report = txt
                     verdict_report = txt if has_verdict_line(txt) else verdict_report
-                    kind = deglaze_kind(txt)
-                    if kind:
-                        s["deglaze"][kind] += 1
+                    verdict = deglaze_kind(txt)
+                    if verdict:
+                        s["deglaze"][verdict] += 1
                         s["deglaze"]["lines"] += 1
                 for b in msg.get("content") or []:
                     if not isinstance(b, dict) or b.get("type") != "tool_use":
                         continue
                     name, inp = b.get("name"), b.get("input") or {}
-                    s["tool"][name] += 1
-                    pending[b.get("id")] = (name, inp.get("command", "") if name == "Bash" else "")
+                    new_call = b.get("id") not in seen["tool"]
+                    seen["tool"].add(b.get("id"))
+                    s["tool"][name] += new_call
+                    pending[b.get("id")] = (name, inp.get("command", "") if name == "Bash" else str(inp.get("file_path") or ""))
                     if name in ("Write", "Edit"):
                         count_write(s["writes"], inp)
                     elif name in ("SubagentHandback", "SendMessage"):
@@ -144,30 +200,38 @@ def scan(path: Path, is_sub: bool) -> dict:
                         s["agents"].append(dict(type=inp.get("subagent_type") or "general-purpose", model=inp.get("model"),
                                                 desc=inp.get("description"), bg=inp.get("run_in_background")))
                     elif name == "AskUserQuestion":
-                        s["asks"] += 1
+                        s["asks"] += new_call
                     elif name == "Bash":
                         c = inp.get("command", "")
                         s["commits"] += len(re.findall(r"git commit\b", c))
                         s["prs"] += len(re.findall(r"gh pr create", c))
                         s["pushes"] += len(re.findall(r"git push\b", c))
                         count_command(s["cmds"], c)
+                        launched = [rm.log_name(log) for log in rm.gate_launches(c)] if new_call else []
+                        s["gate_launches"] += [(when, name) for name in launched]
+                        logs.update(launched)
             elif t == "user":
                 c = msg.get("content")
                 if isinstance(c, list):
                     for b in c:
-                        if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("is_error"):
+                        if not isinstance(b, dict) or b.get("type") != "tool_result" or b.get("tool_use_id") in seen["result"]:
+                            continue
+                        seen["result"].add(b.get("tool_use_id"))
+                        if logs and when:  # a result names a gate log in its text or in its call's command or path
+                            named = result_text(b) + pending.get(b.get("tool_use_id"), ("", ""))[1]
+                            s["gate_results"] += [(name, when) for name in logs if name in named]
+                        if b.get("is_error"):
                             name, command = pending.get(b.get("tool_use_id"), ("?", ""))
-                            et = b.get("content")
-                            et = text_of(et) if isinstance(et, list) else str(et)
-                            kind = classify(et)
-                            s["err"][f"{name}|{kind}"] += 1
+                            et = result_text(b)
+                            err_kind = classify(et)
+                            s["err"][f"{name}|{err_kind}"] += 1
                             for flag, pattern in ERR_FLAGS:
                                 if pattern.search(et):
                                     s["flags"][flag] += 1
-                            if kind == "timeout" and name == "Bash" and "<<" in command:
+                            if err_kind == "timeout" and name == "Bash" and "<<" in command:
                                 s["flags"]["heredoc_timeout"] += 1
                             if len(s["err_samples"]) < 40:
-                                s["err_samples"].append((name, kind, et[:240]))
+                                s["err_samples"].append((name, err_kind, et[:240]))
                 if d.get("isMeta") or d.get("toolUseResult") is not None:
                     continue
                 txt = text_of(c)
@@ -192,10 +256,52 @@ def scan(path: Path, is_sub: bool) -> dict:
                 if CORR.search(txt[:600]) and len(txt) < 2000:
                     s["corrections"].append(txt[:400])
     # The last report wins, unless a later one (a trailing "Done.") carries no VERDICT line.
-    s["report_head"] = (verdict_report or last_report)[:400] if is_sub else ""
-    s["verdicts"] = VERDICT.findall(s["final_text"][-1500:]) if is_sub else []
+    s["report_head"] = (verdict_report or last_report)[:400] if kind != "main" else ""
+    s["verdicts"] = VERDICT.findall(s["final_text"][-1500:]) if kind != "main" else []
     s["final_text"] = s["final_text"][-600:]
     return s
+
+
+def count_turn(s: dict, d: dict, msg: dict, u: dict) -> None:
+    """Per-message counts, taken once per message id in the transcript that owns it."""
+    s["turns"] += 1
+    if msg.get("model"):
+        s["models"][msg["model"]] += 1
+    if d.get("isApiErrorMessage") or d.get("error"):
+        s["api_err"][(text_of(msg.get("content"))[:80] or str(d.get("error")))] += 1
+    bucket = ctx_bucket(sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")))
+    if bucket:
+        s["ctx"][bucket] += 1
+
+
+def add_usage(runs: list, seen: dict) -> None:
+    """Add each message's per-field max token usage to the run that owns it (after every scan)."""
+    by_path = {s["path"]: s for s in runs}
+    for msg_id, usage in seen["usage"].items():
+        owner = by_path.get(seen["msg"].get(msg_id))
+        if owner:
+            owner["tok"].update(usage)
+
+
+def merge_runs(runs: list) -> list:
+    """One run per (kind, file stem): an agent transcript copied into several sessions is one run."""
+    groups = collections.defaultdict(list)
+    for s in sorted(runs, key=lambda s: (s["first"] is None, s["first"] or 0)):
+        groups[(s["kind"], s["path"].stem)].append(s)
+    merged = []
+    for first, *rest in groups.values():
+        m = {k: v.copy() if isinstance(v, (collections.Counter, list)) else v for k, v in first.items()}
+        for s in rest:
+            for k, v in s.items():
+                if isinstance(v, (collections.Counter, list)):
+                    m[k] += v
+                elif isinstance(v, int) and not isinstance(v, bool):
+                    m[k] += v
+            m["first"] = min(filter(None, (m["first"], s["first"])), default=None)
+            m["last"] = max(filter(None, (m["last"], s["last"])), default=None)
+        merged.append(m)
+
+    return merged
 
 
 def ctx_bucket(tokens: int):
@@ -309,16 +415,20 @@ def block_rates(mains: list, subs: list) -> dict:
     return {fam: ratio(blocks, seen) for fam, (blocks, seen) in tally.items()}
 
 
-def summarize(mains: list, subs: list, since: str, until) -> dict:
+def summarize(mains: list, subs: list, since: str, until, workflows=(), prs=False) -> dict:
     both = mains + subs
+    every = both + list(workflows)
     sessions = len(mains)
     err = collections.Counter()
     for s in both:
         err.update(s["err"])
     spawns = [a for s in both for a in s["agents"]]
     calls = sum(sum(s["tool"].values()) for s in both)
-    totals = {"main_sessions": sessions, "subagent_runs": len(subs), "subagent_spawns": len(spawns),
-              "tool_calls": calls, "tool_errors": sum(err.values()), "err": dict(err)}
+    all_kinds = {"turns": sum(s["turns"] for s in every), "tool_calls": sum(sum(s["tool"].values()) for s in every),
+                 **{k: sum(s["tok"][k] for s in every) for k in TOKEN_FIELDS}}
+    totals = {"main_sessions": sessions, "subagent_runs": len(subs), "workflow_agent_runs": len(workflows),
+              "subagent_spawns": len(spawns), "tool_calls": calls, "tool_errors": sum(err.values()), "err": dict(err),
+              "all_kinds": all_kinds}
 
     def total(field, key, group=both): return sum(s[field][key] for s in group)
     def per_1k(n): return ratio(n, calls, 1000)
@@ -383,7 +493,14 @@ def summarize(mains: list, subs: list, since: str, until) -> dict:
         "req26_executor_block_rate_opus": blocks["opus"],
     }
 
-    return {"since": since, "until": until, "totals": totals, **metrics, "unmeasurable": dict(UNMEASURABLE)}
+    retro, retro_reasons = rm.retro_metrics(every, utc_date(since), utc_date(until) if until else None, rm.GATE_RUNS)
+    if prs:
+        dollars, dollar_reasons = rm.prs_metrics(mains, since, until)
+    else:
+        dollars, dollar_reasons = dict.fromkeys(rm.PRS_KEYS), dict.fromkeys(rm.PRS_KEYS, "run with --prs")
+
+    return {"since": since, "until": until, "totals": totals, **metrics, **retro, **dollars,
+            "unmeasurable": dict(UNMEASURABLE), "unmeasurable_retro": {**retro_reasons, **dollar_reasons}}
 
 
 def ser(o):
@@ -398,11 +515,16 @@ def utc_date(value: str) -> dt.datetime:
     return dt.datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
 
 
-def modified_since(path: Path, since: dt.datetime) -> bool:
+def mtime(path: Path) -> float:
+    """Modification time, or -1 when the file vanished or cannot be read."""
     try:
-        return path.stat().st_mtime >= since.timestamp()
+        return path.stat().st_mtime
     except OSError:
-        return False
+        return -1
+
+
+def modified_since(path: Path, since: dt.datetime) -> bool:
+    return mtime(path) >= since.timestamp()
 
 
 def read_meta(path: Path) -> dict:
@@ -427,36 +549,46 @@ def main() -> None:
     ap.add_argument("--until", help="UTC date YYYY-MM-DD, exclusive")
     ap.add_argument("--root", type=Path, default=Path.home() / ".claude" / "projects")
     ap.add_argument("--out", type=Path, default=Path(tempfile.gettempdir()) / "retro-out")
+    ap.add_argument("--prs", action="store_true", help="$ per merged PR via read-only git and gh calls")
+    ap.add_argument("--table", action="store_true", help="print the retro_* table and write it to <out>/table.md")
     args = ap.parse_args()
     since = utc_date(args.since)
     until = utc_date(args.until) if args.until else None
     args.out.mkdir(parents=True, exist_ok=True)
 
-    files = [f for f in [*args.root.glob("*/*.jsonl"), *args.root.glob("*/*/subagents/*.jsonl")]
-             if modified_since(f, since)]
+    globs = ("*/*.jsonl", "*/*/subagents/*.jsonl", "*/*/subagents/workflows/*/*.jsonl")
+    files = sorted((f for g in globs for f in args.root.glob(g) if modified_since(f, since)), key=mtime)
     print(len(files), "files", file=sys.stderr)
-    mains, subs = [], []
+    seen = new_seen()  # oldest file first, so the original transcript owns copied messages
+    runs = []
     for f in files:
-        is_sub = "subagents" in f.parts
+        kind = kind_of(f)
         try:
-            s = scan(f, is_sub)
+            s = scan(f, kind, seen)
         except OSError:  # deleted or unreadable since the glob
             continue
-        if not s["first"] or s["last"] < since or (until and s["first"] >= until):
-            continue
-        if is_sub:
+        if kind == "main":
+            s["sid"] = f.stem
+        else:
             meta = read_meta(f.with_suffix(".meta.json"))
             s["agentType"] = meta.get("agentType")
             s["desc"] = meta.get("description")
-            s["parent"] = f.parent.parent.name
-            subs.append(s)
-        else:
-            s["sid"] = f.stem
-            mains.append(s)
+            s["parent"] = f.parents[1 if kind == "sub" else 3].name
+        runs.append(s)
+    add_usage(runs, seen)
+    def in_window(s): return bool(s["first"]) and s["last"] >= since and not (until and s["first"] >= until)
+    mains = [s for s in runs if s["kind"] == "main" and in_window(s)]
+    subs = [s for s in merge_runs([s for s in runs if s["kind"] == "sub"]) if in_window(s)]
+    workflows = [s for s in merge_runs([s for s in runs if s["kind"] == "workflow"]) if in_window(s)]
     write_json(args.out / "mains.json", mains)
     write_json(args.out / "subs.json", subs)
-    write_json(args.out / "summary.json", summarize(mains, subs, args.since, args.until))
-    print(len(mains), "mains", len(subs), "subs", file=sys.stderr)
+    summary = summarize(mains, subs, args.since, args.until, workflows, args.prs)
+    write_json(args.out / "summary.json", summary)
+    if args.table:
+        table = rm.table_md(json.loads(json.dumps(summary, default=ser)))  # the values summary.json holds
+        (args.out / "table.md").write_text(table, encoding="utf-8")
+        print(table, end="")
+    print(len(mains), "mains", len(subs), "subs", len(workflows), "workflow agents", file=sys.stderr)
 
 
 if __name__ == "__main__":
