@@ -11,9 +11,9 @@ DAY = "2026-10-10"
 def ts(day=DAY, minute=0): return f"{day}T10:{minute:02d}:00.000Z"
 def text(t): return {"type": "text", "text": t}
 def tool_use(id_, name, **inp): return {"type": "tool_use", "id": id_, "name": name, "input": inp}
-def assistant(blocks, minute=0, usage=None, model="claude-opus-5-5"):
-    return {"type": "assistant", "timestamp": ts(minute=minute), "cwd": "/w",
-            "message": {"model": model, "usage": usage or {}, "content": blocks}}
+def assistant(blocks, minute=0, usage=None, model="claude-opus-5-5", msg_id=None):
+    msg = {"model": model, "usage": usage or {}, "content": blocks, **({"id": msg_id} if msg_id else {})}
+    return {"type": "assistant", "timestamp": ts(minute=minute), "cwd": "/w", "message": msg}
 def prompt(t, minute=0): return {"type": "user", "timestamp": ts(minute=minute), "message": {"content": t}}
 def tool_error(id_, t, minute=0):
     return {"type": "user", "timestamp": ts(minute=minute),
@@ -44,11 +44,21 @@ def load_extractor():
     return module
 
 
+def load_metrics():
+    sys.dont_write_bytecode = True  # keep scripts/ free of __pycache__
+    spec = importlib.util.spec_from_file_location("retro_metrics", SCRIPT.with_name("retro_metrics.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def run_extract(root, *extra, env=None) -> dict:
     with tempfile.TemporaryDirectory() as out:
         cmd = [sys.executable, "-I", str(SCRIPT), "--since", "2026-09-29", "--out", out, *extra]
         if root:
             cmd += ["--root", str(root)]
+        env = {**(env or os.environ)}
+        env.setdefault("GATE_RUNS_FILE", str(Path(out) / "no-gate-runs.jsonl"))  # never the real ~/.claude/state
         subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
         return json.loads((Path(out) / "summary.json").read_text(encoding="utf-8"))
 
@@ -88,9 +98,10 @@ class ExtractorCli(unittest.TestCase):
         self.assertEqual(run_extract(None, env=env)["totals"]["main_sessions"], 1)
 
     def test_source_has_no_posix_only_assumptions(self):
-        src = SCRIPT.read_text(encoding="utf-8")
-        for bad in ('"/tmp', "'/tmp", '"/subagents/"', 'rsplit("/"', 'split("/")', "expanduser"):
-            self.assertNotIn(bad, src)
+        for src_path in (SCRIPT, SCRIPT.with_name("retro_metrics.py")):
+            src = src_path.read_text(encoding="utf-8")
+            for bad in ('"/tmp', "'/tmp", '"/subagents/"', 'rsplit("/"', 'split("/")', "expanduser"):
+                self.assertNotIn(bad, src, src_path.name)
 
     def test_half_written_meta_and_vanished_transcripts_are_skipped(self):
         meta = self.root / "proj" / "s1" / "subagents" / "agent-a1.meta.json"
@@ -103,6 +114,7 @@ class ExtractorCli(unittest.TestCase):
         t = run_extract(self.root)["totals"]
         self.assertEqual((t["main_sessions"], t["subagent_runs"]), (1, 1))
 
+    @unittest.skipUnless(BASELINE.exists(), "machine-local baseline")
     def test_baseline_file_carries_parity_numbers(self):
         b = json.loads(BASELINE.read_text(encoding="utf-8"))
         self.assertEqual(b["linux"]["edit_before_read"], 1081)
@@ -305,6 +317,98 @@ class Metrics(unittest.TestCase):
         s = run_extract(self.root)
         self.assertEqual(s["req20_heavy_sessions_no_pr_share"], 0.5)
         self.assertEqual(s["req9_subagent_over_120min_share"], 0.5)
+
+    def test_turns_and_tokens_count_each_message_id_once(self):
+        u = {"output_tokens": 100, "cache_read_input_tokens": 50}
+        main_session(self.root, "s1", [prompt("go"), assistant([text("a")], 1, u, msg_id="m1"),
+                                       assistant([tool_use("t1", "Bash", command="ls")], 1, u, msg_id="m1")])
+        t = run_extract(self.root)["totals"]
+        self.assertEqual((t["all_kinds"]["turns"], t["all_kinds"]["output_tokens"], t["tool_calls"]), (1, 100, 1))
+
+    def test_agent_copied_into_two_sessions_is_one_run(self):
+        rows = [assistant([tool_use("t1", "Bash", command="ls")], 1, msg_id="m1")]
+        for sid in ("s1", "s2"):
+            main_session(self.root, sid, [prompt("go")])
+            sub_session(self.root, sid, "x", rows, "executor", "Build")
+        t = run_extract(self.root)["totals"]
+        self.assertEqual((t["subagent_runs"], t["tool_calls"]), (1, 1))
+
+    def test_workflow_agent_is_its_own_population(self):
+        main_session(self.root, "s1", [prompt("go")])
+        before = run_extract(self.root)
+        fnr = "File has not been read yet. Read it first before writing to it."
+        write_jsonl(self.root / "proj" / "s1" / "subagents" / "workflows" / "wf_1" / "agent-w1.jsonl",
+                    [assistant([tool_use("e9", "Edit", file_path="a.ts")], 1), tool_error("e9", fnr, 2)])
+        after = run_extract(self.root)
+        self.assertEqual((after["totals"]["workflow_agent_runs"], after["totals"]["subagent_runs"]), (1, 0))
+        self.assertEqual({k: v for k, v in after.items() if k.startswith("req")},
+                         {k: v for k, v in before.items() if k.startswith("req")})
+
+    def test_gate_launch_needs_a_gate_script_and_a_log(self):
+        cmds = ["bash ~/g/gate300.sh impl /x/a.log", "cat gate300.sh | head", "gate300.sh impl",
+                "cd /r && nice -n 19 ~/.claude/scripts/cpu-lock gate ./gate301.sh full > /x/b.log 2>&1",
+                "grep FAIL /x/a.log", "tail -5 /x/gate300.sh.log"]
+        main_session(self.root, "s1", [prompt("go"), assistant([tool_use(f"g{i}", "Bash", command=c) for i, c in enumerate(cmds)], 1)])
+        self.assertEqual(run_extract(self.root)["retro_gate_launches_transcript"], 2)
+
+    def test_gate_runs_file_counts_runs_cached_union_and_bad_lines(self):
+        main_session(self.root, "s1", [prompt("go")])
+        path = Path(self._tmp.name) / "gate-runs.jsonl"
+        run = lambda s, e, c: json.dumps({"start": f"2026-10-10T{s}:00Z", "end": f"2026-10-10T{e}:00Z", "repo": "/r",
+                                          "tier": "task", "exit": 0, "cached": c, "log": "/l/x.log"})
+        path.write_text("\n".join([run("10:00", "11:00", False), run("10:30", "12:00", True), "not json"]) + "\n", encoding="utf-8")
+        s = run_extract(self.root, env={**os.environ, "GATE_RUNS_FILE": str(path)})
+        got = (s["retro_gate_runs"], s["retro_gate_runs_cached"], s["retro_gate_runs_bad_lines"], s["retro_gate_wall_h"])
+        self.assertEqual(got, (2, 1, 1, 2.0))
+
+    def test_cache_rewrite_after_ttl_in_a_sub_but_not_in_main(self):
+        rows = [assistant([text("a")], 0, {"cache_creation_input_tokens": 5_000}, msg_id="m1"),
+                assistant([text("b")], 6, {"cache_creation_input_tokens": 30_000}, msg_id="m2")]
+        main_session(self.root, "s1", [prompt("go")] + [{**r, "message": {**r["message"], "id": "x" + r["message"]["id"]}} for r in rows])
+        sub_session(self.root, "s1", "c1", rows, "executor", "Build")
+        s = run_extract(self.root)
+        self.assertEqual(s["retro_cache_rewrites"], 1)
+        self.assertAlmostEqual(s["retro_cache_rewrite_usd"], 0.144)  # 30,000 × (5.00 − 0.20) / 1e6, skill:claude-api Opus 5.5 prices
+
+    def test_idle_after_a_limit_message(self):
+        later = {**text_msg("back"), "timestamp": "2026-10-10T12:00:00.000Z"}
+        main_session(self.root, "s1", [prompt("go"), text_msg("You've hit your session limit · resets 3pm", 0), later])
+        s = run_extract(self.root, "--until", "2026-10-11")
+        self.assertAlmostEqual(s["retro_idle_after_limit_h"], 2.0, places=2)
+
+    def test_usd_per_merged_pr_and_a_failing_gh(self):
+        calls = []
+        def run(cmd):
+            calls.append(cmd)
+            if cmd[0] == "git":
+                return 0, "git@github.com:o/a.git\n" if cmd[2] == "/r/a" else "https://github.com/o/b\n"
+            return (0, '[{"number":1},{"number":2}]') if "o/a" in cmd else (1, "HTTP 502")
+        mains = [{"project": "/r/a", "cost_usd": 3.0}, {"project": "/r/a", "cost_usd": 1.0}, {"project": "/r/b", "cost_usd": 2.0}]
+        got, reasons = load_metrics().prs_metrics(mains, "2026-11-13", "2026-12-13", run)
+        self.assertEqual((got["retro_usd"], got["retro_merged_prs"], got["retro_usd_per_pr"]), (6.0, 2, 3.0))
+        self.assertEqual(got["retro_by_repo"]["o/a"], {"usd": 4.0, "prs": 2, "usd_per_pr": 2.0})
+        self.assertIsNone(got["retro_by_repo"]["o/b"]["prs"])
+        self.assertIn("retro_by_repo/o/b", reasons)
+        self.assertIn("merged:2026-11-13..2026-12-12", [a for c in calls if c[0] == "gh" for a in c])
+
+    def test_monthly_command_in_docstring_and_table_file(self):
+        doc = load_extractor().__doc__
+        self.assertIn("retro-extract.py --since <YYYY-MM-13> --until <next YYYY-MM-13> --prs --table --out ~/.cache/retro-<YYYY-MM>", doc)
+        self.assertIn("run_in_background", doc)
+        cost = lambda usd: {"type": "cost-state", "totalCostUSD": usd}
+        main_session(self.root, "s1", [prompt("go"), cost(0.75), cost(0.5)])
+        with tempfile.TemporaryDirectory() as out:
+            env = {**os.environ, "GATE_RUNS_FILE": str(Path(out) / "none.jsonl")}
+            r = subprocess.run([sys.executable, "-I", str(SCRIPT), "--root", str(self.root), "--since", "2026-09-29",
+                                "--out", out, "--table"], check=True, capture_output=True, text=True, env=env)
+            table = (Path(out) / "table.md").read_text(encoding="utf-8")
+            summary = json.loads((Path(out) / "summary.json").read_text(encoding="utf-8"))
+            mains = json.loads((Path(out) / "mains.json").read_text(encoding="utf-8"))
+        self.assertEqual(mains[0]["cost_usd"], 0.75)
+        self.assertEqual(summary["unmeasurable_retro"]["retro_usd"], "run with --prs")
+        for key in (k for k in summary if k.startswith("retro_")):
+            self.assertIn(f"| {key} |", table)
+        self.assertIn(table.strip(), r.stdout)
 
 
 if __name__ == "__main__":
