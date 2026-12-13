@@ -64,6 +64,12 @@ describe('flow skill', () => {
     const d8 = stacked.match(/^- \*\*D8\*\*[^\n]*$/m)[0];
     assert.match(d8, /`next: flow --stacked --resume <plan folder>` in Next step and `commits authorized: yes \(flow --stacked launch <date>\)`, plus the user's launch words verbatim, under Standing grants/);
   });
+
+  test('EXECUTE requires each task\'s real use, per slice too', () => {
+    const execute = skill.split('\n').find((line) => line.startsWith('| EXECUTE'));
+    assert.match(execute, /every task whose \*\*Real use\*\* is not none ran it on the real app, and the orchestrator Read its screenshot or output \(skill:run\); a failure goes back to EXECUTE/);
+    assert.match(skill, /the Real use check runs per slice too/);
+  });
 });
 
 describe('test-driven-development skill', () => {
