@@ -7,7 +7,7 @@ export const LIVE_MS = 15 * 60_000
 const TAIL_CHARS = 800
 
 // Words for an act outside the repo, public or costly: rule 3a still asks first.
-export const OUTWARD = /\b(push|force|release|publish|deploy|pr|pull request|merge to (main|master)|tag|spend|pay|purchase|billing|credits?|subscription|sudo|rm -rf|delete|remove|drop|migrat\w*|production|prod|secret|token|credential|password|email|post|send|someone else'?s|other(s'|'s)? repo)\b/i
+export const OUTWARD = /\b(push|force|release|publish|deploy|prs?|pull requests?|merge[^".?]*\b(in)?to (main|master)|reset --hard|(install|i|add) +(-g|--global)|reply to|upload\w*|overwrite\w*|(curl|wget)\b[^|"]*\| *(sudo +)?\w*sh|api[ _-]?keys?|github|(review|issue) comments?|tag|spend|pay|purchase|billing|credits?|subscription|sudo|rm -rf|delete|remove|drop|migrat\w*|production|prod|secret|token|credential|password|email|post|send|someone else'?s|other(s'|'s)? repo)\b/i
 const SAY_GO = /\bsay go\b/i
 const RECOMMENDED = '(Recommended)'
 

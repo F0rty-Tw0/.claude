@@ -1,6 +1,6 @@
 import type { EngineInterface, On } from 'claude-code'
 
-import { isGranted } from './boundary'
+import { grantsPointer, isGranted } from './boundary'
 import { DENY_TEXT, isQuestionEnd, isRoutineAsk, LIVE_MS, STOP_TEXT } from './guard-rules'
 import { activity } from './idle'
 
@@ -41,7 +41,9 @@ async function isArmed($: EngineInterface): Promise<boolean> {
 
     const path = await expandHome($, continuedFrom)
     const text = await $.fs.read(path)
-    if (!isGranted(text)) return false
+    const pointer = grantsPointer(text)
+    const grants = pointer === undefined ? undefined : await $.fs.read(await expandHome($, pointer))
+    if (!isGranted(text, grants)) return false
 
     const now = await $.clock.now()
 

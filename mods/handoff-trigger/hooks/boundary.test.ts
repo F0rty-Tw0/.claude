@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { fillShare, isGranted } from './boundary'
+import { fillShare, grantsPointer, isGranted } from './boundary'
 
 const file = (grants: string): string => `# Handoff\n\n## Standing grants\n${grants}\n\n## Stop after\nnone\n`
 
@@ -16,6 +16,19 @@ test('the grant rule reads the first line under Standing grants', () => {
   expect(isGranted('## Standing grants\n## Stop after\nnone\n')).toBe(false)   // empty section
   expect(isGranted(file('Commit freely').replace(/\n/g, '\r\n'))).toBe(true)   // CRLF
   expect(isGranted(file('nothing').replace(/\n/g, '\r\n'))).toBe(false)
+})
+
+test('a Grants file pointer is granted only when the file it names holds a non-blank line', () => {
+  const pointer = file('Grants file: ~/.claude/handoffs/grants/x.md (2 grants; read it before acting)')
+
+  expect(grantsPointer(pointer)).toBe('~/.claude/handoffs/grants/x.md')
+  expect(grantsPointer(file('- **Grants file:** `~/g/x.md`'))).toBe('~/g/x.md')
+  expect(grantsPointer(file('Commit freely'))).toBeUndefined()
+  expect(grantsPointer('# Handoff\n')).toBeUndefined()
+  expect(isGranted(pointer)).toBe(false)                                     // file missing
+  expect(isGranted(pointer, ' \n\t\n')).toBe(false)                          // file blank
+  expect(isGranted(pointer, '- "decide, log, continue"\n')).toBe(true)
+  expect(isGranted(file('Commit freely'), '')).toBe(true)                    // no pointer: grantsText unused
 })
 
 test('every spelling of "no grant" reads as no grant', () => {

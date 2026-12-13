@@ -1124,6 +1124,21 @@ test('(a) a granted turn end past 60% runs /handoff at once, no ping; its turn c
   expect(seen.commands).toEqual(['handoff', 'clear', 'handoff'])
 })
 
+test('(a2) a Grants file pointer hands off at the boundary only when the file it names holds a grant', async ($, on) => {
+  const { seen, endTurn, grant, full } = world($, on)
+  const grantsFile = slashed(`${HOME}/.claude/handoffs/grants/chain.md`)
+
+  await grant(HANDOFF, 'Grants file: ~/.claude/handoffs/grants/chain.md (read it before acting)')
+  full()
+  await endTurn()
+  seen.texts.set(grantsFile, '\n')
+  await endTurn()
+  expect(seen.commands).toEqual([])
+  seen.texts.set(grantsFile, `- "${GRANTED}"\n`)
+  await endTurn()
+  expect(seen.commands).toEqual(['handoff'])
+})
+
 test('(b) no continuedFrom, grants that read nothing or none, or an unreadable handoff: the idle wake arms, no /handoff', async ($, on) => {
   const { seen, endTurn, type, idle, pings, grant, full } = world($, on)
 

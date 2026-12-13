@@ -1,6 +1,6 @@
 import type { EngineInterface, On, SessionRateLimit } from 'claude-code'
 
-import { isGranted } from './boundary'
+import { grantsPointer, isGranted } from './boundary'
 import { activity } from './idle'
 import { DRAIN_AT, drainKinds, drainText, isResumable, resetText, resumeText } from './limit'
 
@@ -119,7 +119,8 @@ async function resetEpoch($: EngineInterface, text: string): Promise<number | un
     .filter((window) => window.percentUsed >= 100 && window.resetsAt !== undefined)
     .map((window) => Date.parse(window.resetsAt ?? ''))
     .filter((ms) => !Number.isNaN(ms))
-  if (resets.length > 0) return Math.max(...resets) / 1000
+  // Whole seconds: claude-resume arm takes only digits for --at.
+  if (resets.length > 0) return Math.ceil(Math.max(...resets) / 1000)
 
   const clause = resetText(text)
   if (clause === undefined) return undefined
@@ -175,8 +176,10 @@ async function isGrantedSession($: EngineInterface): Promise<boolean> {
 
   try {
     const text = await $.fs.read(await expandHome($, continuedFrom))
+    const pointer = grantsPointer(text)
+    const grants = pointer === undefined ? undefined : await $.fs.read(await expandHome($, pointer))
 
-    return isGranted(text)
+    return isGranted(text, grants)
   } catch {
     return false
   }

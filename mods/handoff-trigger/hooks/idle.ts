@@ -1,6 +1,6 @@
 import type { AgentInfo, AgentStatus, EngineInterface, On, SessionCompactInput, SessionCompactSkipped, SessionEndInput, TurnCompleteInput, TurnStartInput } from 'claude-code'
 
-import { BOUNDARY_SHARE, CHAIN_MAX, fillShare, isGranted } from './boundary'
+import { BOUNDARY_SHARE, CHAIN_MAX, fillShare, grantsPointer, isGranted } from './boundary'
 
 // ponytail: the prompt-cache TTL is assumed 1h, not detected. A mod can't read
 // it ($.fs.read stops at 4 MiB, $.session.usage has no TTL breakdown); on a 5m
@@ -473,13 +473,15 @@ async function grantedFill($: EngineInterface, tokens: number | undefined, model
   const text = await readHandoff($, from)
   if (text === undefined) return 0
 
-  const isGrantedText = isGranted(text)
+  const pointer = grantsPointer(text)
+  const grants = pointer === undefined ? undefined : await readHandoff($, pointer)
+  const isGrantedText = isGranted(text, grants)
   if (!isGrantedText) return 0
 
   return fillShare(tokens, modelWindow, compactWindow)
 }
 
-// The handoff's text, `~` expanded; undefined when the home lookup or the read
+// A handoff's or grants file's text, `~` expanded; undefined when the home lookup or the read
 // fails, so either one means "not granted".
 async function readHandoff($: EngineInterface, path: string): Promise<string | undefined> {
   try {

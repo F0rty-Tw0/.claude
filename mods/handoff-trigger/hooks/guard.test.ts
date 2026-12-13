@@ -115,6 +115,19 @@ test('an ungranted handoff never arms the guard', async ($, on) => {
   expect(seen.tools).toEqual(['AskUserQuestion'])
 })
 
+test('a Grants file pointer arms the guard only when the file it names holds a grant', async ($, on) => {
+  const { clock, seen, grant, ask } = world($, on)
+  const grantsFile = `${HOME}/.claude/handoffs/grants/chain.md`
+
+  await grant(HANDOFF, 'Grants file: ~/.claude/handoffs/grants/chain.md (read it before acting)')
+  await clock.advance(20 * 60_000)
+  expect(await ask()).toEqual({ result: 'answered' })
+  seen.texts.set(grantsFile, '  \n')
+  expect(await ask()).toEqual({ result: 'answered' })
+  seen.texts.set(grantsFile, `- "${GRANTED}"\n`)
+  expect(await ask()).toEqual({ deny: DENY_TEXT })
+})
+
 test('an unreadable handoff fails open: the ask goes through', async ($, on) => {
   const { clock, seen, type, ask } = world($, on)
 

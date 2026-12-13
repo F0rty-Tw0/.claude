@@ -87,8 +87,8 @@ function world($: Engine, on: On) {
   on('classic.PostToolUse', () => ({}))
   on('classic.StopFailure', () => ({}))
 
-  async function grant(): Promise<void> {
-    seen.texts.set(HANDOFF, `# Handoff\n\n## Standing grants\n${GRANTED}\n\n## Next step\nGo on.\n`)
+  async function grant(grants = GRANTED): Promise<void> {
+    seen.texts.set(HANDOFF, `# Handoff\n\n## Standing grants\n${grants}\n\n## Next step\nGo on.\n`)
     await $.prompt.submit({ text: `Continue from the handoff in ${HANDOFF}: read it, then go on.`, wait: false, origin: { kind: 'composer' } })
   }
 
@@ -142,6 +142,38 @@ test('granted: a rate limit arms the durable resume at the full window reset', a
   const { seen, grant, full, limit } = world($, on)
 
   await grant()
+  full()
+  await limit('rate_limit', WEEKLY_DATE)
+  expect(seen.runs).toEqual([ARM])
+})
+
+test('a reset with milliseconds arms --at with whole seconds, rounded up', async ($, on) => {
+  const { seen, grant, limit } = world($, on)
+
+  await grant()
+  seen.rateLimits = [{ kind: 'seven_day', percentUsed: 100, resetsAt: '2026-12-14T18:00:00.500Z' }]
+  await limit('rate_limit', WEEKLY_DATE)
+  expect(seen.runs).toEqual([[...ARM.slice(0, -1), String(Number(AT) + 1)]])
+})
+
+test('a Grants file pointer arms only when the file it names holds a grant', async ($, on) => {
+  const { seen, grant, full, limit } = world($, on)
+  const grantsFile = `${HOME}/.claude/handoffs/grants/chain.md`
+  const pointer = 'Grants file: ~/.claude/handoffs/grants/chain.md (read it before acting)'
+
+  // Each limit carries a new reset: the same reset is armed only once.
+  const fullAt = (resetsAt: string) => {
+    seen.rateLimits = [{ kind: 'seven_day', percentUsed: 100, resetsAt }]
+  }
+
+  await grant(pointer)
+  fullAt('2026-12-14T16:00:00Z')
+  await limit('rate_limit', WEEKLY_DATE)
+  seen.texts.set(grantsFile, '\n  \n')
+  fullAt('2026-12-14T17:00:00Z')
+  await limit('rate_limit', WEEKLY_DATE)
+  expect(seen.runs).toEqual([])
+  seen.texts.set(grantsFile, `- "${GRANTED}"\n`)
   full()
   await limit('rate_limit', WEEKLY_DATE)
   expect(seen.runs).toEqual([ARM])
