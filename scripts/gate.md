@@ -62,7 +62,7 @@ Every field:
 | `task.cargo` | The cargo generator (below). Needs `Cargo.toml` at the repo root and a working `cargo nextest`. |
 | `task.nx` | The nx generator (below). Needs `nx.json` at the repo root. `targets` is a non-empty list. |
 | `full.steps` | Steps of the full tier, run verbatim in order, as CI runs them. No generator, no `when`. |
-| `merge` | Read by `merge-batch`, not by gate: `target` branch, `mode` (`pr` or `local`), `batch` size (default 4). |
+| `merge` | Not read by gate. `merge-batch` reads `target` (branch) and `mode` (`pr` or `local`); `batch` (default 4) is the queue size at which the orchestrator starts the merger. |
 
 A tier needs at least one step or (task tier only) a generator. Asking for a tier the file does not define exits 3.
 
