@@ -93,9 +93,13 @@ function operands(words) {
   return files;
 }
 
+// A command substitution splits into words that are not paths (`claude))`,
+// `rev-parse`): no targets at all.
 function readTargets(cmd) {
   const found = [];
-  for (const { words, redirect } of segments(stripHeredocBodies(cmd))) {
+  const stripped = stripHeredocBodies(cmd);
+  if (stripped.includes('$(') || stripped.includes('`')) return [];
+  for (const { words, redirect } of segments(stripped)) {
     const rest = [...words];
     while (rest.length && (/^\w+=/.test(rest[0]) || WRAPPERS.has(rest[0]))) {
       if (rest.shift() === 'rtk' && rest[0] === 'proxy') rest.shift();

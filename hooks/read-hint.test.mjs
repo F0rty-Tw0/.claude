@@ -39,6 +39,7 @@ const notReads = [
   'cat a.ts >& out.txt', 'cat 3<a.ts',
   "sed -i 's/a/b/' a.ts", 'echo hi | tee a.ts',
   'git log | head -5', 'ls -la', 'cat -',
+  'head -c 200 "$(readlink -f "$(command -v claude)")"', 'cat $(git rev-parse --show-toplevel)/x.ts', 'cat `pwd`/a.ts',
 ];
 for (const [cmd, want] of reads) test(`reads: ${JSON.stringify(cmd)}`, () => assert.deepEqual(readTargets(cmd), want));
 for (const cmd of notReads) test(`no hint: ${JSON.stringify(cmd)}`, () => assert.deepEqual(readTargets(cmd), []));
