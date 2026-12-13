@@ -68,4 +68,17 @@ describe('tool-friction', () => {
       assert.doesNotMatch(rule, destructive, rule);
     }
   });
+
+  it('retro A settings.json caps foreground Bash at 270 s and leaves the default unset', () => {
+    const env = JSON.parse(read('settings.json')).env;
+    assert.equal(env.BASH_MAX_TIMEOUT_MS, '270000');
+    // 2.F12: a BASH_DEFAULT_TIMEOUT_MS above 270000 would raise the ceiling and void the cap.
+    assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, undefined);
+  });
+
+  it('retro A AGENTS.md: 270 s cap, EXIT= launch, subagents wait with await-exit', () => {
+    const line = read('AGENTS.md').split('\n').find((l) => l.startsWith('- Waiting:'));
+    for (const s of ['past 270 s', 'echo "EXIT=$?" >> <log>', '~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`',
+      'again on exit 124', 'never wrapped in `cpu-lock`', 'Main session: wait for the notification', 'Why:']) assert.ok(line.includes(s), s);
+  });
 });

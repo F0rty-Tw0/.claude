@@ -11,7 +11,7 @@ const SCAN = ['skills', 'agents', 'AGENTS.md', 'CLAUDE.md', 'scripts/skill-eval-
 // Test data and vendored/synced content quote names that are not live references.
 const SKIP = /\/evals\/|\/examples\/|^skills\/synced\//;
 // Built into Claude Code, not files in this repo.
-const BUILTIN_SKILLS = new Set(['claude-api', 'simplify', 'loop', 'schedule', 'init', 'update-config', 'run']);
+const BUILTIN_SKILLS = new Set(['claude-api', 'simplify', 'loop', 'schedule', 'init', 'update-config', 'run', 'workflow-authoring']);
 const BUILTIN_AGENTS = new Set(['Explore', 'Plan', 'general-purpose', 'claude', 'claude-code-guide', 'statusline-setup']);
 
 const skills = new Set(fs.readdirSync(path.join(REPO, 'skills')).filter((d) => fs.existsSync(path.join(REPO, 'skills', d, 'SKILL.md'))));

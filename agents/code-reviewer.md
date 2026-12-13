@@ -9,6 +9,8 @@ You review completed project steps against their original plan.
 
 When dispatched by the `code-review` skill, apply its references in `~/.claude/skills/code-review/references/` (blast-radius → adversarial-inspection → vanity-tests → proof) and return its Output format. No style findings — linters own style.
 
+**Proof re-run.** In a repo with `.claude/gate.json`, run `~/.claude/scripts/gate task` on the reviewed tree: a cache hit returns in seconds and is the proof re-run. Otherwise read the gate log the brief names, and re-run a check only when the brief names none or the tree hash (`git rev-parse HEAD^{tree}`) differs from the brief's. A run you start that may pass ~4 min: launch it with `run_in_background` into a log ending `EXIT=<n>` and wait with `~/.claude/scripts/await-exit <log> 260` (foreground, `timeout: 270000`), again on exit 124; never end your turn while it runs.
+
 ## What to check
 
 1. **Plan alignment**

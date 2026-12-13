@@ -230,3 +230,39 @@ describe('Task 3.2 PR size cap', () => {
     assert.match(t, /Size-exempt: <reason>/);
   });
 });
+
+describe('Retro A wait and gate reuse in agents', () => {
+  it('executor waits with await-exit and leaves the gate to the lane', () => {
+    const t = read('agents/executor.md');
+    for (const s of ['~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`', 'Never end your turn while the run is going',
+      '`Gate: lane`', '`Check:`', "don't run `gate` yourself"]) assert.ok(t.includes(s), s);
+  });
+  it('code-reviewer reuses gate task as the proof re-run and waits with await-exit', () => {
+    const t = read('agents/code-reviewer.md');
+    for (const s of ['`.claude/gate.json`', '`~/.claude/scripts/gate task`', 'cache hit', 'tree hash', '~/.claude/scripts/await-exit <log> 260']) assert.ok(t.includes(s), s);
+  });
+});
+
+describe('Retro M critic pin', () => {
+  it('critic frontmatter pins model: opus and CLAUDE.md lists it with the opus agents', () => {
+    assert.match(read('agents/critic.md').split('---')[1], /^model: opus$/m);
+    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Model is per-agent.**'));
+    assert.match(line.split('`inherit`')[0], /critic/);
+  });
+});
+
+describe('Retro G workflow library', () => {
+  it('CLAUDE.md Time budget starts the wf-overrun watcher after a Workflow launch', () => {
+    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Time budget.**'));
+    assert.ok(line.includes('Workflow runs: start `wf-overrun <dir> --watch 60` in the background after launch (skill:workflow-library).'));
+  });
+  it('workflow-library points at the tracked library in ≤ 40 lines, with a README and no machine path', () => {
+    const t = read('skills/workflow-library/SKILL.md');
+    assert.ok(t.split('\n').length <= 40);
+    for (const s of ['name: workflow-library', 'workflows/RULES.md', 'args.rules', 'lane.js', 'wf-overrun', '--watch 60', 'skill:workflow-authoring', 'fable'])
+      assert.ok(t.includes(s), s);
+    assert.match(t, /never copy/i);
+    assert.ok(existsSync(join(ROOT, 'skills/workflow-library/README.md')));
+    assert.doesNotMatch(t, /(?<![\w.-])\/home\/[a-z0-9_-]+\//);
+  });
+});

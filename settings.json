@@ -1,7 +1,7 @@
 {
   "respectGitignore": false,
   "env": {
-    "BASH_MAX_TIMEOUT_MS": "1800000",
+    "BASH_MAX_TIMEOUT_MS": "270000",
     "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
     "COLD_CACHE_GUARD": "on",
     "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/handoff-trigger",

@@ -28,6 +28,8 @@
 !linux/**
 !mods/
 !mods/**
+!workflows/
+!workflows/**
 !settings.json
 !settings.local.json
 !.ignore
