@@ -24,6 +24,23 @@ describe('handoff skill', () => {
     assert.ok(template.includes('stops there and reports'));
     assert.ok(skill.includes('never move to the sign-off digest'));
   });
+
+  test('grants ride a pointer to a per-chain grants file', () => {
+    assert.ok(template.includes('Grants file: <path> (<n> grants; read it before acting)'));
+    assert.ok(skill.includes('~/.claude/handoffs/grants/'));
+  });
+  test('no grant, no pointer: a pointer line reads as a grant', () => {
+    assert.match(skill, /With no grant, write `nothing` and no pointer/);
+  });
+  test('the pointer is what gets copied; the previous grants are not copied again', () => {
+    assert.match(skill, /the previous session's grants are already in the file and are not copied again/);
+    assert.match(skill, /the Verify command starts with `cat <grants file> &&`/);
+  });
+  test('Finish checks the size and rewrites once past 20480 bytes', () => {
+    const finish = skill.split('## Finish')[1];
+    assert.match(finish, /wc -c/);
+    assert.match(finish, /20480/);
+  });
 });
 
 describe('flow skill', () => {

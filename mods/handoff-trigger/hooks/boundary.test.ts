@@ -11,6 +11,7 @@ test('the grant rule reads the first line under Standing grants', () => {
   expect(isGranted(file('- `nothing`'))).toBe(false)
   expect(isGranted(file('Commit freely on this branch (2026-11-15)'))).toBe(true)
   expect(isGranted(file('\n\n- Owner, 2026-11-15: "build F and G"'))).toBe(true)
+  expect(isGranted(file('Grants file: ~/.claude/handoffs/grants/x.md (2 grants; read it before acting)'))).toBe(true)
   expect(isGranted('# Handoff\n\n## Goal\nx\n')).toBe(false)                    // no heading
   expect(isGranted('# Handoff\n\n## Standing grants')).toBe(false)             // heading is the last line
   expect(isGranted('## Standing grants\n## Stop after\nnone\n')).toBe(false)   // empty section

@@ -21,7 +21,7 @@ Write a handoff for a session that has none of this conversation. Whatever it le
 ## Goal
 What should exist at the end, in one sentence.
 ## Standing grants
-Actions the user pre-approved for this run, in their own words, verbatim, with the date given ("nothing" if none). Honour these without asking again.
+Actions the user pre-approved for this run, in their own words, verbatim, with the date given ("nothing" if none). Honour these without asking again. When the chain has a grants file, the first line is `Grants file: <path> (<n> grants; read it before acting)`; below it go only the grants new this session, verbatim with their date, which are also appended to the file.
 ## Stop after
 The point where the user said the work ends, in their words ("none" if they named none). The next session stops there and reports instead of starting the next step.
 ## State and proof
@@ -52,6 +52,7 @@ Rules:
 - Exact paths, commands, hashes, and numbers beat descriptions: the next session acts on them without searching again.
 - Copy the user prompts, don't paraphrase them. Their words are the spec, and a paraphrase drifts.
 - One-off approval does not carry over. Mark each push, PR, deploy, or other outward-facing step in Next step "confirm with the user first", even if they asked for it here: the fresh session reads the handoff as permission and would act without asking. The exception is a standing grant: quote the user's words under Standing grants and write no confirm step for the actions it covers. If the session started from a handoff, copy the previous handoff's Standing grants and Stop after unchanged unless the user's later words changed them, so a grant survives every link of a chain. Grants and Stop after stay in this file; they never move to the sign-off digest. Copy the user's words, not the rituals around them: leave out any step that fed a guard which no longer exists (the `.allow-commit` flag touch: its hook was removed on 2026-10-29).
+- Grants file: a chain's grants live in `~/.claude/handoffs/grants/<file name of the chain's first handoff that held a grant>`, one quote per line, deduped. One file per chain, not per project: a per-project file would carry one run's grant into the next, unrelated run. The pointer line is copied unchanged down the chain; with a grants file, "copy the previous handoff's Standing grants … unchanged" means the pointer line: the previous session's grants are already in the file and are not copied again. With no grant, write `nothing` and no pointer: a pointer line reads as a grant. When a grants file exists, the Verify command starts with `cat <grants file> &&`.
 - If `$ARGUMENTS` is not empty, the user asked to stress it; give it room — except the agent lists, the `[handoff-trigger:compact]` marker and the keepalive note, which are data, not emphasis.
 - When the arguments list agents, copy them into Background agents verbatim; the next session has no other record of them.
 - Sign-off digest: carried ❓ and sign-off lists (ids like G1-G19, F1-F46) live in `~/.claude/handoffs/<project>-SIGNOFFS.md`, `<project>` being `basename "$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")"`, the same name for every worktree of a repo; outside a git repo, the cwd's basename. Read it in step 1; append this session's new items as `- [ ] <id> · first seen <YYYY-MM-DD> · <what to verify> · <command or path>`; turn closed ones into `- [x] <id> · closed <YYYY-MM-DD> · <how>` and drop last handoff's closed lines. The handoff links the file and does not repeat its items.
@@ -59,7 +60,9 @@ Rules:
 
 ## Finish
 
-Reply with the file path and the line to paste after `/clear`:
+Run `wc -c < <path>`. Over 20480 bytes: move Decisions and reasons to the plan's `decisions.md` and link it, shorten State and proof to links, and rewrite once.
+
+Reply with the file path, its size in bytes, and the line to paste after `/clear`:
 
 ```
 Continue from the handoff in <path>: read it, run its Verify command, then do its Next step.
