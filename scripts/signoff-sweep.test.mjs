@@ -152,6 +152,14 @@ describe('signoff-sweep', () => {
       }
       assert.equal(existsSync(join(home, '2026-12-13-signoffs.html')), false);
     });
+    it('THEN a dot-led name such as .claude is still a name', () => {
+      const home = homeWith(['# P', OPEN_USER]);
+      writeFileSync(join(handoffs(home), '.claude-SIGNOFFS.md'), text(OPEN_USER));
+      const result = sweep(home, '.claude');
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.doesNotMatch(result.stderr, /must be a name/);
+    });
   });
 
   describe('GIVEN a line appended to the live file mid-sweep WHEN run with --apply', () => {
