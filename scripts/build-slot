@@ -82,11 +82,18 @@ take_slot() {
 
 job=
 pid=
+grp=
+# CMD's group gets TERM, then KILL after 5 s if CMD still runs: a CMD that ignores TERM must not keep the cpu lock.
+# A CMD sharing build-slot's group (grp=$$) is only KILLed while alive, since that KILL takes build-slot down too;
+# the caller that made the group (gate) KILLs what is left.
 # shellcheck disable=SC2329 # invoked by the traps below
 on_signal() {
   if [ -n "$pid" ]; then
-    kill -TERM -- -"$pid" 2>/dev/null || true
-    local rc=0
+    trap '' HUP INT TERM
+    kill -TERM -- -"$grp" 2>/dev/null || true
+    local tick rc=0
+    for ((tick = 0; tick < 50; tick++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    if [ "$grp" = "$pid" ] || kill -0 "$pid" 2>/dev/null; then kill -KILL -- -"$grp" 2>/dev/null || true; fi
     wait "$pid" || rc=$?
     exit "$rc"
   fi
@@ -132,11 +139,14 @@ printf '%s admit slot=%s wait_s=%s busy=%s/%s avail_gb=%s cwd=%s cmd=%s\n' "$(da
 exec {afd}>&-
 
 export CARGO_BUILD_JOBS=$BUILD_JOBS NEXTEST_TEST_THREADS=$BUILD_JOBS BUILD_SLOT_HELD=1
-# Own process group, so a trapped signal stops CMD and everything it spawned.
-set -m
+# Own process group, so a trapped signal stops CMD and everything it spawned. Not when build-slot already leads
+# its group (gate's detached step): the caller's group KILL must reach CMD too.
+grp=$$
+[ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || set -m
 # {sfd}>&-: CMD must not inherit the slot, or a background child it leaves would hold the slot after CMD exits.
 nice -n 19 "$@" {sfd}>&- &
 pid=$!
+if [ -o monitor ]; then grp=$pid; fi
 rc=0
 wait "$pid" || rc=$?
 exit "$rc"

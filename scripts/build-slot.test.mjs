@@ -33,8 +33,9 @@ function fresh(extra = {}) {
   return { dir, meminfo, env };
 }
 
-function start(env, cmd, cwd) {
-  const child = spawn(SCRIPT, cmd, { env, cwd });
+// detached: build-slot leads its own process group, as under gate (cpu-lock execs build-slot in a detached step).
+function start(env, cmd, cwd, detached = false) {
+  const child = spawn(SCRIPT, cmd, { env, cwd, detached });
   child.out = '';
   child.err = '';
   child.stdout.on('data', (chunk) => { child.out += chunk; });
@@ -205,6 +206,28 @@ describe('build-slot', () => {
     behind.kill('SIGTERM');
     assert.equal(await exitOf(behind, 500), 143);
     assert.equal(existsSync(join(queued.dir, 'ran')), false);
+  });
+
+  it('8a. WHEN build-slot leads its group (gate step) and the group gets SIGKILL THEN a TERM-ignoring CMD dies too', async () => {
+    const { dir, env } = fresh({ BUILD_SLOTS: '1' });
+    const pidFile = join(dir, 'pid');
+    const build = start(env, ['bash', '-c', 'trap "" TERM; sleep 30 & echo $! > pid; wait'], dir, true);
+    assert.ok(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 3000), 'CMD never wrote its pid');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    process.kill(-build.pid, 'SIGKILL');
+    assert.ok(await until(() => !alive(pid), 2000), `CMD's child ${pid} outlived the group SIGKILL`);
+  });
+
+  it('8b. WHEN SIGTERM arrives and CMD ignores it THEN build-slot KILLs its group after the grace and exits 137', async () => {
+    const { dir, env } = fresh({ BUILD_SLOTS: '1' });
+    const pidFile = join(dir, 'pid');
+    const build = start(env, ['bash', '-c', 'trap "" TERM; sleep 30 & echo $! > pid; wait'], dir);
+    assert.ok(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 3000), 'CMD never wrote its pid');
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    build.kill('SIGTERM');
+    assert.equal(await exitOf(build, 8000), 137);
+    assert.ok(await until(() => !alive(pid), 1000), `CMD's child ${pid} outlived the grace`);
+    assert.equal(call(env, 2, 'true').status, 0);
   });
 
   it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 4; env beats file', async () => {
