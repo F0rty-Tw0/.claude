@@ -40,7 +40,7 @@ flow --stacked --tick <plan folder>     # internal: the stacked loop's wake prom
    - **Stacked** (`--stacked`) -> the per-slice loop in `references/stacked.md`, running either mode above in Slice mode.
    - Workers (subagents from SDD or ralph, and any teammate messages) report into the orchestrator's context, so read verdicts and summaries, not diffs.
 4. **REVIEW** — first build the proof bundle (`code-review` `proof` mode) and pass it as the PR text; then `Skill("code-review")`. Triage feedback with `code-review-receiving`.
-5. **FINISH** — `Skill("finishing-a-development-branch")` to integrate, merge, and clean up the branch/worktree.
+5. **FINISH** — `Skill("finishing-a-development-branch")` to integrate, merge, and clean up the branch/worktree. Several authorized branches from one run (lanes, parallel agents) → one `merge-batch` call, not one merge and gate each.
 
 ## Mode Selection (EXECUTE stage)
 
@@ -62,7 +62,7 @@ Do not advance a stage until its gate holds; if a gate can't be met, stop and re
 | -------- | -------------------------------------------------------------------------- |
 | IDEATE   | A spec that passed brainstorming's `cold-reader` agent and critic checks exists (typo, config, bump, format, or bug fix -> skip); interactive mode waits for the user's spec review, `--auto` continues |
 | PLAN     | Plan folder under `.claude/local/plans/` with testable acceptance criteria; interactive mode links the saved plan and waits for the user to review it (approving the idea or scope doesn't approve an unseen plan); `--auto` continues without the pause |
-| EXECUTE  | All plan tasks done; `build` exit 0 and the full project test suite passes (real output) |
+| EXECUTE  | All plan tasks done; `build` exit 0 and the full project test suite passes (real output); a repo with `.claude/gate.json`: `gate full` green |
 | REVIEW   | `code-review` verdict is not BLOCK; findings fixed or dismissed; every acceptance criterion mapped to the proof bundle; a TRUNK verdict stops for human sign-off, even in `--auto` |
 | FINISH   | Branch merged/PR opened and workspace/worktree cleaned up                  |
 
@@ -71,6 +71,15 @@ Under `flow --stacked`, the EXECUTE, REVIEW and FINISH gates run per slice, as d
 ## Cross-cutting
 
 - **Isolation:** before EXECUTE on non-trivial work, ensure an isolated workspace via `using-git-worktrees`.
+
+## Batched merges
+
+Approved branches from one run (lanes, parallel agents, a `lane.js` `done` list) integrate through `~/.claude/scripts/merge-batch`, launched alone in the background (never inside `cpu-lock`). A lane hands back `branch@sha` and ends; it never waits on a merge lock. One item per branch: when several `done` entries share a branch, queue only the last `branch@commit`.
+
+- Start the merger when the queue reaches `merge.batch` (default 4), when the last building lane ends, or when a queued branch is 36 h old. APPROVEs that arrive while it runs wait for the next batch.
+- On return: merged → drop; `moved`, `conflict`, `culprit` or `depends` → a fix task for that lane with its log; `red` → the `unmerged` items stay queued with no automatic retry and one fix task gets the batch log; `base-red` → one fix task on the target, and the queue holds until the target is green.
+- `publish-partial` → re-queue the rest (their trees are cached). A branch GitHub called behind first gets `git merge --no-edit <remote>/<target>` and a plain push (never force) under a grant that names pushing (else ask), then goes back in the queue with its new sha. `publish-blocked` → run the printed command once the blocker is gone; a dirty main root is the user's (under a grant put it under Blocked, else ask).
+- No branch lives over 48 h unmerged (`merge-batch --stale`). A branch at 48 h still unapproved is in no queue: under a grant, queue its reviewed prefix when every task commit on it is green, or split the remaining tasks into a new lane, and log the choice as a Decision; without a grant, ping the user.
 
 ## Handoff chain
 

@@ -7,7 +7,7 @@ description: Integrates a finished branch - confirms tests pass, then offers mer
 
 ## 1. Tests pass
 
-Run the suite fresh (`pnpm test`, `cargo test`, `pytest`, `go test ./...`). Failing → show the failures and stop; no merge or PR on a red suite.
+Run the suite fresh: `~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once), else `pnpm test`, `cargo test`, `pytest`, `go test ./...`. Failing → show the failures and stop; no merge or PR on a red suite.
 
 ## 2. Detect the workspace
 
