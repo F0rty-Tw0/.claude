@@ -118,4 +118,12 @@ describe('await-exit', () => {
 
     assert.equal(late.status, 0);
   });
+
+  it('9. WHEN another user owns the log THEN exit 2 "not owner" at once and nothing of it prints', { skip: process.getuid() === 0 }, () => {
+    const r = run(['/etc/passwd', '5']);
+
+    assert.equal(r.status, 2);
+    assert.equal(r.stderr, 'await-exit: not owner: /etc/passwd\n');
+    assert.equal(r.stdout, '');
+  });
 });

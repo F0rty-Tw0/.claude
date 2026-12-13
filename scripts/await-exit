@@ -4,7 +4,8 @@
 #   Call as a foreground Bash call with timeout: 270000; re-call on 124 until the run ends.
 #   MAX_S: 1..270, default 110 (stays under the 120 s Bash call default).
 #   Exit 0: EXIT= line found (the run's own code is in the printed tail, not in this exit code).
-#   Exit 124: still running at MAX_S; prints size and last line. Exit 2: usage, or no log at MAX_S.
+#   Exit 124: still running at MAX_S; prints size and last line. Exit 2: usage, no log at MAX_S, or a log
+#   another user owns (its tail is never printed).
 #   Env: AWAIT_POLL_S (poll interval, default 5), AWAIT_TAIL (lines printed, default 40).
 set -uo pipefail
 
@@ -23,6 +24,7 @@ tail_n="${AWAIT_TAIL:-40}"
 # No -e above: grep's exit 1 (no EXIT= line yet) is a normal answer.
 SECONDS=0
 while true; do
+  [ ! -e "$log" ] || [ -O "$log" ] || { echo "await-exit: not owner: $log" >&2; exit 2; }
   if [ -f "$log" ] && grep -qxE 'EXIT=[0-9]+' "$log"; then
     tail -n "$tail_n" "$log"
     exit 0
