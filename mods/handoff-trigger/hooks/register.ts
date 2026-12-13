@@ -1,5 +1,6 @@
 import type { EngineInterface, Register } from 'claude-code'
 
+import { guard } from './guard'
 import { idle } from './idle'
 
 // Shares of autoCompactThreshold (autoCompactWindow minus the output reserve
@@ -25,6 +26,7 @@ const nudge = (percent: number) =>
 
 export const register: Register = on => {
   idle(on)
+  guard(on)
 
   // One nudge per fill cycle; a cycle ends when the context drops below
   // NUDGE_AT again (after /clear or a compaction). The handoff itself runs in

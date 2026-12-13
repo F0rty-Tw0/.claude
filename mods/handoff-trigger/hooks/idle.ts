@@ -83,6 +83,8 @@ let continuedFrom: string | undefined
 // Bumped on every person prompt, commands too: a warm /cost moves neither
 // spell nor handoffPath.
 let personSeen = 0
+// When a person last typed. session.end keeps it: the person is still there.
+let lastPersonAt: number | undefined
 
 // --- Handoff in place of auto-compaction: state ---
 // In this file, not its own module: the loader follows $ only into functions
@@ -140,6 +142,21 @@ let isOwnClear = false
 // continue, with no person prompt since, takes the unattended cap.
 let idleVetoSeen: number | undefined
 
+type Activity = {
+  readonly spell: number
+  readonly personSeen: number
+  readonly lastPersonAt: number | undefined
+  readonly continuedFrom: string | undefined
+  readonly handoffPath: string | undefined
+}
+
+// The idle path's state the grant guard and the quota hooks read; no $.
+export function activity(): Activity {
+  const current: Activity = { spell, personSeen, lastPersonAt, continuedFrom, handoffPath }
+
+  return current
+}
+
 export function idle(on: On): void {
   lastResponseAt = undefined
   handoffPath = undefined
@@ -157,6 +174,7 @@ export function idle(on: On): void {
   unattended = 0
   continuedFrom = undefined
   personSeen = 0
+  lastPersonAt = undefined
   flowState = 'off'
   deadline = 0
   asked = new Map()
@@ -248,6 +266,7 @@ export function idle(on: On): void {
     // Both reads before check 2; no await from there to setting pending, so
     // two overlapping person prompts can't both reach check 5.
     const now = await $.clock.now()
+    lastPersonAt = now
     const sessionId = await $.session.id()
 
     if (pending) {
