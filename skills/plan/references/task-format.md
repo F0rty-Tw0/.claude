@@ -173,6 +173,7 @@ Each step is one action of a few minutes.
 
 **Model:** opus · medium [from the Model and effort table]
 **PR slice:** [N — only when the plan has a PR Slices table]
+**Real use:** <command that drives the real app or CLI on a real or user-supplied input> → <screenshot or output file the implementer Reads> | none — <why: no user-visible behavior>
 
 **Files:**
 - Create: `exact/path/to/file.ts`
@@ -208,6 +209,8 @@ Expected: PASS
 ````
 
 Show test assertions and signatures, not the full implementation: writing the code twice inflates the plan and the implementer writes it anyway. The implementer sees only its own task, so the Interfaces block is how it learns the names and types its neighbours use.
+
+Every task carries a **Real use:** line. A UI or product-facing task never says `none`; its command comes from skill:run or the repo's run config. plan-lint warns on a task without the line.
 
 ## Handoff
 

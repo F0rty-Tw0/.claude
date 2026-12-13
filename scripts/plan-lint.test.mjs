@@ -74,7 +74,7 @@ describe('plan-lint', () => {
   });
 
   it('WHEN a Modify path is created earlier in the plan THEN there is no finding', () => {
-    const result = lint('- Create: `src/new.ts`\n\n### Task 1.2\n\n- Modify: `src/new.ts:1-20`\n');
+    const result = lint('- Create: `src/new.ts`\n\n### Task 1.2\n\n**Real use:** none — fixture\n\n- Modify: `src/new.ts:1-20`\n');
     assert.match(result.stdout, CLEAN);
   });
 
@@ -174,5 +174,27 @@ describe('plan-lint', () => {
     const result = run(join(root, 'no-such-plan'));
     assert.equal(result.status, 2);
     assert.match(result.stderr, /plan not found/);
+  });
+
+  it('WHEN a task has a Real use line THEN there is no finding', () => {
+    assert.match(lint('### Task 1.1: A\n\n**Real use:** `x --run` → out.txt\n').stdout, CLEAN);
+  });
+
+  it('WHEN a task has no Real use line THEN it warns and exits 0', () => {
+    const result = lint('### Task 1.1: A\n\nSteps.\n');
+    assert.match(result.stdout, /plan\.md:1: warn: task "Task 1\.1: A": no \*\*Real use:\*\* line\n/);
+    assert.match(result.stdout, /plan-lint: 0 errors, 1 warnings\n$/);
+    assert.equal(result.status, 0);
+  });
+
+  it('WHEN the second of two tasks lacks the line THEN only it is named', () => {
+    const result = lint('### Task 1.1: A\n**Real use:** none — docs\n\n### Task 1.2: B\nSteps.\n');
+    assert.match(result.stdout, /plan\.md:4: warn: task "Task 1\.2: B"/);
+    assert.doesNotMatch(result.stdout, /Task 1\.1: A/);
+  });
+
+  it('WHEN a task heading or Real use line sits in a fenced block THEN it does not count', () => {
+    assert.match(lint(`${FENCE}markdown\n### Task N.M: X\n${FENCE}\n`).stdout, CLEAN);
+    assert.match(lint(`### Task 1.1: A\n${FENCE}\n**Real use:** none — x\n${FENCE}\n`).stdout, /no \*\*Real use:\*\* line/);
   });
 });

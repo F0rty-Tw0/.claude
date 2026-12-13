@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// signoff-sweep <project> [--apply] [--page] — tidy ~/.claude/handoffs/<project>-SIGNOFFS.md.
+// Dry run (default) prints one finding per line, then the counts line:
+//   over 200: line <n> (<len> chars) · self-closed: reopen? line <n>: <id> · unparsed: <n> · bak: <file> <bytes>
+//   signoff-sweep: <project>: open <n> · closed-to-archive <n> · user: open <n>
+// --apply moves closed lines, with their indented continuations, to <project>-SIGNOFFS-archive.md.
+// --page writes ~/html-reports/<project>/<YYYY-MM-DD>-signoffs.html, the open user: items oldest first.
+// Never deletes a file: the .bak list is report-only. SIGNOFF_TODAY (YYYY-MM-DD) overrides today, for tests.
+// <project> is a name, not a path: a word character first, then word characters, spaces, dots or dashes.
+// --apply swaps the live file in by rename and writes nothing when the file changed since it was read.
+// SIGNOFF_BEFORE_SWAP (tests only) is run with bash just before that check.
+// Exit 1 when the live file changed during --apply, 2 on bad usage or a missing live file.
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const {
+  appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+} = require('node:fs');
+const { join } = require('node:path');
+const { parseArgs } = require('node:util');
+
+const SEP = ' · ';
+const MAX_CHARS = 200;
+const DAY_MS = 86_400_000;
+const OPEN = /^- \[ \] (.+)$/;
+const CLOSED = /^- \[x\] (.+)$/;
+const FIRST_SEEN = /^first seen (\d{4}-\d{2}-\d{2})$/;
+const CLOSED_ON = /^closed \d{4}-\d{2}-\d{2}$/;
+// A name, not a path: no separator, NUL, leading dash, or bare `.`/`..` (`.claude` is a real project name).
+const PROJECT = /^(?!-)(?!\.\.?$)[^/\\\0]+$/;
+const REPLY_FORMAT = 'Reply with one line per item: S3 ok · S4 no: <why> · S5 skip';
+
+function usage(message) {
+  process.stderr.write(`signoff-sweep: ${message}\nusage: signoff-sweep <project> [--apply] [--page]\n`);
+  process.exit(2);
+}
+
+function parseOpen(body) {
+  const fields = body.split(SEP);
+  const seen = FIRST_SEEN.exec(fields[1] ?? '');
+  const isItem = seen !== null && fields.length >= 4 && fields[0] !== '';
+  if (!isItem) return null;
+
+  return { kind: 'open', id: fields[0], seen: seen[1], what: fields[2], where: fields[3] };
+}
+
+function parseClosed(body) {
+  const fields = body.split(SEP);
+  const isItem = CLOSED_ON.test(fields[1] ?? '') && fields.length >= 3 && fields[0] !== '';
+  if (!isItem) return null;
+  const was = fields.slice(3).find((field) => field.startsWith('was: '));
+
+  return { kind: 'closed', id: fields[0], how: fields[2], was: was?.slice('was: '.length) ?? '' };
+}
+
+// Each line becomes an item, a continuation of the line above, a header, or unparsed.
+function classify(line) {
+  const open = OPEN.exec(line);
+  if (open) return parseOpen(open[1]) ?? { kind: 'unparsed' };
+  const closed = CLOSED.exec(line);
+  if (closed) return parseClosed(closed[1]) ?? { kind: 'unparsed' };
+  if (line.startsWith('- [')) return { kind: 'unparsed' };
+  if (/^\s/.test(line)) return { kind: 'continuation' };
+
+  return { kind: 'header' };
+}
+
+// A continuation goes where its owner goes: the archive for a closed item, else the live file.
+function sortLines(lines) {
+  const rows = [];
+  let toArchive = false;
+  for (const [index, line] of lines.entries()) {
+    const entry = classify(line);
+    if (entry.kind !== 'continuation') toArchive = entry.kind === 'closed';
+    rows.push({ number: index + 1, line, entry, toArchive });
+  }
+
+  return rows;
+}
+
+const isUser = (text) => text.startsWith('user:');
+const isSelfClosed = (entry) => isUser(entry.was) && !entry.how.startsWith('user "');
+
+function findings(rows) {
+  const out = [];
+  for (const { number, line, entry } of rows) {
+    const length = [...line].length;
+    if (length > MAX_CHARS) out.push(`over ${MAX_CHARS}: line ${number} (${length} chars)`);
+    if (entry.kind === 'closed' && isSelfClosed(entry)) out.push(`self-closed: reopen? line ${number}: ${entry.id}`);
+    if (entry.kind === 'unparsed') out.push(`unparsed: ${number}`);
+  }
+
+  return out;
+}
+
+function bakLines(dir, name) {
+  const baks = readdirSync(dir).filter((file) => file.startsWith(`${name}.bak`)).sort();
+
+  return baks.map((file) => `bak: ${file} ${statSync(join(dir, file)).size}`);
+}
+
+const escapeHtml = (text) =>
+  text.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+const ageDays = (seen, today) => Math.round((Date.parse(today) - Date.parse(seen)) / DAY_MS);
+
+function pageHtml(project, items, today) {
+  const rows = items.map((item, index) => {
+    const cells = [`S${index + 1}`, item.id, item.what, item.where, `${ageDays(item.seen, today)} days`];
+
+    return `<tr>${cells.map((cell) => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>`;
+  });
+  const title = escapeHtml(`${project} sign-offs for the user, ${today}`);
+
+  return [
+    '<!DOCTYPE html>',
+    '<html lang="en"><head><meta charset="utf-8">',
+    `<title>${title}</title>`,
+    '<style>body{font:16px/1.5 system-ui,sans-serif;margin:2rem;max-width:70rem}',
+    'table{border-collapse:collapse}td,th{border:1px solid #bbb;padding:.3rem .6rem;text-align:left}</style>',
+    '</head><body>',
+    `<h1>${title}</h1>`,
+    `<p>${items.length} open, oldest first.</p>`,
+    '<table><tr><th>#</th><th>Id</th><th>What to verify</th><th>Command or path</th><th>Age</th></tr>',
+    ...rows,
+    '</table>',
+    `<p>${escapeHtml(REPLY_FORMAT)}</p>`,
+    '</body></html>',
+    '',
+  ].join('\n');
+}
+
+function writePage(project, rows, today) {
+  const items = rows
+    .map((row) => row.entry)
+    .filter((entry) => entry.kind === 'open' && isUser(entry.what))
+    .sort((a, b) => a.seen.localeCompare(b.seen));
+  const dir = join(process.env.HOME, 'html-reports', project);
+  const path = join(dir, `${today}-signoffs.html`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path, pageHtml(project, items, today));
+
+  return path;
+}
+
+// Appends the closed lines to the archive (created on the first move) and keeps the rest live, in order. The new
+// live file is written beside it and renamed in, after a re-read shows nothing was added since `text` was read.
+function applyArchive(livePath, archivePath, rows, text) {
+  const moved = rows.filter((row) => row.toArchive).map((row) => row.line);
+  const kept = rows.filter((row) => !row.toArchive).map((row) => row.line);
+  if (moved.length === 0) return `archived 0 lines to ${archivePath}`;
+  const temporary = `${livePath}.${process.pid}.tmp`;
+  writeFileSync(temporary, kept.length > 0 ? `${kept.join('\n')}\n` : '');
+  const hook = process.env.SIGNOFF_BEFORE_SWAP;
+  if (hook) spawnSync('bash', ['-c', hook], { stdio: 'inherit' });
+  if (readFileSync(livePath, 'utf8') !== text) {
+    rmSync(temporary);
+    process.stderr.write(`signoff-sweep: ${livePath} changed during the sweep; nothing written, run it again\n`);
+    process.exit(1);
+  }
+  appendFileSync(archivePath, `${moved.join('\n')}\n`);
+  renameSync(temporary, livePath);
+
+  return `archived ${moved.length} lines to ${archivePath}`;
+}
+
+function countsLine(project, rows) {
+  const entries = rows.map((row) => row.entry);
+  const open = entries.filter((entry) => entry.kind === 'open');
+  const closed = entries.filter((entry) => entry.kind === 'closed').length;
+  const userOpen = open.filter((entry) => isUser(entry.what)).length;
+
+  return `signoff-sweep: ${project}: open ${open.length} · closed-to-archive ${closed} · user: open ${userOpen}`;
+}
+
+// The local calendar date: the page name and ages follow the user's day, not UTC's.
+function localDate(now) {
+  const pad = (value) => String(value).padStart(2, '0');
+
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function main() {
+  let parsed;
+  try {
+    parsed = parseArgs({ options: { apply: { type: 'boolean' }, page: { type: 'boolean' } }, allowPositionals: true });
+  } catch (error) {
+    usage(error.message);
+  }
+  const { values, positionals } = parsed;
+  if (positionals.length !== 1 || positionals[0] === '') usage('expected one <project>');
+  const project = positionals[0];
+  if (!PROJECT.test(project)) usage(`<project> must be a name, not a path: ${JSON.stringify(project)}`);
+  const dir = join(process.env.HOME, '.claude', 'handoffs');
+  const name = `${project}-SIGNOFFS.md`;
+  const livePath = join(dir, name);
+  if (!existsSync(livePath)) usage(`no file ${livePath}`);
+
+  const today = process.env.SIGNOFF_TODAY || localDate(new Date());
+  const text = readFileSync(livePath, 'utf8');
+  const lines = text.endsWith('\n') ? text.slice(0, -1).split('\n') : text.split('\n');
+  const rows = text === '' ? [] : sortLines(lines);
+  const out = [...findings(rows), ...bakLines(dir, name), countsLine(project, rows)];
+  if (values.page) out.push(writePage(project, rows, today));
+  if (values.apply) out.push(applyArchive(livePath, join(dir, `${project}-SIGNOFFS-archive.md`), rows, text));
+  process.stdout.write(`${out.join('\n')}\n`);
+}
+
+main();

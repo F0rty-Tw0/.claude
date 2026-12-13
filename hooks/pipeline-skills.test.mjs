@@ -24,6 +24,30 @@ describe('handoff skill', () => {
     assert.ok(template.includes('stops there and reports'));
     assert.ok(skill.includes('never move to the sign-off digest'));
   });
+
+  test('grants ride a pointer to a per-chain grants file', () => {
+    assert.ok(template.includes('Grants file: <path> (<n> grants; read it before acting)'));
+    assert.ok(skill.includes('~/.claude/handoffs/grants/'));
+  });
+  test('no grant, no pointer: a pointer line reads as a grant', () => {
+    assert.match(skill, /With no grant, write `nothing` and no pointer/);
+  });
+  test('the pointer is what gets copied; the previous grants are not copied again', () => {
+    assert.match(skill, /the previous session's grants are already in the file and are not copied again/);
+    assert.match(skill, /the Verify command starts with `cat <grants file> &&`/);
+  });
+  test('Finish checks the size and rewrites once past 20480 bytes', () => {
+    const finish = skill.split('## Finish')[1];
+    assert.match(finish, /wc -c/);
+    assert.match(finish, /20480/);
+  });
+  test('sign-off digest: was: field, archive file, user: items close only on the user\'s words, no .bak', () => {
+    assert.match(skill, /· was: <what to verify>/);
+    assert.match(skill, /<project>-SIGNOFFS-archive\.md/);
+    assert.match(skill, /closes only as `- \[x\] <id> · closed <date> · user "<their words>" · was: user: …`/);
+    assert.match(skill, /never write `\.bak` copies/);
+    assert.match(skill, /signoff-sweep <project> --page/);
+  });
 });
 
 describe('flow skill', () => {
@@ -46,6 +70,12 @@ describe('flow skill', () => {
   test('stacked D8 pairs the Next step line with the Standing grants line and the verbatim launch words', () => {
     const d8 = stacked.match(/^- \*\*D8\*\*[^\n]*$/m)[0];
     assert.match(d8, /`next: flow --stacked --resume <plan folder>` in Next step and `commits authorized: yes \(flow --stacked launch <date>\)`, plus the user's launch words verbatim, under Standing grants/);
+  });
+
+  test('EXECUTE requires each task\'s real use, per slice too', () => {
+    const execute = skill.split('\n').find((line) => line.startsWith('| EXECUTE'));
+    assert.match(execute, /every task whose \*\*Real use\*\* is not none ran it on the real app, and the orchestrator Read its screenshot or output \(skill:run\); a failure goes back to EXECUTE/);
+    assert.match(skill, /the Real use check runs per slice too/);
   });
 });
 
@@ -95,5 +125,13 @@ describe('AGENTS.md Git section (H)', () => {
 describe('CLAUDE.md CPU-heavy runs (H)', () => {
   test('cpu-lock gate queues for a build slot, and the count changes live', () => {
     assert.ok(read('CLAUDE.md').includes('`cpu-lock gate` also queues for one of 4 build slots (`~/.cache/build-slot/slots` changes the count live).'));
+  });
+});
+
+describe('plan task format', () => {
+  test('the task template carries a Real use line and a UI task never says none', () => {
+    const format = read('skills/plan/references/task-format.md');
+    assert.ok(format.includes('**Real use:** <command that drives the real app or CLI on a real or user-supplied input> → <screenshot or output file the implementer Reads> | none — <why: no user-visible behavior>'));
+    assert.match(format, /A UI or product-facing task never says `none`/);
   });
 });
