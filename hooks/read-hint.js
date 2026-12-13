@@ -1,9 +1,19 @@
 #!/usr/bin/env node
 // PreToolUse hint: a Bash cat/sed/head/tail is not a Read, so Edit/Write still
-// fail on that file. Never blocks; prints additionalContext only after a read.
+// fail on that file. Never blocks; prints additionalContext only after a read of
+// an editable-looking file, once per agent and path in a session.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { takeUnseen } = require('./read-hint-state');
+
 const READERS = new Set(['cat', 'sed', 'head', 'tail', 'bat', 'nl', 'less']);
 const WRAPPERS = new Set(['rtk', 'sudo']);
 const MAX_NAMED = 3;
+const SHELL_EXPANSION = /[$`*?[]/;
+const NOT_SOURCE = /\.(log|out|output|err|jsonl|ndjson|csv|tsv|lock|gz|zip|png|jpe?g|pdf)$|\.log\.\d+$/i;
+const SYSTEM_ROOTS = ['/proc', '/sys', '/dev', '/var/log', '/tmp'];
+const HOME_SKIPS = ['.cache', '.claude/projects', '.claude/shell-snapshots'];
 const VALUE_FLAGS = {
   sed: /^(-[a-zA-Z]*[ef]|--expression|--file)$/,
   head: /^(-[a-zA-Z]*[nc]|--lines|--bytes)$/,
@@ -83,9 +93,13 @@ function operands(words) {
   return files;
 }
 
+// A command substitution splits into words that are not paths (`claude))`,
+// `rev-parse`): no targets at all.
 function readTargets(cmd) {
   const found = [];
-  for (const { words, redirect } of segments(stripHeredocBodies(cmd))) {
+  const stripped = stripHeredocBodies(cmd);
+  if (stripped.includes('$(') || stripped.includes('`')) return [];
+  for (const { words, redirect } of segments(stripped)) {
     const rest = [...words];
     while (rest.length && (/^\w+=/.test(rest[0]) || WRAPPERS.has(rest[0]))) {
       if (rest.shift() === 'rtk' && rest[0] === 'proxy') rest.shift();
@@ -98,11 +112,34 @@ function readTargets(cmd) {
   return [...new Set(found)];
 }
 
+const expandHome = (target, home) => (target.startsWith('~/') ? path.join(home, target.slice(2)) : target);
+
+// Only a file an agent may edit next is worth a hint: no globs or expansions,
+// no logs or binary output, nothing under system, temp, cache or transcript dirs.
+// Relative targets are judged by name only.
+function eligible(target, { home, tmp }) {
+  if (SHELL_EXPANSION.test(target)) return false;
+  if (NOT_SOURCE.test(path.basename(target))) return false;
+  const expanded = expandHome(target, home);
+  if (!path.isAbsolute(expanded)) return true;
+  const skippedRoots = [...SYSTEM_ROOTS, tmp, ...HOME_SKIPS.map((dir) => path.join(home, dir))].map((root) => path.join(root, '/'));
+
+  return !skippedRoots.some((root) => expanded.startsWith(root));
+}
+
 function main() {
   let input;
-  try { input = JSON.parse(require('fs').readFileSync(0, 'utf8')); } catch { return; }
+  try { input = JSON.parse(fs.readFileSync(0, 'utf8')); } catch { return; }
   const cmd = input?.tool_input?.command;
-  const targets = typeof cmd === 'string' ? readTargets(cmd) : [];
+  const cwd = typeof input?.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
+  const agent = typeof input?.agent_id === 'string' && input.agent_id ? input.agent_id : 'main';
+  const home = os.homedir();
+  const isEligible = (target) => eligible(target, { cwd, home, tmp: os.tmpdir() });
+  const keyOf = (target) => `${agent}\t${path.resolve(cwd, expandHome(target, home))}`;
+  const candidates = typeof cmd === 'string' ? readTargets(cmd).filter(isEligible) : [];
+  if (!candidates.length) return;
+  const unseen = new Set(takeUnseen(candidates.map(keyOf), { sessionId: input.session_id }));
+  const targets = candidates.filter((target) => unseen.has(keyOf(target)));
   if (!targets.length) return;
   const named = targets.slice(0, MAX_NAMED).join(', ');
   const additionalContext = `Bash read of ${named} does not count as a Read. Before Edit/Write on a file, open it with the Read tool (offset/limit for a slice).`;
@@ -110,4 +147,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { readTargets };
+module.exports = { readTargets, eligible };

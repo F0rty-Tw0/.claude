@@ -26,8 +26,6 @@ Local agents live in `~/.claude/agents/` — invoke by bare name (`executor`, `a
 
 Bash output arrives raw: the hook that rewrote every command through `rtk` was removed on 2026-11-15. In auto mode a hook rewrite voids the permission review, and each one cost a repeated call (about 1,000 in two weeks). For noisy runs (eslint, Playwright, long test logs) write `rtk <cmd>` yourself; cpu-guard still adds it inside its lock. Without rtk on PATH (the usual cloud case) `scripts/cloud-setup.sh` drops cpu-guard: run commands plainly.
 
-Quote a pattern meant for the tool, not the shell (`--include='*.ts'`): zsh aborts the whole command on an unmatched pattern (377 times in two weeks).
-
 Line endings: check with `git ls-files --eol <file>` (or, in the Bash tool, `tr -cd '\r' < f | wc -c`), never `grep -c $'\r$'`, which counted every line as CRLF in Git Bash here.
 
 # Disk hygiene

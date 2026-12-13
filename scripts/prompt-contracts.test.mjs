@@ -266,3 +266,32 @@ describe('Retro G workflow library', () => {
     assert.doesNotMatch(t, /(?<![\w.-])\/home\/[a-z0-9_-]+\//);
   });
 });
+
+describe('SDD per-round report path', () => {
+  it('SKILL.md names a new -r<k> file per dispatch in all three path forms', () => {
+    const t = read('skills/subagent-driven-development/SKILL.md');
+    for (const s of ['-task-N.M-r<k>.md', '<plan-name>-task-N-r<k>.md', 'sdd/task-N.M-r<k>.md', '[PRIOR_REPORTS]', 'already on disk'])
+      assert.ok(t.includes(s), s);
+    for (const old of ['-task-N.M.md', '-task-N.md', 'sdd/task-N.M.md', 'the report file']) assert.ok(!t.includes(old), old);
+    assert.equal(t.split('the earlier round reports (to Read) and the new round path').length - 1, 2);
+  });
+  it('implementer prompt writes a new file each round and never appends', () => {
+    const t = read('skills/subagent-driven-development/implementer-prompt.md');
+    for (const s of ['create it\n    with Write', '[PRIOR_REPORTS]', 'never edit them', '-r<k>b.md', 'the new [REPORT_FILE]']) assert.ok(t.includes(s), s);
+    assert.doesNotMatch(t, /append/i);
+    assert.doesNotMatch(t, /same file/i);
+  });
+  it('no workflow script or rule names a per-task report path without -r<k>', () => {
+    const dir = join(ROOT, 'workflows');
+    if (!existsSync(dir)) return;
+    const files = readdirSync(dir, { recursive: true }).filter((f) => /\.(js|md)$/.test(f));
+    for (const f of files) assert.doesNotMatch(read(join('workflows', f)), /-task-\$\{[^}]+\}\.md/, f);
+  });
+});
+
+describe('html-output republish', () => {
+  it('the cloud bullet fetches the live version and skips an identical publish', () => {
+    const line = read('skills/html-output/SKILL.md').split('\n').find((l) => l.startsWith('- `true` (cloud session)'));
+    for (const s of ['live version', 'skip the publish', 'get_artifact', 'as the base']) assert.ok(line.includes(s), s);
+  });
+});

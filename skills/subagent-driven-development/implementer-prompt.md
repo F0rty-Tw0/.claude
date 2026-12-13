@@ -81,7 +81,11 @@ Agent tool (subagent_type: "executor"):
 
     ## Report Format
 
-    Write the full report to [REPORT_FILE]:
+    Write your report to [REPORT_FILE]. It is new for this round: create it
+    with Write. Earlier rounds: [PRIOR_REPORTS]. Read them; never edit them.
+    If Write refuses because [REPORT_FILE] already exists (a parallel dispatch
+    took the same round), write the same name with a `b` before `.md`
+    (`-r<k>b.md`); never overwrite. The report holds:
     - What you implemented (or what you attempted, if blocked)
     - What you tested and test results
     - TDD evidence: the RED command and failing output with why it was expected;
@@ -93,7 +97,8 @@ Agent tool (subagent_type: "executor"):
     - **Status:** DONE | DONE_WITH_CONCERNS | BLOCKED | NEEDS_CONTEXT
 
     If resumed with review findings, fix them, re-run the covering tests, and
-    append a fix report to the same file.
+    write the fix report to the new [REPORT_FILE] the message names, never into
+    an earlier round's file.
 
     Use DONE_WITH_CONCERNS if you completed the work but have doubts about correctness.
     Use BLOCKED if you cannot complete the task. Use NEEDS_CONTEXT if you need
