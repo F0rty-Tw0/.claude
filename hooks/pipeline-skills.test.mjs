@@ -81,3 +81,13 @@ describe('batched merges and gate reuse (H)', () => {
     assert.ok(read('skills/code-review/references/proof.md').includes('that hit counts as the re-run'));
   });
 });
+
+describe('AGENTS.md Git section (H)', () => {
+  test('autonomous runs merge in batches through merge-batch with a 48 h cap', () => {
+    const agents = read('AGENTS.md');
+    const git = agents.match(/^## Git and PRs$([\s\S]*?)^## /m)[1];
+    assert.ok(git.includes('a lane hands back `branch@sha` after review and ends (it never waits on a merge lock)'));
+    assert.match(git, /`~\/\.claude\/scripts\/merge-batch`/);
+    assert.match(git, /No branch lives over 48 h unmerged \(`merge-batch --stale`\)/);
+  });
+});
