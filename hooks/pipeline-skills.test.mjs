@@ -91,3 +91,9 @@ describe('AGENTS.md Git section (H)', () => {
     assert.match(git, /No branch lives over 48 h unmerged \(`merge-batch --stale`\)/);
   });
 });
+
+describe('CLAUDE.md CPU-heavy runs (H)', () => {
+  test('cpu-lock gate queues for a build slot, and the count changes live', () => {
+    assert.ok(read('CLAUDE.md').includes('`cpu-lock gate` also queues for one of 4 build slots (`~/.cache/build-slot/slots` changes the count live).'));
+  });
+});
