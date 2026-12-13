@@ -85,6 +85,42 @@ describe('FEATURE: review-stamp', () => {
       assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: true });
     });
 
+    it('WHEN only the Review line changed THEN case 1, unchanged', () => {
+      const dir = repo();
+      const { pr, report } = files();
+      writeFileSync(pr, 'body\n- Review: pending\n');
+      stamp(dir, head(dir), 'full', report, pr);
+      writeFileSync(pr, 'body\n- Review: APPROVE @ abc1234\n');
+
+      const result = lookup(dir, 'main', pr);
+
+      assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: false });
+    });
+
+    it('WHEN a line after the Review line changed THEN case 1, changed', () => {
+      const dir = repo();
+      const { pr, report } = files();
+      writeFileSync(pr, '- Review: pending\n- Blockers: none\n');
+      stamp(dir, head(dir), 'full', report, pr);
+      writeFileSync(pr, '- Review: pending\n- Blockers: one\n');
+
+      const result = lookup(dir, 'main', pr);
+
+      assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: true });
+    });
+
+    it('WHEN a mid-line "- Review:" changed THEN case 1, changed', () => {
+      const dir = repo();
+      const { pr, report } = files();
+      writeFileSync(pr, 'x `- Review: a`\n- Review: pending\n');
+      stamp(dir, head(dir), 'full', report, pr);
+      writeFileSync(pr, 'x `- Review: b`\n- Review: pending\n');
+
+      const result = lookup(dir, 'main', pr);
+
+      assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: true });
+    });
+
     it('WHEN the stamp body was truncated to its header THEN it is not reused, case 3', () => {
       const dir = repo();
       const { pr, report } = files();

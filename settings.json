@@ -168,11 +168,5 @@
   "autoContinueAtUsageLimit": true,
   "remoteControlAtStartup": true,
   "skipAutoPermissionPrompt": true,
-  "autoMode": {
-    "allow": [
-      "$defaults",
-      "Re-blessing UI test snapshots in a PatronCraft2 lane worktree is allowed (user approved 2026-11-23): inside a directory under /home/fortytwo/.cache/pc2-wt-* only, running `cargo test` with UPDATE_SNAPSHOTS=1 (optionally wrapped in memwait.sh, cpu-lock, systemd-run, nice, timeout), or copying `<name>.new.png` over `<name>.png` in that worktree's crates/*/tests/snapshots directory. Not for any other path or repository."
-    ]
-  },
   "defaultMode": "auto"
 }

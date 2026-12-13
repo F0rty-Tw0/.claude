@@ -34,9 +34,12 @@ const isDirtyLine = (line) => {
 
 const hasDirt = (porcelain) => porcelain.split('\n').filter((line) => line !== '').some(isDirtyLine);
 
+// The PR body's `- Review:` line records this review's own verdict, written after the stamp.
+const REVIEW_LINE = /^- Review:.*$/gm;
+
 const digestOf = (materials) => {
   const existing = materials.filter((file) => existsSync(file));
-  const hashes = existing.map((file) => sha256(readFileSync(file)));
+  const hashes = existing.map((file) => sha256(readFileSync(file, 'utf8').replace(REVIEW_LINE, '- Review:')));
 
   return sha256(hashes.join('\n'));
 };
