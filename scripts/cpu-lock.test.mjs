@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -8,8 +8,11 @@ import { after, describe, it } from 'node:test';
 const LOCK_SCRIPT = join(import.meta.dirname, 'cpu-lock');
 const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
 // CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
-const { CPU_LOCK_HELD, ...outer } = process.env;
-const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock') };
+// Slot env dropped too: a suite run under cpu-lock gate inherits BUILD_SLOT_HELD and would bypass the slots.
+const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, ...outer } = process.env;
+// Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
+// BUILD_MEM_FLOOR_GB=0 is a plan addition to spec 1.1: on a machine under 6 GB free every case would queue and time out.
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0' };
 const call = (secs, ...args) => spawnSync('timeout', [String(secs), LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 // 1 s for calls that must block; 3 s for calls that must finish, so a slow start under load is no flake.
 const run = (...args) => call(1, ...args);
@@ -28,6 +31,16 @@ async function untilBenchWaits() {
   for (let tries = 0; tries < 100 && !benchWaits(); tries++) await sleep(20);
   assert.ok(benchWaits(), 'the bench never queued for the lock');
 }
+const exitOf = (child) => new Promise((resolve) => child.on('exit', resolve));
+// unref: a pending bound must not keep the test process alive after the child exited.
+const timedOut = (ms) => new Promise((resolve) => setTimeout(resolve, ms, 'timed out').unref());
+async function untilQueued(child) {
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  for (let tries = 0; tries < 150 && !/build-slot: queued/.test(stderr); tries++) await sleep(20);
+  assert.match(stderr, /build-slot: queued/, 'the gate never queued for a build slot');
+}
+const stampMs = (name) => Number(readFileSync(join(dir, name), 'utf8'));
 
 describe('cpu-lock', () => {
   after(() => rmSync(dir, { recursive: true, force: true }));
@@ -90,4 +103,36 @@ describe('cpu-lock', () => {
     assert.equal(r.stdout.trim(), 'hi');
     assert.match(r.stderr, /flock not found, running unlocked/);
   });
+
+  it('WHEN a gate runs THEN CMD holds a build slot', () => {
+    assert.equal(runOk('gate', 'sh', '-c', 'echo $BUILD_SLOT_HELD').stdout.trim(), '1');
+  }); // red before the change: prints ''
+
+  it('WHEN a gate is nested (CPU_LOCK_HELD=1) THEN it takes no slot', () => {
+    const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'sh', '-c', 'echo $BUILD_SLOT_HELD'], { env: { ...env, CPU_LOCK_HELD: '1' }, encoding: 'utf8' });
+    assert.equal(r.stdout.trim(), '');
+  }); // pin: green before and after; kills a re-entry test that ignores CPU_LOCK_HELD
+
+  it('WHEN BUILD_SLOT_OFF=1 THEN the gate runs CMD without a slot', () => {
+    const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'sh', '-c', 'echo ran$BUILD_SLOT_HELD'], { env: { ...env, BUILD_SLOT_OFF: '1' }, encoding: 'utf8' });
+    assert.deepEqual([r.status, r.stdout.trim()], [0, 'ran']);
+  }); // red without the BUILD_SLOT_OFF clause: cpu-lock and build-slot exec each other until the timeout (124)
+
+  it('WHEN a gate is queued for a slot while a bench waits THEN CMD starts only after the bench ran', async () => {
+    const slotEnv = { ...env, BUILD_SLOTS: '1' };
+    const first = spawn(LOCK_SCRIPT, ['gate', 'sleep', '3'], { env: slotEnv });
+    const firstExit = exitOf(first);
+    await untilHeld();
+    const queued = spawn(LOCK_SCRIPT, ['gate', 'sh', '-c', `date +%s%3N > ${join(dir, 'b.start')}`], { env: slotEnv });
+    const queuedExit = exitOf(queued);
+    await untilQueued(queued);
+    const bench = spawn('flock', ['-o', '-x', env.CPU_LOCK_FILE, 'sh', '-c', `sleep 1; date +%s%3N > ${join(dir, 'bench.end')}`]);
+    const benchExit = exitOf(bench);
+    await untilBenchWaits();
+    const status = await Promise.race([queuedExit, timedOut(15000)]);
+
+    assert.equal(status, 0);
+    assert.ok(stampMs('b.start') >= stampMs('bench.end'), 'the queued gate ran before the bench finished');
+    await Promise.all([benchExit, firstExit]);
+  }); // red before the change: B never queues (no slots), the queued wait times out
 });
