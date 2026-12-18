@@ -12,8 +12,9 @@ const SAFE_ID = /^[\w-]+$/;
 const STATE_FILE = /^agent-clock-.*\.json$/;
 const NO_BRIEF_RECHECK_MS = 10 * MINUTE;
 const PRUNE_AGE_MS = 7 * 24 * 60 * MINUTE;
-// `Expected: 20 min per phase file` covers several slices, so it is no total to count against.
-const ESTIMATE = /Expected: (\d+) min(?:utes)?\b(?! per\b)/;
+const ESTIMATE = /Expected: (\d+) min(?:utes)?\b(.*)/;
+// `20 min per phase file` and `15 min for A, 30 min for B` cover several slices, so N is no total to count against.
+const SLICES = /^(?: per\b|(?: for [^,]+)?, \d+ min)/;
 
 const stateDir = () => process.env.AGENT_CLOCK_STATE_DIR || path.join(os.homedir(), '.claude', 'state');
 
@@ -44,20 +45,28 @@ function briefText(row) {
   return content.map((block) => block.text ?? '').join('\n');
 }
 
-// The latest message that carries its own estimate: new work restarts the clock.
+// 0 when the message gives no single total; a message without any estimate keeps the previous one.
+function minutesOf(text, previous) {
+  const match = text.match(ESTIMATE);
+  if (!match) return previous;
+
+  return SLICES.test(match[2]) ? 0 : Number(match[1]);
+}
+
+// Every message from the caller restarts the clock: better late than a stop against old work.
 function lastBrief(file) {
-  let brief = null;
+  let brief = { start: 0, minutes: 0 };
 
   for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-    if (!line.includes('Expected: ')) continue;
+    if (!line.includes('"type":"user"')) continue;
     let row;
     try { row = JSON.parse(line); } catch { continue; }
-    const minutes = Number(briefText(row)?.match(ESTIMATE)?.[1]);
+    const text = briefText(row);
     const start = Date.parse(row.timestamp);
-    if (minutes > 0 && start) brief = { start, minutes };
+    if (text && start) brief = { start, minutes: minutesOf(text, brief.minutes) };
   }
 
-  return brief;
+  return brief.minutes > 0 ? brief : null;
 }
 
 function readState(file) {

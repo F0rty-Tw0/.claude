@@ -1,7 +1,7 @@
 // Run: node --test hooks/agent-clock.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -88,6 +88,36 @@ describe('FEATURE: agent-clock', () => {
     assert.match(w.run().additionalContext, /12 min .*expected 10 min/);
   });
 
+  it('WHEN the follow-up has no estimate THEN the clock restarts and keeps the last one', () => {
+    const w = world();
+    const note = (minutesAgo) => line(minutesAgo, 'The coordinator sent a message while you were working:\nFix the findings.', { isMeta: true, origin: { kind: 'coordinator' } });
+    writeFileSync(w.transcript, line(90, 'Expected: 20 min') + note(1));
+    assert.equal(w.run(), null);
+    writeFileSync(w.transcript, line(90, 'Expected: 20 min') + note(21));
+    w.ring();
+    assert.match(w.run().additionalContext, /21 min .*expected 20 min/);
+  });
+
+  it('WHEN the next alarm is not due THEN the transcript is not read again', () => {
+    const w = world();
+    writeFileSync(w.transcript, line(5, 'Expected: 20 min'));
+    w.run();
+    writeFileSync(w.transcript, line(90, 'Expected: 20 min'));
+    assert.equal(w.run(), null);
+  });
+
+  it('WHEN a new agent starts THEN week-old clock files go and fresh ones stay', () => {
+    const w = world();
+    mkdirSync(w.state);
+    const [old, fresh, other] = ['agent-clock-old.json', 'agent-clock-fresh.json', 'read-hint-old.json'].map((name) => join(w.state, name));
+    for (const file of [old, fresh, other]) writeFileSync(file, '{}');
+    const longAgo = new Date(Date.now() - 8 * 24 * 60 * MINUTE);
+    for (const file of [old, other]) utimesSync(file, longAgo, longAgo);
+    writeFileSync(w.transcript, line(5, 'Expected: 20 min'));
+    w.run();
+    assert.deepEqual([old, fresh, other].map((file) => existsSync(file)), [false, true, true]);
+  });
+
   it('WHEN a tool result, a compaction summary or a loaded skill quotes an estimate THEN it is not a brief', () => {
     const w = world();
     writeFileSync(w.transcript, line(5, 'Expected: 20 min')
@@ -98,7 +128,8 @@ describe('FEATURE: agent-clock', () => {
   });
 
   it('WHEN the brief has no number, or states it per slice THEN it stays silent', () => {
-    for (const brief of ['Do X.', 'Every brief states `Expected: N min`', 'Expected: 20 min per phase file']) {
+    for (const brief of ['Do X.', 'Every brief states `Expected: N min`', 'Expected: 20 min per phase file',
+      'Expected: 15 min for Task 6.1, 30 min for 6.2, 30 min for 6.3 (75 min total)']) {
       const w = world();
       writeFileSync(w.transcript, line(300, brief));
       assert.equal(w.run(), null, brief);
@@ -126,7 +157,9 @@ describe('FEATURE: agent-clock', () => {
   it('WHEN input is broken, the id is unsafe or the transcript is missing THEN it exits 0 in silence', () => {
     const w = world();
     assert.equal(execFileSync('node', [HOOK], { input: 'not json', encoding: 'utf8' }), '');
-    assert.equal(w.run({ agent_id: '../../x' }), null);
+    writeFileSync(join(w.root, 's1', 'x.jsonl'), line(22, 'Expected: 20 min'));
+    mkdirSync(join(w.root, 's1', 'subagents', 'agent-'));
+    assert.equal(w.run({ agent_id: '/../../x' }), null);
     assert.equal(w.run({ agent_id: 'gone' }), null);
   });
 
