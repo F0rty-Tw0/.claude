@@ -7,27 +7,18 @@ description: Plans work before implementation - interviews on vague ideas, draft
 Plan creates actionable work plans. It interviews the user on broad requests, plans directly on detailed ones, and supports consensus mode (Planner/Architect/Critic loop) and review mode (Critic evaluation of an existing plan).
 </Purpose>
 
-<Use_When>
-
-- User wants to plan before implementing -- "plan this", "plan the", "let's plan"
-- User wants structured requirements gathering for a vague idea
-- User wants an existing plan reviewed -- "review this plan", `--review`
-- User wants multi-perspective consensus on a plan -- `--consensus`, "ralplan"
-- Task is broad or vague and needs scoping before any code is written </Use_When>
-
 <Do_Not_Use_When>
 
-- User wants autonomous end-to-end execution -- use `flow --auto` instead
-- User wants to start coding immediately with a clear task -- use `ralph` or delegate to executor (a behavior change gets a skill:brainstorming short pass first)
-- User asks a simple question that can be answered directly -- just answer it
-- Task is a single focused fix with obvious scope -- skip planning, just do it (a skill:brainstorming short-pass spec still gets a plan of 1-3 tasks) </Do_Not_Use_When>
+- Autonomous end-to-end execution -- use `flow --auto`
+- A clear task to start coding now -- use `ralph` or delegate to executor (a behavior change gets a skill:brainstorming short pass first)
+- A single focused fix with obvious scope -- just do it (a skill:brainstorming short-pass spec still gets a plan of 1-3 tasks) </Do_Not_Use_When>
 
 <Execution_Policy>
 
 - Auto-detect interview vs direct mode based on request specificity
 - Ask focused questions that build on earlier answers -- at most 3 per `AskUserQuestion` call, each with a recommended default
 - Look up codebase facts yourself (Read, `grep` via Bash) before asking the user about them
-- Plans cite file/line for codebase claims and give testable acceptance criteria
+- Plans cite file/line for codebase claims, give testable acceptance criteria with numbers ("p99 < 200ms", not "fast"), and a mitigation for every risk
 - Consensus mode requires explicit user approval before proceeding to implementation </Execution_Policy>
 
 <Steps>
@@ -137,38 +128,6 @@ When the plan will be executed task by task, write its tasks in the format in `r
 - Optional: a cross-model check via agentic-mcp, only if the user opted in for this repo (it sends plan and code context to an external provider); never block on it
   </Tool_Usage>
 
-<Examples>
-<Good>
-Adaptive interview (gathering facts before asking):
-```
-Planner: [greps for the authentication implementation]
-Planner: [receives: "Auth is in src/auth/ using JWT with passport.js"]
-Planner: "I see you're using JWT authentication with passport.js in src/auth/.
-         For this new feature, should we extend the existing auth or add a separate auth flow?"
-```
-Why good: Answers its own codebase question first, then asks an informed preference question.
-</Good>
-
-<Good>
-Questions that build on answers:
-```
-Round 1: "What's the main goal?" -> "Improve performance"
-Round 2: "Latency or throughput?" + "Which endpoints matter most?" -> "Latency, /search"
-Round 3: "Optimize p50 or p99 for /search?"
-```
-Why good: Each round builds on the previous answers, with at most 3 questions per round.
-</Good>
-
-<Bad>
-Asking about things you could look up:
-```
-Planner: "Where is authentication implemented in your codebase?"
-User: "Uh, somewhere in src/auth I think?"
-```
-Why bad: The planner should look this up itself, not ask the user.
-</Bad>
-</Examples>
-
 <Escalation_And_Stop_Conditions>
 
 - Stop interviewing when requirements are clear enough to plan -- do not over-interview
@@ -178,34 +137,3 @@ Why bad: The planner should look this up itself, not ask the user.
   multi-step work to `Skill("ralph")` or `Skill("subagent-driven-development")`.
 - Escalate to the user when there are irreconcilable trade-offs that require a business decision
   </Escalation_And_Stop_Conditions>
-
-<Final_Checklist>
-
-- [ ] Acceptance criteria are testable
-- [ ] Codebase claims reference specific files/lines
-- [ ] All risks have mitigations identified
-- [ ] No vague terms without metrics ("fast" -> "p99 < 200ms")
-- [ ] Plan folder saved under `.claude/local/plans/`
-- [ ] In consensus mode: user explicitly approved before any execution </Final_Checklist>
-
-<Advanced>
-## Question Classification
-
-Before asking any interview question, classify it:
-
-| Type            | Examples                              | Action                         |
-| --------------- | ------------------------------------- | ------------------------------ |
-| Codebase Fact   | "What patterns exist?", "Where is X?" | Explore first, do not ask user |
-| User Preference | "Priority?", "Timeline?"              | Ask user via AskUserQuestion   |
-| Scope Decision  | "Include feature Y?"                  | Ask user                       |
-| Requirement     | "Performance constraints?"            | Ask user                       |
-
-## Review Quality Criteria
-
-| Criterion    | Standard                   |
-| ------------ | -------------------------- |
-| Clarity      | Codebase claims cite file/line |
-| Testability  | Criteria are concrete and testable |
-| Verification | All file refs exist        |
-| Specificity  | No vague terms             |
-</Advanced>
