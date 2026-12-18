@@ -178,6 +178,25 @@ describe('gate', () => {
     });
   });
 
+  it('4b WHEN a same-size edit leaves the file stat git recorded THEN a miss', () => {
+    const c4b = join(root, 'c4b');
+    const dir = repo({ version: 1, base: 'base', task: { steps: [counter(c4b)] } }, { 'tracked.txt': 'a\n' });
+    // An edit within the second of the last `git add`, made repeatable: file and index carry one fixed
+    // time, and ctime, which cannot be set, is ignored.
+    const second = 1_700_000_000;
+    const tracked = join(dir, 'tracked.txt');
+    git(dir, 'config', 'core.trustctime', 'false');
+    utimesSync(tracked, second, second);
+    git(dir, 'add', '-A');
+    utimesSync(join(dir, '.git/index'), second, second);
+    assert.match(last(gate(dir, 'task')), / cached=no /);
+    write(dir, 'tracked.txt', 'b\n');
+    utimesSync(tracked, second, second);
+
+    assert.match(last(gate(dir, 'task')), / cached=no /);
+    assert.equal(lines(c4b), 2);
+  });
+
   it('5 WHEN a step is red THEN exit 1, nothing cached, the next run executes again', () => {
     const caseEnv = freshEnv('case5');
     const c5 = join(root, 'c5');

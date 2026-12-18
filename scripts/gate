@@ -15,7 +15,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const {
   appendFileSync, closeSync, copyFileSync, existsSync, futimesSync, globSync, mkdirSync, openSync, readdirSync,
-  readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync,
 } = require('node:fs');
 const { constants, homedir } = require('node:os');
 const { dirname, join, matchesGlob, relative, resolve } = require('node:path');
@@ -406,7 +406,13 @@ const elapsedSecs = (from, to) => Math.round((to - from) / 1000);
 function treeHash(root) {
   const index = resolve(root, git(root, ['rev-parse', '--git-path', 'index']));
   const scratchIndex = `${index}.gate-${process.pid}`;
-  if (existsSync(index)) copyFileSync(index, scratchIndex);
+  if (existsSync(index)) {
+    copyFileSync(index, scratchIndex);
+    // git re-reads a file whose mtime is not older than the index's. A copy dated now switches that off, and a
+    // same-size edit in the second of the last `git add` is missed. Whole seconds: rounding up would do the same.
+    const indexSecs = Math.floor(statSync(index).mtimeMs / 1000);
+    utimesSync(scratchIndex, indexSecs, indexSecs);
+  }
   const env = { ...process.env, GIT_INDEX_FILE: scratchIndex };
   const added = spawnSync('git', ['add', '-A'], { cwd: root, env, encoding: 'utf8' });
   const written = added.status === 0 ? spawnSync('git', ['write-tree'], { cwd: root, env, encoding: 'utf8' }) : added;
