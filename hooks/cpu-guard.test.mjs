@@ -236,14 +236,15 @@ describe('cpu-guard', () => {
 
   it('WHEN node --test names one to five files THEN it runs without the lock', () => {
     const light = ['node --test hooks/a.test.mjs', 'node --test a.test.mjs b.test.js c.test.ts', 'node --test --test-name-pattern=x a.test.mjs',
-      'cd x && node --test a.test.mjs 2>&1 | tail -5', 'node --test a.test.mjs > /tmp/log; echo done', '(node --test a.test.mjs)'];
+      'cd x && node --test a.test.mjs 2>&1 | tail -5', 'node --test a.test.mjs > /tmp/log; echo done', '(node --test a.test.mjs)', 'node --test a.js b.js c.js d.js e.js'];
     for (const cmd of light) assert.deepEqual(decide(cmd, ctx), {}, cmd);
   });
 
   it('WHEN node --test may run a whole suite, or a heavy command follows THEN it is still wrapped', () => {
     const heavy = ['node --test', 'node --test hooks', 'node --test hooks/*.test.mjs', 'node --test a.test.mjs hooks/*.test.mjs', 'node --test "hooks/*.test.mjs"',
       'node --test $FILES', 'node --test a{1,2}.test.mjs', 'node --test a.js b.js c.js d.js e.js f.js', 'node --test a.test.mjs && cargo test', 'node --test a.test.mjs; node --test',
-      'ls *.test.mjs | xargs node --test'];
+      'ls *.test.mjs | xargs node --test', 'ls *.test.mjs | xargs -n9 node --test a.test.mjs', 'ls *.test.mjs | xargs nice node --test a.test.mjs',
+      'node --test a[1-7].test.mjs', 'node --test $F.js', 'node --test `ls`/a.js', 'node --test --test-force-exit;node x.js'];
     for (const cmd of heavy) assert.ok(decide(cmd, ctx).command, cmd);
   });
 });
