@@ -101,16 +101,14 @@ describe('2.3 worktree-safe briefs', () => {
     const prompt = read('skills/subagent-driven-development/implementer-prompt.md');
     assert.ok(prompt.includes('Work from: [isolated worktree: your cwd; use paths relative to it | slice mode: <absolute slice worktree path>, use absolute paths under it and run Bash as `cd <path> && …`]'));
   });
-  for (const name of ['executor', 'deep-executor']) {
-    it(`agents/${name}.md knows the isolated-worktree error`, () => {
-      assert.match(read(`agents/${name}.md`), /isolated in the worktree/);
-    });
-    it(`agents/${name}.md scopes relative paths to isolated worktrees`, () => {
-      const text = read(`agents/${name}.md`);
-      assert.ok(text.includes('When your cwd is an isolated worktree (the brief gives no absolute `Work from:` path), work in it with paths relative to it.'));
-      assert.ok(!text.includes('- Work in your cwd with paths relative to it.'));
-    });
-  }
+  it('agents/executor.md knows the isolated-worktree error', () => {
+    assert.match(read('agents/executor.md'), /isolated in the worktree/);
+  });
+  it('agents/executor.md scopes relative paths to isolated worktrees', () => {
+    const text = read('agents/executor.md');
+    assert.ok(text.includes('When your cwd is an isolated worktree (the brief gives no absolute `Work from:` path), work in it with paths relative to it.'));
+    assert.ok(!text.includes('- Work in your cwd with paths relative to it.'));
+  });
   it('no prompt template carries an absolute Repo: line', () => {
     const files = ['skills/subagent-driven-development/implementer-prompt.md', 'skills/dispatching-parallel-agents/SKILL.md', 'skills/code-review/references/reviewer-prompt.md'];
     for (const f of files) assert.doesNotMatch(read(f), /^\s*Repo:\s*(\/|[A-Za-z]:)/m);
@@ -162,7 +160,7 @@ describe('2.5 cold-reader agent', () => {
     assert.ok(read('skills/flow/SKILL.md').includes('`cold-reader` agent'));
   });
   it('touched prompts carry no machine-specific path', () => {
-    const files = ['agents/cold-reader.md', 'agents/executor.md', 'agents/deep-executor.md', 'AGENTS.md', 'CLAUDE.md',
+    const files = ['agents/cold-reader.md', 'agents/executor.md', 'AGENTS.md', 'CLAUDE.md',
       'skills/brainstorming/SKILL.md', 'skills/dispatching-parallel-agents/SKILL.md', 'skills/code-review/references/reviewer-prompt.md'];
     for (const f of files) assert.doesNotMatch(read(f), /(?<![\w.-])\/home\/[a-z0-9_-]+\/|[A-Z]:\\+Users\\/i);
   });

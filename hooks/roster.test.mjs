@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (rel) => readFileSync(join(root, rel), 'utf8');
-const ARCHIVED_AGENTS = ['build-fixer', 'scientist', 'verifier'];
+const ARCHIVED_AGENTS = ['build-fixer', 'deep-executor', 'scientist', 'verifier'];
 const ARCHIVED_SKILLS = ['using-agentic-mcp', 'rdx-audit'];
 const BUILTIN = new Set(['Explore']);
 // Live prose = files an agent loads; evals, examples and vendored skills quote names on purpose.
@@ -59,18 +59,11 @@ test('debugger loads systematic-debugging and leaves Phase 4 to the caller', () 
   assert.ok(existsSync(join(root, 'skills', 'systematic-debugging', 'SKILL.md')));
 });
 
-test('deep-executor needs unclear requirements or an executor BLOCKED', () => {
-  assert.match(tieBreaks(), /BLOCKED/);
-  const desc = read('agents/deep-executor.md').match(/^description: (.*)$/m)[1];
-  assert.match(desc, /BLOCKED/);
-  assert.ok(desc.split(/\s+/).length <= 40, 'description over 40 words');
-});
-
-test('executor and dispatching-parallel-agents repeat the deep-executor tie-break', () => {
-  const rule = /deep-executor`? only when requirements are unclear or `?executor`? returned BLOCKED/;
+test('executor covers fuzzy goals and BLOCKED goes to a fresh one, now that deep-executor is merged in', () => {
+  assert.match(tieBreaks(), /Unclear requirements: say so in the brief/);
+  assert.match(tieBreaks(), /Returned BLOCKED: a fresh `executor`/);
   const desc = read('agents/executor.md').match(/^description: (.*)$/m)[1];
-  assert.match(desc, rule);
+  assert.match(desc, /fuzzy goals/);
   assert.ok(desc.split(/\s+/).length <= 40, 'description over 40 words');
-  assert.match(read('skills/dispatching-parallel-agents/SKILL.md'), rule);
-  assert.doesNotMatch(read('skills/dispatching-parallel-agents/SKILL.md'), /deep-executor` for cross-system/);
+  assert.deepStrictEqual(hits(liveFiles('skills'), ['deep-executor']), []);
 });
