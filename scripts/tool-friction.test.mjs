@@ -53,7 +53,7 @@ describe('tool-friction', () => {
 
   it('Task 6.6 AGENTS.md: waiting uses run_in_background or Monitor with its required fields', () => {
     const agents = read('AGENTS.md');
-    assert.match(agents, /a foreground `sleep` is blocked by the harness/);
+    assert.match(agents, /don't wait with a foreground `sleep`/);
     assert.match(agents, /load it with ToolSearch \(`select:Monitor`\) first/);
     assert.match(agents, /`command`, `description` and `timeout_ms` \(not `timeout`\)/);
   });
@@ -67,6 +67,17 @@ describe('tool-friction', () => {
       assert.match(rule, readOnly, rule);
       assert.doesNotMatch(rule, destructive, rule);
     }
+  });
+
+  it('settings.json denies secret reads, adds the push rule to the defaults and leaves project MCP servers unapproved', () => {
+    const settings = JSON.parse(read('settings.json'));
+    for (const path of ['~/.ssh/**', '~/.cargo/credentials.toml', '~/.config/gh/hosts.yml', '//**/.env', '//**/.env.local', '//**/.env.production']) {
+      assert.ok(settings.permissions.deny.includes(`Read(${path})`), path);
+    }
+    // Without "$defaults" the list replaces Claude Code's built-in rules.
+    assert.ok(settings.autoMode.soft_deny.includes('$defaults'));
+    assert.ok(settings.autoMode.soft_deny.some((rule) => rule.startsWith('Unrequested Push ')));
+    assert.notEqual(settings.enableAllProjectMcpServers, true);
   });
 
   it('retro A settings.json caps foreground Bash at 270 s and leaves the default unset', () => {

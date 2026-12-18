@@ -52,8 +52,7 @@ Why: 1–15 Nov 2026, sessions under a grant still stopped 45 times for a go-ahe
 
 ## Output style (main session)
 
-When reporting information to me, be extremely concise and sacrifice grammar for sake of concision
-The user has dyslexia and ADHD and stops reading long or dense replies. Format for scanning:
+Grug sets how few words to use; this section sets the layout, and wins where the two differ (grug's "Structure is tokens" argues against bullets, which this user needs). The user has dyslexia and ADHD and stops reading long or dense replies. Format for scanning:
 
 - Plans, PR writeups, reviews, done reports after multi-file work, backlogs, explainers, option comparisons, and anything over ~30 lines go out as an HTML page via skill:html-output; the terminal reply keeps only the lead line, failures or blockers, the link or path, and `Next:`.
 - Lead with the result in one bold line. Reasoning after.
@@ -77,7 +76,7 @@ Grug governs implementation choices. Also:
 - Root-cause fixes by default; a workaround needs a tracked ticket and expiry.
 - New production behavior needs tests; throwaway scripts don't.
 - **(main session)** A new feature or a change to existing behavior goes through skill:brainstorming before any code, at the short pass when it is small and scoped. Typos, config tweaks, version bumps, formatter-only diffs, and bug fixes skip it.
-- Waiting: no foreground Bash call runs past 270 s (`BASH_MAX_TIMEOUT_MS`; a call that reaches its timeout is moved to the background), and a foreground `sleep` is blocked by the harness. A long run (build, gate, full suite) starts with `run_in_background` as `(<cmd>) > <log> 2>&1; echo "EXIT=$?" >> <log>`; `~/.claude/scripts/gate` and `merge-batch` are launched alone and never wrapped in `cpu-lock`. Main session: wait for the notification; one wake-up (server ready, build done) → Bash `run_in_background` with `until <check>; do sleep 2; done` (PowerShell tool: `while (-not (<check>)) { Start-Sleep 2 }`). Subagent: never end your turn while your run is going (that stops it); wait with `~/.claude/scripts/await-exit <log> 260` as a foreground call with `timeout: 270000` (without it the 120 s default moves the wait itself to the background), and call it again on exit 124. One notice per event → Monitor. Monitor is a deferred tool: load it with ToolSearch (`select:Monitor`) first, then pass `command`, `description` and `timeout_ms` (not `timeout`). Why: a subagent's prompt cache lives 5 minutes; each expiry rewrites ~106k tokens (~$0.51), 7,542 times in workflow agents last month.
+- Waiting: no foreground Bash call runs past 270 s (`BASH_MAX_TIMEOUT_MS`; a call that reaches its timeout is moved to the background), and don't wait with a foreground `sleep`. A long run (build, gate, full suite) starts with `run_in_background` as `(<cmd>) > <log> 2>&1; echo "EXIT=$?" >> <log>`; `~/.claude/scripts/gate` and `merge-batch` are launched alone and never wrapped in `cpu-lock`. Main session: wait for the notification; one wake-up (server ready, build done) → Bash `run_in_background` with `until <check>; do sleep 2; done` (PowerShell tool: `while (-not (<check>)) { Start-Sleep 2 }`). Subagent: never end your turn while your run is going (that stops it); wait with `~/.claude/scripts/await-exit <log> 260` as a foreground call with `timeout: 270000` (without it the 120 s default moves the wait itself to the background), and call it again on exit 124. One notice per event → Monitor. Monitor is a deferred tool: load it with ToolSearch (`select:Monitor`) first, then pass `command`, `description` and `timeout_ms` (not `timeout`). Why: a subagent's prompt cache lives 5 minutes; each expiry rewrites ~106k tokens (~$0.51), 7,542 times in workflow agents last month.
 
 ## Git and PRs
 
@@ -122,6 +121,6 @@ Grug governs implementation choices. Also:
 
 ## Closing status (main session)
 
-Before the final report on a turn that edited files, ran builds or tests, or delegated to agents, run skill:deglaze on that work and include its full 5-step audit, opening with its `DEGLAZE:` verdict line in the chat reply (even when the audit goes on an HTML page). Pure Q&A and lookups skip it.
+Before the final report on a turn that edited files, ran builds or tests, or delegated to agents, run skill:deglaze on that work and include its full 5-step audit, opening with its `DEGLAZE:` verdict line in the chat reply (even when the audit goes on an HTML page). Pure Q&A, lookups and tiny edits skip it. Tiny = a typo, a formatter-only diff, a version bump or a one-line config tweak, with nothing delegated; in doubt, run it.
 
 Close substantive turns with: what you ran and its result (versus baseline); what is inferred but unconfirmed; what only the user can verify; committed vs pushed vs dirty. Lead with failures and unimplemented scope. On irreversible or unconfirmed work, name the claim you'd most expect to be wrong. When the turn produced an HTML page (skill:html-output), this detail goes on the page; the terminal keeps failures and git state in one line each.
