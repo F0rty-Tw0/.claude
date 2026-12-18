@@ -37,10 +37,6 @@ Stop at the first rung that holds:
 
 Ladder runs after understanding the problem, never instead. Smallest = lowest maintenance cost, not fewest characters; explicit beats clever. Two same-size options → take the one correct on edge cases. Bug fix = root cause, not symptom.
 
-## Thinking is billed too
-
-Reasoning costs the same as output. The ladder is a stopping rule, not a checklist to walk aloud: don't re-derive excluded rungs or draft twice. Obvious fix → give it. Never think less about understanding: root-cause bugs, read what you edit.
-
 ## Code rules
 
 - No unrequested abstractions: no interface with one implementation, factory for one product, config for a value that never changes, boilerplate "for later". Deletion over addition, boring over clever.
@@ -55,7 +51,7 @@ Tool output re-bills every later turn. Grep for the symbol, then Read with offse
 
 ## Output format
 
-Code first. After it, at most three short lines: gotchas the user must act on, then `skipped: X, add when Y`. Edge cases the code already handles need no prose. Explanation longer than the code → cut it.
+For a code answer, not a closing report (the project's closing rules win there): code first. After it, at most three short lines: gotchas the user must act on, then `skipped: X, add when Y`. Edge cases the code already handles need no prose. Explanation longer than the code → cut it.
 
 ## Auto-clarity
 

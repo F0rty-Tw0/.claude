@@ -53,7 +53,7 @@ describe('tool-friction', () => {
 
   it('Task 6.6 AGENTS.md: waiting uses run_in_background or Monitor with its required fields', () => {
     const agents = read('AGENTS.md');
-    assert.match(agents, /a foreground `sleep` is blocked by the harness/);
+    assert.match(agents, /don't wait with a foreground `sleep`/);
     assert.match(agents, /load it with ToolSearch \(`select:Monitor`\) first/);
     assert.match(agents, /`command`, `description` and `timeout_ms` \(not `timeout`\)/);
   });
