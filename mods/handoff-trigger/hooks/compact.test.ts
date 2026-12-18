@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { AgentInfo, FsStat, On, SessionCompactInput, SessionCompactResult, SessionMessage, SessionSendInput, SessionSendResult, ToolCallInput, TurnCompleteInput } from 'claude-code'
+import type { AgentInfo, FsStat, On, PromptSubmitInput, SessionCompactInput, SessionCompactResult, SessionMessage, SessionSendInput, SessionSendResult, ToolCallInput, TurnCompleteInput } from 'claude-code'
 
 import { HANDOFF_ARGS, PING_TEXT, WORK_PING_TEXT } from './idle'
 
@@ -70,6 +70,8 @@ function world($: Engine, on: On) {
     isUsageRejecting: false,
     rejects: [] as string[],
     submitDrop: undefined as string | undefined,
+    // Runs inside the next notice's submit, before next() resolves.
+    onEntry: undefined as (() => Promise<void>) | undefined,
     lagMs: { clear: 0, id: 0 },
     reads: [] as string[],
     texts: new Map<string, string>(),
@@ -146,7 +148,10 @@ function world($: Engine, on: On) {
     }
     return { text: '' } as never
   })
-  on('prompt.submit', (_$, e) => {
+  on('prompt.submit', async (_$, e) => {
+    const entered = seen.onEntry
+    seen.onEntry = undefined
+    await entered?.()
     // A queued /handoff's own prompt: not a submit the tests count.
     const unchanged = { text: e.text }
     if (e.command) return unchanged
@@ -275,6 +280,12 @@ function world($: Engine, on: On) {
     await $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
   }
 
+  // A background task's notice, another agent's message or another plugin's prompt.
+  async function notice(kind: 'task-notification' | 'peer' | 'plugin') {
+    const origin = { kind, name: 'other' } as PromptSubmitInput['origin']
+    await $.prompt.submit({ text: `<${kind}>`, wait: false, origin })
+  }
+
   // A /clear the person typed: the session ends, the mod ran no command.
   async function userClear() {
     await $.session.end({ reason: 'clear', sessionId: 'session-x', resume: { id: 'session-x' } })
@@ -289,7 +300,7 @@ function world($: Engine, on: On) {
     await completeTurn({ turnId: 'h', answer: `Handoff written to ${path}`, ...extra })
   }
 
-  return { clock, seen, write, startTurn, completeTurn, endTurn, idle, compactNow, pings, agentSends, doneChecks, stops, handoffs, person, userClear, handoffTurn }
+  return { clock, seen, write, startTurn, completeTurn, endTurn, idle, compactNow, pings, agentSends, doneChecks, stops, handoffs, person, notice, userClear, handoffTurn }
 }
 
 // The /handoff args: the marker, the agent lines, HANDOFF_ARGS last.
@@ -713,6 +724,139 @@ test('a person prompt during an idle flow keeps the cap off: the next idle auto 
   expect(seen.commands).toEqual(['handoff', 'clear'])
 
   expect(await compactNow()).toEqual(SKIPPED)
+})
+
+// 2026-12-15 to 12-17: two pings went out, then task notices kept a session
+// working for a day. Only a person prompt reset the count, so all four
+// compactions ran in place of the handoff.
+for (const kind of ['task-notification', 'peer'] as const) {
+  test(`after a hands-free continue and two pings, an auto inside a turn a ${kind} started hands off: a notice is work`, async ($, on) => {
+    const { seen, write, startTurn, endTurn, idle, compactNow, pings, notice } = world($, on)
+
+    for (let wake = 0; wake < 3; wake += 1) {
+      await endTurn()
+      await idle()
+    }
+    write(HANDOFF)
+    await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+    expect(seen.commands).toEqual(['handoff', 'clear'])
+
+    for (let wake = 0; wake < 2; wake += 1) {
+      await endTurn()
+      await idle()
+    }
+    expect(pings()).toBe(4)
+    await notice(kind)
+    await startTurn()
+    expect(await compactNow()).toEqual(SKIPPED)
+  })
+}
+
+// The hands-free continue, then both pings of the next idle spell.
+async function spendPings({ seen, write, endTurn, idle }: Pick<ReturnType<typeof world>, 'seen' | 'write' | 'endTurn' | 'idle'>) {
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  write(HANDOFF)
+  await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+  for (let wake = 0; wake < 2; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+}
+
+test('after a hands-free continue and two pings, a dropped notice starts no work: the next auto passes to the core', async ($, on) => {
+  const w = world($, on)
+
+  await spendPings(w)
+  w.seen.submitDrop = 'Prompt cache expired: 63 min'
+  await w.notice('task-notification')
+  await w.startTurn()
+  expect(await w.compactNow()).toEqual(COMPACTED)
+})
+
+test("after a hands-free continue and two pings, another plugin's prompt (the usage-limit resume) is work: the next auto hands off", async ($, on) => {
+  const w = world($, on)
+
+  await spendPings(w)
+  await w.notice('plugin')
+  await w.startTurn()
+  expect(await w.compactNow()).toEqual(SKIPPED)
+})
+
+test('a notice whose turn starts and compacts before its submit resolves hands off', async ($, on) => {
+  const w = world($, on)
+  let compacted: SessionCompactResult | undefined
+
+  await spendPings(w)
+  w.seen.onEntry = async () => {
+    await w.startTurn()
+    compacted = await w.compactNow()
+  }
+  await w.notice('task-notification')
+  expect(compacted).toEqual(SKIPPED)
+})
+
+test('notices with idle gaps buy the pings and the /handoff back three times, then the session stays quiet but still hands off instead of compacting', async ($, on) => {
+  const w = world($, on)
+
+  await spendPings(w)
+  const [pingsBefore, handoffsBefore] = [w.pings(), w.handoffs().length]
+  for (let round = 0; round < 10; round += 1) {
+    await w.notice('task-notification')
+    for (let wake = 0; wake < 3; wake += 1) {
+      await w.endTurn()
+      await w.idle()
+    }
+    // The /handoff's own turn names no fresh file.
+    await w.endTurn()
+  }
+  expect(w.pings() - pingsBefore).toBe(6)
+  // One more than the refills: the first spell's own.
+  expect(w.handoffs().length - handoffsBefore).toBeLessThanOrEqual(4)
+
+  await w.notice('task-notification')
+  await w.startTurn()
+  expect(await w.compactNow()).toEqual(SKIPPED)
+})
+
+test('a boundary /handoff that never clears is retried after a notice three times at most', async ($, on) => {
+  const { seen, endTurn, notice, person, handoffs } = world($, on)
+
+  seen.texts.set(slashed(HANDOFF), '# Handoff\n\n## Standing grants\nCommit freely on this branch\n')
+  await person(`Continue from the handoff in ${HANDOFF}: read it, then go on.`)
+  seen.setting = 300_000
+  seen.tokens = 200_000
+  await endTurn()
+  for (let round = 0; round < 10; round += 1) {
+    await endTurn()
+    await notice('task-notification')
+    await endTurn()
+  }
+  expect(handoffs().length).toBe(4)
+})
+
+test('after the idle /handoff ran, a notice turn ending past 60% in a granted session runs the boundary /handoff', async ($, on) => {
+  const { seen, endTurn, idle, notice, person } = world($, on)
+
+  seen.texts.set(slashed(HANDOFF), '# Handoff\n\n## Standing grants\nCommit freely on this branch\n')
+  await person(`Continue from the handoff in ${HANDOFF}: read it, then go on.`)
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  expect(seen.commands).toEqual(['handoff'])
+  // The /handoff's own turn names no fresh file: no /clear.
+  await endTurn()
+
+  seen.setting = 300_000
+  seen.tokens = 200_000
+  await notice('task-notification')
+  await endTurn()
+  expect(seen.commands).toEqual(['handoff', 'handoff'])
+  expect(seen.toasts.at(-1)).toBe('Turn ended at 67% context: handing off')
 })
 
 test('after a hands-free idle continue, an auto inside a keepalive ping turn passes to the core: a ping is no work', async ($, on) => {

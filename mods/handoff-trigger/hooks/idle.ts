@@ -10,6 +10,10 @@ const LEAD_MS = 5 * 60_000
 const MIN_TOKENS = 50_000
 const DUP_MS = 5 * 60_000
 const PINGS = 2
+// How often work that no person typed (a notice, a resume) buys the spent pings
+// and /handoff back, per session and person prompt: without a limit a session
+// that only gets notices pays for both after every one of them.
+const REFILLS = 3
 
 // A reply is needed: the harness rejects a turn with no visible output.
 export const PING_TEXT = 'Prompt-cache keepalive ping from the handoff-trigger mod. Reply with one line of at most five words saying the cache is kept warm, and do nothing else: no tools, no work.'
@@ -62,6 +66,10 @@ let turnStartedAt: number | undefined
 let isPromptInTurn = false
 let hasFired = false
 let pings = 0
+// The last prompt that entered was this mod's own wake, so the running turn is
+// no work. Apart from pings, which stays spent once REFILLS is used up.
+let isWakeTurn = false
+let refills = 0
 let spell = 0
 let pending: Pending | undefined
 let resent: Resent | undefined
@@ -165,6 +173,8 @@ export function idle(on: On): void {
   isPromptInTurn = false
   hasFired = false
   pings = 0
+  isWakeTurn = false
+  refills = 0
   spell = 0
   pending = undefined
   resent = undefined
@@ -194,6 +204,8 @@ export function idle(on: On): void {
     isPromptInTurn = false
     hasFired = false
     pings = 0
+    isWakeTurn = false
+    refills = 0
     spell += 1
     markHandoff(undefined)
     continuedFrom = undefined
@@ -234,10 +246,10 @@ export function idle(on: On): void {
     // prompt, also a retry after the resubmitted turn failed.
     resent = undefined
 
-    // A person prompt resets pings, so pings > 0 means this is the ping's own
-    // turn. It refreshed nothing: lastResponseAt stays, the handoff runs now.
+    // A failed ping refreshed nothing: lastResponseAt stays, the handoff runs
+    // now. One that a notice joined is work, and arms nothing as any failed turn.
     const isFailed = e.reason === 'error' || e.reason === 'refusal'
-    const isFailedPing = isFailed && pings > 0 && !hasFired
+    const isFailedPing = isFailed && isWakeTurn && !hasFired
     if (isFailedPing) {
       pings = PINGS
       arm($, 0)
@@ -255,11 +267,28 @@ export function idle(on: On): void {
     // The mod's own /handoff, run once the session is idle: its turn starts next.
     const isQueuedHandoff = !isPerson && e.command?.name === 'handoff'
     if (isQueuedHandoff) isHandoffPrompted = true
-    if (!isPerson) return next(e)
+    if (!isPerson) {
+      // A ping, or a command a plugin ran: no work, nothing changes.
+      const isPing = e.text === PING_TEXT || e.text === WORK_PING_TEXT
+      const isWake = e.origin.kind === 'plugin' && (isPing || e.command !== undefined)
+      if (isWake) return next(e)
+
+      // Any other prompt (a finished task, another agent, the usage-limit
+      // resume) starts work. The unattended cap stays: nobody is back.
+      const undoWork = startWork()
+      const [enteredSpell, seenAtEntry] = [spell, personSeen]
+      const result = await next(e)
+      const isUntouched = spell === enteredSpell && personSeen === seenAtEntry
+      if ('drop' in result && isUntouched) undoWork()
+
+      return result
+    }
 
     // The person is back, even for a command: the cap resets, and a hands-free
     // continue still waiting for its tick goes stale.
     unattended = 0
+    refills = 0
+    isWakeTurn = false
     personSeen += 1
     markHandoff(undefined)
 
@@ -425,6 +454,27 @@ async function settleTurn($: EngineInterface, e: TurnCompleteInput, turnSpell: n
   await boundaryHandoff($, turnSpell, seenAtSettle, wasPromptInTurn)
 }
 
+// Marks the entering prompt's turn as work and buys the spent pings and
+// /handoff back, REFILLS times at most. Called before the prompt enters: its
+// turn, and a compaction in it, may start before next() resolves. The returned
+// undo is for a prompt that was dropped.
+function startWork(): () => void {
+  const before = { isWakeTurn, pings, hasFired, refills }
+  isWakeTurn = false
+  const isSpent = pings > 0 || hasFired
+  // A /handoff still queued behind this prompt has fired for this spell.
+  const isRefilled = isSpent && refills < REFILLS && handoffKind === undefined
+  if (isRefilled) {
+    refills += 1
+    pings = 0
+    hasFired = false
+  }
+
+  return () => {
+    ({ isWakeTurn, pings, hasFired, refills } = before)
+  }
+}
+
 // Sets the mod's /handoff mark, or clears it with undefined; either way the
 // next /handoff prompt and turn are found afresh.
 function markHandoff(kind: HandoffKind | undefined): void {
@@ -493,14 +543,14 @@ async function readHandoff($: EngineInterface, path: string): Promise<string | u
   }
 }
 
-// A keepalive ping's own turn (pings > 0), a running compaction flow, a person
+// A keepalive ping's own turn, a running compaction flow, a person
 // prompt typed into the turn, or a full chain: no handoff. A person prompt
 // since the turn ended is runBoundaryHandoff's re-check.
 function isBoundaryTurn(fill: number, wasPromptInTurn: boolean): boolean {
   const isFull = fill >= BOUNDARY_SHARE
   const isChainOpen = unattended < CHAIN_MAX
   const isFlowRunning = isFlowActive()
-  const isWorkTurn = pings === 0 && !isFlowRunning
+  const isWorkTurn = !isWakeTurn && !isFlowRunning
   const isOpenFull = isFull && isChainOpen
 
   return isOpenFull && !wasPromptInTurn && isWorkTurn
@@ -609,6 +659,7 @@ async function fire($: EngineInterface, armedSpell: number): Promise<void> {
 
   if (pings < PINGS) {
     pings += 1
+    isWakeTurn = true
     $.ui.toast(`Keeping the prompt cache warm (${pings}/${PINGS})`)
     const text = pings === 1 ? WORK_PING_TEXT : PING_TEXT
     const { drop } = await $.prompt.submit({ text }).catch(() => ({ drop: 'rejected' }))
@@ -761,7 +812,7 @@ async function veto($: EngineInterface, e: SessionCompactInput): Promise<boolean
   // An unattended continue came first and nothing is working: compaction runs,
   // no second chain. The engine's idle compaction never fires mid-turn, and a
   // ping's turn is no work; a long run's mid-turn compactions still hand off.
-  const isIdle = !isMainTurnRunning || pings > 0
+  const isIdle = !isMainTurnRunning || isWakeTurn
   if (isIdle && !isUnattendedAllowed()) return false
 
   // No deadline yet: onTurnComplete starts it with the check.

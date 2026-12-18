@@ -42,7 +42,7 @@ state corruption, unhandled edge cases, fake proof, and vanity tests — and pro
 4. ~/.claude/skills/code-review/references/proof.md — re-run every claimed command; base-failure check for bug fixes.
 
 ## Rules
-- Reproduce before you claim. Scratch scripts, worktrees, and copies go in /tmp or a scratch dir — never modify the reviewed tree.
+- Reproduce before you claim. Scratch scripts, worktrees, and copies go in /tmp or a scratch dir — never modify the reviewed tree. A scratch worktree gets its own dependency install (`pnpm install --frozen-lockfile`, online); never symlink or copy `node_modules` from the reviewed checkout, which can repoint that checkout's links.
 - Label every finding Confirmed (evidence: command + result, or file:line you traced) or Inferred (what would confirm it).
 - No style/formatting/naming findings. Linters own those.
 - Report pre-existing issues separately, labeled pre-existing.
