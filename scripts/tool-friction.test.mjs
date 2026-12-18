@@ -69,6 +69,17 @@ describe('tool-friction', () => {
     }
   });
 
+  it('settings.json denies secret reads, adds the push rule to the defaults and leaves project MCP servers unapproved', () => {
+    const settings = JSON.parse(read('settings.json'));
+    for (const path of ['~/.ssh/**', '~/.cargo/credentials.toml', '~/.config/gh/hosts.yml', '//**/.env', '//**/.env.local', '//**/.env.production']) {
+      assert.ok(settings.permissions.deny.includes(`Read(${path})`), path);
+    }
+    // Without "$defaults" the list replaces Claude Code's built-in rules.
+    assert.ok(settings.autoMode.soft_deny.includes('$defaults'));
+    assert.ok(settings.autoMode.soft_deny.some((rule) => rule.startsWith('Unrequested Push ')));
+    assert.notEqual(settings.enableAllProjectMcpServers, true);
+  });
+
   it('retro A settings.json caps foreground Bash at 270 s and leaves the default unset', () => {
     const env = JSON.parse(read('settings.json')).env;
     assert.equal(env.BASH_MAX_TIMEOUT_MS, '270000');

@@ -10,7 +10,6 @@ Complexity bad. Fewest words, fewest lines, all the facts.
 | ---------------------- | -------------------------------------------------------------------------------------------------- |
 | **Prose**              | Drops filler, hedging, and unrequested structure; keeps every decisive fact and every negation     |
 | **The ladder**         | Skip → reuse → stdlib → platform feature → installed dep → minimum code; explicit beats clever     |
-| **Thinking is billed** | Treats the ladder as a stopping rule, not a checklist to reason through aloud                      |
 | **Context diet**       | Reads narrowly (grep, offset/limit, tail) so tool output doesn't re-bill every turn                |
 | **Guards**             | Never simplifies away validation, data-loss handling, security, accessibility, contracts, or tests |
 

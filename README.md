@@ -171,9 +171,6 @@ The main Claude Code settings file. Key sections:
     ],
   },
 
-  // Auto-discover .mcp.json in projects
-  "enableAllProjectMcpServers": true,
-
   // Status line — provided by the claude-hud plugin (see HUD section)
   "statusLine": {
     "type": "command",
