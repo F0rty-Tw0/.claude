@@ -53,7 +53,7 @@ Implementer dispatches don't change: the Handoff reaches them only through patch
 - **DONE_WITH_CONCERNS:** read the concerns. Correctness or scope concerns → address before the spec check. Observations ("file getting large") → note and proceed.
 - **NEEDS_CONTEXT:** provide it and re-dispatch.
 - **PARTIAL:** the task was bigger than its brief. Read what is left, spec-check the part that is done, and dispatch a fresh `executor` with a smaller brief for the rest. That is not a fix round; a second PARTIAL on the same task → split the task.
-- **BLOCKED:** context problem → add context; needs more reasoning → a fresh `executor` one step up the plan's ladder (opus · medium → opus · high); too large → split the task; plan is wrong → escalate to the user.
+- **BLOCKED:** context problem → add context; needs more reasoning → a fresh `executor` one step up the plan's ladder (opus · medium → opus · high; already at high → `architect` for the cause, then a fresh `executor` with its answer); too large → split the task; plan is wrong → escalate to the user.
 
 Never re-dispatch the same prompt to the same agent without changing something.
 
