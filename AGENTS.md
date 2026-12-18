@@ -28,7 +28,6 @@ When a subagent returns: `[<agent>] 🟢 <what it did> → <key finding>`. Surfa
 
 ## 3. Unknowns gate
 
-If my request is ambiguous, ask one clarifying question before doing anything.
 Before non-trivial work, write `Unknowns: ...` listing decisions only the user can make. Omit it when there are none.
 
 - **Critical** = the answer changes what gets built or how: scope, target environment, data contract, breaking vs compatible, destructive vs safe, which of 2+ readings the user meant. Main session: ask with AskUserQuestion (≤3 questions per call, recommended default first) before starting; more questions → several calls in a row, never a page to copy answers from. Subagent: stop and return the question to the parent.
@@ -45,6 +44,7 @@ A grant is in force when the handoff's `## Standing grants` or a project memory 
 - End the turn only when every open item needs the user, the `Stop after` point is reached, or a guardrail blocked you.
 - The handoff fires by itself while you work. Never park work "until after the handoff".
 - Track finished: take the next item from the ledger or roadmap in its stated order. Ask what is next only when the backlog is empty.
+- Harness problem (broken tool, missing permission, wrong brief, two rules that conflict): append one line to `~/.claude/state/harness-problems.md`, `<date> · <repo> · <what broke> · <what you did instead>`, and keep working. skill:wrap-up reads it.
 - Product calls (looks, wording, what the product does) are the user's: put them in the morning report as Blocked and keep working on everything else. They never hold the queue.
 - Still ask before anything irreversible outside the repo, anything public the grant does not name (a release, publishing, posting to other people's repos), and spending money.
 

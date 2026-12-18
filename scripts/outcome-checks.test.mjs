@@ -43,15 +43,24 @@ test('Task 3.4 handoff: step 1 reads the digest, first write creates it', () => 
   const step1 = repoText('skills/handoff/SKILL.md').split('\n').find((l) => l.startsWith('1. Run `date'));
   assert.match(step1, /Read `~\/\.claude\/handoffs\/<project>-SIGNOFFS\.md` if it exists; the first write creates it/);
 });
-for (const agent of ['executor', 'deep-executor']) {
-  test(`Task 6.3 ${agent}: self-check against the brief before returning`, () => {
-    const t = repoText(`agents/${agent}.md`);
-    assert.match(t, /Before reporting, self-check: list each ask in the brief, re-read your `git diff` against it/);
-    assert.match(t, /- Self-check: \[n\]\/\[n\] asks met/);
-    assert.match(t, /17 under-delivery patterns/); // the deglaze scan stays
-    assert.doesNotMatch(t, /Fix every gap inside your task first/); // said once, by "Close gaps that sit inside your task first"
-  });
-}
+test('Task 6.3 executor: self-check against the brief before returning', () => {
+  const t = repoText('agents/executor.md');
+  assert.match(t, /Before reporting, self-check: list each ask in the brief, re-read your `git diff` against it/);
+  assert.match(t, /- Self-check: \[n\]\/\[n\] asks met/);
+  assert.doesNotMatch(t, /Fix every gap inside your task first/); // said once, by "Close gaps that sit inside your task first"
+});
+test('agents carry one self-check: the 17-pattern scan is for the main session (10 of 1,123 executor runs did it)', () => {
+  for (const agent of ['executor', 'test-engineer']) assert.doesNotMatch(repoText(`agents/${agent}.md`), /under-delivery patterns|deglaze scan/);
+});
+test('SDD handles every status an implementer can return', () => {
+  const sdd = repoText('skills/subagent-driven-development/SKILL.md');
+  const statuses = repoText('skills/subagent-driven-development/implementer-prompt.md').match(/\*\*Status:\*\* (.+)/)[1].split(' | ');
+  assert.ok(statuses.includes('PARTIAL'));
+  for (const status of statuses) assert.ok(sdd.includes(`- **${status}:**`), status);
+});
+test('unattended runs log harness problems, and wrap-up reads the log', () => {
+  for (const file of ['AGENTS.md', 'workflows/RULES.md', 'skills/wrap-up/SKILL.md']) assert.ok(repoText(file).includes('~/.claude/state/harness-problems.md'), file);
+});
 test('Task 6.4 AGENTS.md: three flat rounds or the stated spend stop open-ended work', () => {
   const t = repoText('AGENTS.md');
   assert.match(t, /3 rounds in a row with no improvement, plus any hours or dollars the user gave/);

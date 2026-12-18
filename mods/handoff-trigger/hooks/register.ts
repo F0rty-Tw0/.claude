@@ -13,7 +13,7 @@ const NUDGE_AT = 80
 export const warning = (percent: number) =>
   `Handoff-trigger mod: context is at ${percent}% of the compaction limit. ` +
   'At the limit, /handoff runs in place of auto-compaction, then /clear, and the work continues from the handoff. ' +
-  'Get ready: finish or checkpoint the current step, and keep the state needed to resume in files or the handoff.'
+  "The handoff runs by itself, so don't wind down or stop for it. Keep working, and keep plan checkboxes and decisions current in files."
 
 async function percentOfLimit($: EngineInterface) {
   const { context } = await $.session.usage({ breakdown: 'summary' })

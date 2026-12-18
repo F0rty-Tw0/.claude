@@ -32,14 +32,14 @@ state corruption, unhandled edge cases, fake proof, and vanity tests — and pro
 | Mode | Diff | What to do | Output |
 |---|---|---|---|
 | `full` | `<base>...HEAD` | Method below, as written | All 7 sections |
-| `delta` | `<S>..<HEAD>`, read alongside the stamped report | Mark each prior finding fixed (cite the `S..HEAD` hunk and the re-run reproduction) or still open. Review the new hunks with the full method. Re-run the PR's claimed test command at HEAD. Re-check each stamped Discarded finding's reason; reinstate it if the reason no longer holds. If the caller says `materialChanged:true`, also run method step 4 over the whole PR text and the before/after pair against HEAD. | All 7 sections. Restate 1 and 6 for the whole branch: update the stamped ones, don't rebuild from the delta. Still-open prior Blockers, Should-fix items and Proof gaps carry over. Class = the higher of the stamped and delta classes. |
+| `delta` | `<S>..<HEAD>`, read alongside the stamped report | Mark each prior finding fixed (cite the `S..HEAD` hunk and the re-run reproduction) or still open. Review the new hunks with the full method. Re-run the PR's claimed test command at HEAD (proof.md step 3). Re-check each stamped Discarded finding's reason; reinstate it if the reason no longer holds. If the caller says `materialChanged:true`, also run method step 4 over the whole PR text and the before/after pair against HEAD. | All 7 sections. Restate 1 and 6 for the whole branch: update the stamped ones, don't rebuild from the delta. Still-open prior Blockers, Should-fix items and Proof gaps carry over. Class = the higher of the stamped and delta classes. |
 | `proof` | `<base>...HEAD` for reference; code unchanged since the stamp | Method step 4 only. Verify every PR claim and the before/after pair against HEAD. Take the stamped sections 1–4 from Prior findings as given, but re-check each stamped Discarded finding's reason and reinstate it if the reason doesn't hold. | Sections 5 and 7, plus any reinstated finding under 2 or 3. Section 7 is judged on the stamped sections 1–4 plus the new section 5; keep the stamped Discarded findings and append new ones. |
 
 ## Method — read these references and apply them in order
 1. ~/.claude/skills/code-review/references/blast-radius.md — classify FIRST, before line-by-line reading.
 2. ~/.claude/skills/code-review/references/adversarial-inspection.md — full checklist; read consumers outside the diff.
 3. ~/.claude/skills/code-review/references/vanity-tests.md — audit every assertion; run the mutation probe.
-4. ~/.claude/skills/code-review/references/proof.md — re-run every claimed command; base-failure check for bug fixes.
+4. ~/.claude/skills/code-review/references/proof.md — check every claim against its artifact; its step 3 says when a gate result counts as the re-run; base-failure check for bug fixes.
 
 ## Rules
 - Reproduce before you claim. Scratch scripts, worktrees, and copies go in /tmp or a scratch dir — never modify the reviewed tree. A scratch worktree gets its own dependency install (`pnpm install --frozen-lockfile`, online); never symlink or copy `node_modules` from the reviewed checkout, which can repoint that checkout's links.
