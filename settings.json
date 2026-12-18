@@ -95,6 +95,15 @@
             "command": "node \"$HOME/.claude/hooks/leftover-procs.js\""
           }
         ]
+      },
+      {
+        "matcher": "Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.claude/hooks/agent-clock.js\""
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [

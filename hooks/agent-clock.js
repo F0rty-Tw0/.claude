@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+// PostToolUse clock for subagents: a brief says `Expected: N min`, but the agent
+// cannot see time pass. Past 1x and 1.5x of N this adds one line with the elapsed
+// minutes. The main session hears nothing. Never blocks; any error exits 0 silently.
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const MINUTE = 60_000;
+const NOTICE_AT = [1, 1.5];
+const SAFE_ID = /^[\w-]+$/;
+const STATE_FILE = /^agent-clock-.*\.json$/;
+const NO_BRIEF_RECHECK_MS = 10 * MINUTE;
+const PRUNE_AGE_MS = 7 * 24 * 60 * MINUTE;
+// `Expected: 20 min per phase file` covers several slices, so it is no total to count against.
+const ESTIMATE = /Expected: (\d+) min(?:utes)?\b(?! per\b)/;
+
+const stateDir = () => process.env.AGENT_CLOCK_STATE_DIR || path.join(os.homedir(), '.claude', 'state');
+
+// <session>.jsonl sits beside <session>/subagents/; workflow agents are in subagents/workflows/<run>/.
+function findTranscript(sessionTranscript, agentId) {
+  const name = `agent-${agentId}.jsonl`;
+  if (path.basename(sessionTranscript) === name) return sessionTranscript;
+
+  const subagents = path.join(sessionTranscript.replace(/\.jsonl$/, ''), 'subagents');
+  const direct = path.join(subagents, name);
+  if (fs.existsSync(direct)) return direct;
+
+  const workflows = path.join(subagents, 'workflows');
+  if (!fs.existsSync(workflows)) return null;
+
+  return fs.readdirSync(workflows).map((run) => path.join(workflows, run, name)).find((file) => fs.existsSync(file)) ?? null;
+}
+
+// The text of a brief or of a caller's follow-up; null for tool results, summaries and harness notes.
+function briefText(row) {
+  const isFromCaller = !row.isMeta || row.origin?.kind === 'coordinator';
+  if (row.type !== 'user' || row.isCompactSummary || !isFromCaller) return null;
+
+  const content = row.message?.content;
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content) || content.some((block) => block.type === 'tool_result')) return null;
+
+  return content.map((block) => block.text ?? '').join('\n');
+}
+
+// The latest message that carries its own estimate: new work restarts the clock.
+function lastBrief(file) {
+  let brief = null;
+
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line.includes('Expected: ')) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const minutes = Number(briefText(row)?.match(ESTIMATE)?.[1]);
+    const start = Date.parse(row.timestamp);
+    if (minutes > 0 && start) brief = { start, minutes };
+  }
+
+  return brief;
+}
+
+function readState(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+function pruneOld(dir, now) {
+  for (const name of fs.readdirSync(dir)) {
+    if (!STATE_FILE.test(name)) continue;
+    const file = path.join(dir, name);
+    try { if (now - fs.statSync(file).mtimeMs > PRUNE_AGE_MS) fs.unlinkSync(file); } catch { /* another agent pruned it first */ }
+  }
+}
+
+function notice({ minutes }, elapsed) {
+  return `Clock: ${Math.floor(elapsed / MINUTE)} min since your brief, which expected ${minutes} min; the caller stops you at ${minutes * 2} min. `
+    + 'If the rest will not fit, return PARTIAL: what is done, what is left.';
+}
+
+function main() {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const { agent_id: agentId, transcript_path: sessionTranscript } = input;
+  if (typeof agentId !== 'string' || !SAFE_ID.test(agentId) || !sessionTranscript) return;
+
+  const now = Date.now();
+  const dir = stateDir();
+  const file = path.join(dir, `agent-clock-${agentId}.json`);
+  const state = readState(file);
+  // grug: the transcript is read only when an alarm is due, so a follow-up with a shorter
+  // estimate is noticed at the old alarm; read every call if that turns out to matter.
+  if (state && now < state.nextAt) return;
+
+  const transcript = findTranscript(sessionTranscript, agentId);
+  if (!transcript) return;
+
+  fs.mkdirSync(dir, { recursive: true });
+  if (!state) pruneOld(dir, now);
+  const save = (next) => fs.writeFileSync(file, JSON.stringify(next));
+  const brief = lastBrief(transcript);
+  if (!brief) return save({ start: 0, told: 0, nextAt: now + NO_BRIEF_RECHECK_MS });
+
+  const budget = brief.minutes * MINUTE;
+  const elapsed = now - brief.start;
+  const told = state && brief.start <= state.start ? state.told : 0;
+  const due = NOTICE_AT.filter((share) => elapsed >= share * budget).length;
+  // All notices given: look again one estimate later, in case the caller sent new work.
+  const nextAt = due < NOTICE_AT.length ? brief.start + NOTICE_AT[due] * budget : now + budget;
+
+  save({ start: brief.start, told: Math.max(told, due), nextAt });
+  if (due <= told) return;
+
+  const hookSpecificOutput = { hookEventName: 'PostToolUse', additionalContext: notice(brief, elapsed) };
+  process.stdout.write(JSON.stringify({ hookSpecificOutput }));
+}
+
+try { main(); } catch { /* a clock must never break a tool call */ }
