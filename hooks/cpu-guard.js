@@ -52,11 +52,15 @@ const AT_COMMAND = atCommand(String.raw`;&|(\n`, [...PREFIXES, String.raw`(?:env
 // ~/.local/bin), and not after `(`, so `$(cargo test)` captures the raw output.
 const AT_RTK = atCommand(String.raw`;&|\n`, PREFIXES);
 const RUNNER = String.raw`(?:(?:pnpm|npx)\s+(?:exec\s+)?)?`;
+// One to five named files run in seconds; a lock there made edits in the same command wait
+// behind a bench. No file, a glob, a variable or a quoted path may be the whole suite: still heavy.
+// After xargs too: it appends files this pattern cannot see.
+const FEW_TEST_FILES = String.raw`(?:[ \t]+--test-[^\s;&|]+)*(?:[ \t]+[^\s;&|<>()$*?{}[\x60'"-][^\s;&|<>()$*?{}[\x60'"]*\.[cm]?[jt]s){1,5}[ \t]*(?=$|[;&|\n)]|\d?>)`;
 const HEAVY = [
   String.raw`cargo\s+(?:build|test|clippy|nextest|run|bench)\b|(?:(?:ba)?sh\s+)?\S*\b(?:cargo|gates)\.sh\b`,
   String.raw`(?:pnpm|npm|yarn)\s+(?:-r\s+|--filter\s+\S+\s+)*test\b`,
   String.raw`(?:pnpm|npx)\s+(?:turbo|nx)\s`,
-  String.raw`node\s+--test\b`,
+  String.raw`node\s+--test\b(?:(?<=\bxargs\s[^;&|\n]*)|(?!${FEW_TEST_FILES}))`,
   // rtk's form of these is inserted below (RTK_FORMS).
   String.raw`(?:(?:pnpm|npx|yarn)\s+(?:exec\s+)?)?(?:vitest|playwright\s+test|tsc)\b`,
   String.raw`pnpm\s+(?:run\s+build|exec\s+turbo)\b`,
