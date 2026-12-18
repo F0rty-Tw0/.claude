@@ -41,6 +41,8 @@ fi
 
 A human comment that would recur is a missing check or rule; the goal is never writing the same review comment twice. A one-off judgement stays a comment.
 
+Third source: `~/.claude/state/harness-problems.md`, where unattended runs log what got in their way. Delete a line once it is fixed or declined.
+
 Scan for:
 
 - **Skill gap**: something that took several attempts or went wrong.
