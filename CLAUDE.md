@@ -19,6 +19,7 @@ Local agents live in `~/.claude/agents/` — invoke by bare name (`executor`, `a
   - Feature: `brainstorming` → `/plan` → `executor` (ships its own tests) → `quality-reviewer`; run the final build/tests yourself.
   - Bug: built-in `Explore` → `debugger` → `executor` (adds the fails-on-revert test).
   - Review panel: `quality-reviewer` + `security-reviewer`, plus `performance-reviewer` only when the diff touches a hot path, a bench or a budget test, or the plan marks the task performance-sensitive (about 70% of its first passes found nothing, 1–15 Nov 2026).
+- **Orchestrator.** Start a main chat that only hands out work with `claude --agent orchestrator` in the repo folder; never spawn it as a subagent. It runs each request through `scripts/desk`.
 
 @AGENTS.md
 
