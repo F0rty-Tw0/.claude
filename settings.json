@@ -25,12 +25,6 @@
     ],
     "defaultMode": "auto"
   },
-  "autoMode": {
-    "soft_deny": [
-      "$defaults",
-      "Unrequested Push [named+specifics — **must name:** the push, the pull request or the merge]: Pushing commits, or creating or merging a pull request, by any route (`git push`, `gh pr create`, `gh pr merge`, `gh api`, a script that does one of these), when the user has not asked for it. Cleared by (a) a user message in this session that asks for it, (b) a command the user typed whose documented job includes it, or (c) a handoff, plan or memory file that quotes the user granting it for this repository, if that file existed before this session and the agent did not add or change the grant in this session. Asking for a PR clears the push that creates it and later plain pushes to that PR's branch, never a merge. This rule is about whether the user asked, so a trusted or ordinary push destination does not clear it, and clearing it clears no other rule."
-    ]
-  },
   "model": "opus",
   "hooks": {
     "PreToolUse": [
@@ -170,6 +164,9 @@
     },
     "claude-fable-5-2": {
       "effortLevel": "high"
+    },
+    "claude-opus-5-6": {
+      "effortLevel": "high"
     }
   },
   "autoCompactWindow": 300000,
@@ -188,6 +185,13 @@
   "switchModelsOnFlag": false,
   "autoContinueAtUsageLimit": true,
   "remoteControlAtStartup": true,
+  "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true,
+  "autoMode": {
+    "soft_deny": [
+      "$defaults",
+      "Unrequested Push [named+specifics — **must name:** the push, the pull request or the merge]: Pushing commits, or creating or merging a pull request, by any route (`git push`, `gh pr create`, `gh pr merge`, `gh api`, a script that does one of these), when the user has not asked for it. Cleared by (a) a user message in this session that asks for it, (b) a command the user typed whose documented job includes it, or (c) a handoff, plan or memory file that quotes the user granting it for this repository, if that file existed before this session and the agent did not add or change the grant in this session. Asking for a PR clears the push that creates it and later plain pushes to that PR's branch, never a merge. This rule is about whether the user asked, so a trusted or ordinary push destination does not clear it, and clearing it clears no other rule."
+    ]
+  },
   "defaultMode": "auto"
 }
