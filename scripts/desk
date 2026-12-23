@@ -1,0 +1,841 @@
+#!/usr/bin/env node
+// desk add <slug> --mode auto|review [--after a,b] — queue a request; its text comes on stdin; --after may be repeated.
+// desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
+// desk start — start the queued requests that have a free slot, each in its own background session and worktree.
+// desk cancel <slug> — drop a request; stops its session and keeps its worktree and branch.
+// desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
+//   `replaced`.
+// One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
+// board.json (rows in queue order), seen.json (the state last shown per slug), waiter (token of the newest wait), lock
+// (process id of the add, start or cancel that runs now; status and wait take no lock), requests/<slug>.md and
+// reports/<slug>.md (written by the request's own session). States: desk-state.js.
+// Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
+// (pause between two rounds of wait), DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop) and
+// DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock).
+// Exit 0 done, 1 refused or failed (reason on stderr), 2 usage.
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const { createHash, randomUUID } = require('node:crypto');
+const {
+  existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync,
+} = require('node:fs');
+const { homedir } = require('node:os');
+const { basename, dirname, join, resolve } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { parseArgs } = require('node:util');
+
+const { countSlots, deriveState, parseReport } = require('./desk-state.js');
+
+const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (request text on stdin)
+       desk status [--all]
+       desk start
+       desk cancel <slug>
+       desk wait
+a slug is 3 to 40 characters of a-z, 0-9 and -`;
+const SLUG = /^[a-z0-9-]{3,40}$/;
+const MODES = ['auto', 'review'];
+// Both are multiple because parseArgs otherwise keeps only the last value without a word.
+const ADD_OPTIONS = { mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true } };
+const STATUS_OPTIONS = { all: { type: 'boolean' } };
+const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
+const COMMIT_STATES = ['ready', 'check'];
+// The states printed with a text, each with the report kind that text may come from.
+const TEXT_KINDS = new Map([['waiting', 'blocked'], ['failed', 'failed']]);
+const LIVE_SESSIONS = ['working', 'blocked'];
+// A session's turn also ends for a moment during a handoff, so wait reports these only when two rounds in a row read them.
+const BRIEF_STATES = ['stalled', 'failed'];
+const POLL_MS = 15_000;
+const MAX_LIST_FAILURES = 5;
+const MAX_BUSY = 3;
+const MAX_OPEN = 5;
+const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8}) ·/m;
+const LAUNCH_TIMEOUT_MS = 60_000;
+const LIST_TIMEOUT_MS = 30_000;
+const LOCK_TIMEOUT_MS = 75_000; // longer than one launch can take
+const LOCK_POLL_MS = 50;
+const SETTINGS = {
+  worktree: { baseRef: 'head' },
+  permissions: { deny: ['Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)'] },
+};
+const CLAUDE_MAX_BYTES = 64 * 1024 * 1024;
+const BUSY_RETRIES = 5;
+const BUSY_RETRY_MS = 50;
+// Windows refuses a rename while another process reads the target, and a read while another process replaces the file.
+const BUSY_CODES = ['EPERM', 'EACCES', 'EBUSY'];
+// A refused command removes the empty board folder, maybe just after another one has made sure that it exists.
+const WRITE_CODES = [...BUSY_CODES, 'ENOENT'];
+
+class UsageError extends Error {}
+
+const toSlashes = (path) => path.replaceAll('\\', '/');
+const toPathKey = (path) => toSlashes(path).toLowerCase();
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function parseCommand(args, options) {
+  try {
+    return parseArgs({ args, options, allowPositionals: true, strict: true });
+  } catch (error) {
+    throw new UsageError(error.message);
+  }
+}
+
+function retryWhileBusy(action, codes = BUSY_CODES) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return action();
+    } catch (error) {
+      const isBusy = codes.includes(error.code);
+      const canRetry = isBusy && attempt < BUSY_RETRIES;
+
+      if (!canRetry) throw error;
+    }
+
+    sleep(BUSY_RETRY_MS);
+  }
+}
+
+function writeInFolder(path, text, flag = 'w') {
+  const write = () => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text, { flag });
+  };
+
+  retryWhileBusy(write, WRITE_CODES);
+}
+
+function replaceFile(path, text) {
+  const tempPath = `${path}.${process.pid}.tmp`;
+
+  writeInFolder(tempPath, text);
+
+  try {
+    retryWhileBusy(() => renameSync(tempPath, path));
+  } catch (error) {
+    rmSync(tempPath, { force: true });
+
+    throw error;
+  }
+}
+
+function writeJson(path, value) {
+  const json = JSON.stringify(value, null, 2);
+
+  replaceFile(path, `${json}\n`);
+}
+
+// Returns undefined for a missing file. existsSync would also say no to a file that is there but busy.
+function readText(path) {
+  try {
+    return retryWhileBusy(() => readFileSync(path, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+
+    throw error;
+  }
+}
+
+function readJson(path, fallback) {
+  const text = readText(path);
+
+  if (text === undefined) return fallback;
+
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new Error(`${path} is not valid JSON: ${error.message}`);
+  }
+}
+
+// A session in a worktree of ~/.claude cannot write its handoff file, so long work would stop without a sign.
+function refuseClaudeDir(root) {
+  const claudeDir = join(homedir(), '.claude');
+  const hasClaudeDir = existsSync(claudeDir);
+
+  if (!hasClaudeDir) return;
+
+  const rootKey = toPathKey(realpathSync.native(root));
+  const claudeKey = toPathKey(realpathSync.native(claudeDir));
+
+  if (rootKey === claudeKey) throw new Error('the desk does not work on ~/.claude itself');
+}
+
+// In a submodule git names its folder in .git/modules as the main worktree, and in a bare repo the repo itself.
+function refuseNoCheckout(root) {
+  const isCheckout = existsSync(join(root, '.git'));
+
+  if (!isCheckout) throw new Error(`${root} has no .git entry: the desk does not work in a submodule or a bare repo`);
+}
+
+function runGit(args, cwd = process.cwd()) {
+  return spawnSync('git', args, { cwd, encoding: 'utf8' });
+}
+
+function findRoot() {
+  const result = runGit(['worktree', 'list', '--porcelain']);
+
+  if (result.error) throw new Error(`git did not start: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`not a git repo: ${process.cwd()} (${result.stderr.trim()})`);
+
+  const [firstLine] = result.stdout.split(/\r?\n/, 1);
+  const root = resolve(firstLine.slice('worktree '.length));
+
+  refuseClaudeDir(root);
+  refuseNoCheckout(root);
+
+  return root;
+}
+
+function readTarget(root) {
+  const result = runGit(['symbolic-ref', '--quiet', '--short', 'HEAD'], root);
+
+  if (result.status !== 0) throw new Error(`${root} is not on a branch`);
+
+  return result.stdout.trim();
+}
+
+function readHead(root) {
+  const result = runGit(['rev-parse', '--verify', 'HEAD'], root);
+
+  if (result.status !== 0) throw new Error(`${root} has no commit: ${result.stderr.trim()}`);
+
+  return result.stdout.trim();
+}
+
+function findBoardDir(root) {
+  const parent = resolve(process.env.DESK_HOME || join(homedir(), '.claude', 'local', 'desk'));
+  const hash = createHash('sha256').update(toPathKey(root)).digest('hex').slice(0, 8);
+
+  return join(parent, `${basename(root)}-${hash}`);
+}
+
+function openBoard(root) {
+  const dir = findBoardDir(root);
+  const rows = readJson(join(dir, 'board.json'), []);
+  const seen = readJson(join(dir, 'seen.json'), {});
+  const board = { root, dir, rows, seen };
+
+  return board;
+}
+
+function saveRows(board) {
+  writeJson(join(board.dir, 'board.json'), board.rows);
+}
+
+function saveRow(board, slug, changes) {
+  const row = board.rows.find((item) => item.slug === slug);
+
+  Object.assign(row, changes);
+  saveRows(board);
+}
+
+function toSeenEntry(state) {
+  const entry = { state, sha: null };
+
+  return entry;
+}
+
+// status and wait write this file without the lock, so only what changed is replaced, in a fresh read.
+function saveSeen(board, changes) {
+  const path = join(board.dir, 'seen.json');
+  const current = readJson(path, {});
+
+  board.seen = { ...current, ...changes };
+  writeJson(path, board.seen);
+}
+
+function isGone(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+
+  return false;
+}
+
+// Returns undefined once this process holds the lock, else the text of the lock: a process id, or nothing while its
+// holder is still writing it.
+function tryLock(path) {
+  try {
+    writeInFolder(path, String(process.pid), 'wx');
+
+    return undefined;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+
+  const holder = readText(path) ?? '';
+
+  if (holder === '') return holder;
+
+  const isStale = isGone(Number(holder));
+
+  if (!isStale) return holder;
+
+  const current = readText(path); // another command may have taken the stale lock over since the first read
+
+  if (current === holder) rmSync(path, { force: true });
+
+  return holder;
+}
+
+function takeLock(path) {
+  const end = Date.now() + Number(process.env.DESK_LOCK_TIMEOUT_MS || LOCK_TIMEOUT_MS);
+
+  for (;;) {
+    const holder = tryLock(path);
+
+    if (holder === undefined) return;
+
+    const now = Date.now();
+
+    if (now > end) {
+      const name = holder || 'unknown';
+
+      throw new Error(`process ${name} holds the board; if that is no desk command, delete ${path}`);
+    }
+
+    sleep(LOCK_POLL_MS);
+  }
+}
+
+// Taking the lock makes the board folder, so a command that was refused on a new board removes it again.
+function dropLock(path) {
+  const dir = dirname(path);
+
+  retryWhileBusy(() => rmSync(path, { force: true }));
+
+  try {
+    rmdirSync(dir);
+    rmdirSync(dirname(dir));
+  } catch {
+    // Not empty: the board is in use.
+  }
+}
+
+// Runs the action on a board that no other add, start or cancel can touch meanwhile.
+function withBoard(root, action) {
+  const lockPath = join(findBoardDir(root), 'lock');
+
+  takeLock(lockPath);
+
+  try {
+    const board = openBoard(root);
+
+    action(board);
+  } finally {
+    dropLock(lockPath);
+  }
+}
+
+function runClaude(args, cwd, timeout) {
+  const options = { cwd, timeout, encoding: 'utf8', maxBuffer: CLAUDE_MAX_BYTES };
+  const fake = process.env.DESK_CLAUDE;
+
+  if (fake) return spawnSync(process.execPath, [fake, ...args], options);
+
+  return spawnSync('claude', args, options);
+}
+
+function runShortClaude(args, cwd) {
+  const timeout = Number(process.env.DESK_LIST_TIMEOUT_MS || LIST_TIMEOUT_MS);
+
+  return runClaude(args, cwd, timeout);
+}
+
+function describeFailure({ stderr, stdout, error }) {
+  const output = stderr?.trim() || stdout?.trim() || error?.message || 'no output';
+  const [firstLine] = output.split(/\r?\n/, 1);
+
+  return firstLine;
+}
+
+function parseSessions(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+function listSessions() {
+  const result = runShortClaude(['agents', '--json', '--all'], process.cwd());
+
+  if (result.status !== 0) {
+    const reason = result.error?.message ?? result.stderr.trim();
+
+    throw new Error(`claude agents failed: ${reason}`);
+  }
+
+  const sessions = parseSessions(result.stdout);
+  const isList = Array.isArray(sessions);
+
+  if (!isList) throw new Error('claude agents printed no JSON array');
+
+  return new Map(sessions.map((session) => [session.id, session]));
+}
+
+function readSessions(rows) {
+  const hasStarted = rows.some((row) => row.stored === 'started');
+
+  if (!hasStarted) return new Map();
+
+  return listSessions();
+}
+
+function readReport(slug, board) {
+  const text = readText(join(board.dir, 'reports', `${slug}.md`));
+
+  if (text === undefined) return undefined;
+
+  return parseReport(text);
+}
+
+function checkCommit(report, baseSha) {
+  if (report?.kind !== 'done') return false;
+
+  const result = runGit(['show-ref', '--verify', '--hash', `refs/heads/${report.branch}`]);
+
+  if (result.status !== 0) return false;
+
+  const tip = result.stdout.trim();
+
+  return report.sha === tip && report.sha !== baseSha;
+}
+
+// A report can be older than the state: a session may crash after its question, or ask one after a failure.
+function findText(state, report, session) {
+  const kind = TEXT_KINDS.get(state);
+  const isReported = report !== undefined && report.kind === kind;
+
+  if (isReported) return report.text;
+
+  return session?.waitingFor ?? null;
+}
+
+function readRow(row, sessions, board) {
+  const { slug, stored, baseSha, sessionId8 } = row;
+  const session = sessions.get(sessionId8);
+  const report = readReport(slug, board);
+  const isCommitGood = checkCommit(report, baseSha);
+  const state = deriveState({ stored, session: session?.state, report, isCommitGood });
+  const hasCommit = COMMIT_STATES.includes(state);
+  const branch = hasCommit ? report.branch : null;
+  const sha = hasCommit ? report.sha : null;
+  const text = findText(state, report, session);
+  const reading = { slug, state, branch, sha, text };
+
+  return reading;
+}
+
+// Without a session list no state is known, so there is no reading.
+function readRows(rows, sessions, board) {
+  if (!sessions) return [];
+
+  return rows.map((row) => readRow(row, sessions, board));
+}
+
+function formatRequest(slug, text, dir) {
+  const boardPath = toSlashes(dir);
+
+  return `# Request ${slug}
+
+${text}
+
+---
+
+Base: set by desk start
+This is the base commit for every review diff.
+
+Stop after: REVIEW. Never run skill:finishing-a-development-branch, also when another skill says to.
+
+Git rule: commit on this branch. Never push, open a PR or merge, also when the background-session instructions say to.
+
+Question rule: every question waits for the user. Never label an option \`(Recommended)\`. Before you end a turn that waits for the user without AskUserQuestion, write a \`blocked\` report. After the answer, delete that report before you go on.
+
+Report: as your last action, write \`${boardPath}/reports/${slug}.md\`. Its first line is exactly one of:
+- \`done <branch>@<40 hex characters>\`
+- \`blocked <the question, on one line>\`
+- \`failed <the reason, on one line>\`
+Below it goes a summary for the user, at most 15 lines. After the report the work is over until the user writes. A keepalive ping or a handoff starts no new work, and a handoff's \`## Next step\` then reads \`None: wait for the user.\`
+
+Handoffs: copy everything from "Stop after" down into every handoff. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
+
+## Standing grants
+No autonomy: every question waits for the user. Commits on this session's own branch are allowed; the user on 2026-12-23: "commit on their own branch. Push, PR and merge still need your yes each time."
+`;
+}
+
+function refuseSlug(command, positionals) {
+  if (positionals.length > 0) throw new UsageError(`${command} takes no slug`);
+}
+
+function parseAdd(args) {
+  const { positionals, values } = parseCommand(args, ADD_OPTIONS);
+  const { mode: modes = [], after: lists = [] } = values;
+  const [slug = '', ...otherSlugs] = positionals;
+  const [mode, ...otherModes] = modes;
+  const isSlug = SLUG.test(slug);
+  const isMode = MODES.includes(mode);
+  const isUsable = isSlug && isMode && otherSlugs.length === 0 && otherModes.length === 0;
+
+  if (!isUsable) throw new UsageError('add needs one valid slug and a mode');
+
+  const after = lists.flatMap((list) => list.split(','));
+  const request = { slug, mode, after };
+
+  return request;
+}
+
+function addRow(board, { slug, mode, after }, text) {
+  const slugs = board.rows.map((row) => row.slug);
+  const unknown = after.filter((name) => !slugs.includes(name));
+  const isUsed = slugs.includes(slug);
+
+  if (isUsed) throw new Error(`${slug} is already on the board`);
+  if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
+
+  const addedAt = new Date().toISOString();
+  const row = { slug, mode, after, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null };
+
+  replaceFile(join(board.dir, 'requests', `${slug}.md`), formatRequest(slug, text, board.dir));
+  board.rows.push(row);
+  saveRows(board);
+  saveSeen(board, { [slug]: toSeenEntry('queued') });
+}
+
+function add(args) {
+  const request = parseAdd(args);
+  const root = findRoot();
+  const text = readFileSync(0, 'utf8'); // before the lock, because stdin may stay open for long
+  const isEmpty = text.trim() === '';
+
+  if (isEmpty) throw new Error('empty request: the text comes on stdin');
+
+  withBoard(root, (board) => addRow(board, request, text));
+}
+
+function joinColumns(columns, separator) {
+  const line = columns.filter(Boolean).join(separator);
+
+  return line.replace(/\s*[\r\n]+\s*/g, ' ');
+}
+
+function formatRow(row, reading) {
+  const { state, branch, sha, text } = reading;
+  const hasAfter = state === 'queued' && row.after.length > 0;
+  const columns = [
+    row.slug,
+    state,
+    row.mode,
+    hasAfter && `after ${row.after.join(',')}`,
+    row.sessionId8 && `[${row.sessionId8}]`,
+    state === 'ready' && `${branch}@${sha}`,
+    TEXT_KINDS.has(state) && text,
+    row.note && `note: ${row.note}`,
+  ];
+
+  return joinColumns(columns, '  ');
+}
+
+function formatCounts(states) {
+  const counts = COUNT_ORDER.map((name) => [states.filter((state) => state === name).length, name]);
+  const shown = counts.filter(([count]) => count > 0);
+
+  return shown.map(([count, name]) => `${count} ${name}`).join(', ');
+}
+
+function toSeen(readings) {
+  return Object.fromEntries(readings.map(({ slug, state, sha }) => [slug, { state, sha }]));
+}
+
+function status(args) {
+  const { positionals, values } = parseCommand(args, STATUS_OPTIONS);
+
+  refuseSlug('status', positionals);
+
+  const board = openBoard(findRoot());
+  const rows = board.rows.filter((row) => values.all || row.stored !== 'cancelled');
+
+  if (rows.length === 0) {
+    process.stdout.write('board empty\n');
+
+    return;
+  }
+
+  const sessions = readSessions(rows);
+  const readings = readRows(rows, sessions, board);
+  const lines = rows.map((row, index) => formatRow(row, readings[index]));
+  const counts = formatCounts(readings.map(({ state }) => state));
+
+  process.stdout.write(`${lines.join('\n')}\n${counts}\n`);
+  saveSeen(board, toSeen(readings));
+}
+
+// Returns why the row cannot start now, undefined when it can.
+function findObstacle({ slug, after }, states, board) {
+  const cancelled = board.rows.filter((row) => row.stored === 'cancelled').map((row) => row.slug);
+  const pending = after.filter((name) => !cancelled.includes(name));
+
+  if (pending.length > 0) return `waits for ${pending.join(',')}`;
+
+  const { busy, open } = countSlots(states);
+  const hasSlot = busy < MAX_BUSY && open < MAX_OPEN;
+
+  if (!hasSlot) return 'no free slot';
+
+  const folder = `.claude/worktrees/desk-${slug}`;
+  const isTaken = existsSync(join(board.root, folder));
+
+  if (!isTaken) return undefined;
+
+  return `folder ${folder} exists; cancel it and add it again under a new slug`;
+}
+
+// The request text above may hold a `Base: ` line of the user's own, so only the last one is replaced.
+function writeBase(requestPath, baseSha) {
+  const lines = readFileSync(requestPath, 'utf8').split('\n');
+  const index = lines.findLastIndex((line) => line.startsWith('Base: '));
+
+  if (index === -1) throw new Error(`${requestPath} has no Base line`);
+
+  lines[index] = `Base: ${baseSha}`;
+  replaceFile(requestPath, lines.join('\n'));
+}
+
+function readSessionId({ status, stdout }) {
+  if (status !== 0) return undefined;
+
+  const match = LAUNCHED_ID.exec(stdout);
+
+  return match?.[1];
+}
+
+function launchRow({ slug, mode }, target, board) {
+  const name = `desk-${slug}`;
+  const requestPath = join(board.dir, 'requests', `${slug}.md`);
+  const baseSha = readHead(board.root);
+  const flow = mode === 'auto' ? '/flow --auto' : '/flow';
+  const prompt = `${flow} Read ${toSlashes(requestPath)} and carry it out.`;
+  const settings = JSON.stringify(SETTINGS);
+  const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
+
+  writeBase(requestPath, baseSha);
+
+  const result = runClaude(args, board.root, LAUNCH_TIMEOUT_MS);
+  const sessionId8 = readSessionId(result);
+
+  if (!sessionId8) {
+    const note = describeFailure(result);
+
+    saveRow(board, slug, { note });
+
+    throw new Error(`${slug} did not start: ${note}`);
+  }
+
+  saveRow(board, slug, { stored: 'started', target, baseSha, sessionId8, note: null });
+  saveSeen(board, { [slug]: toSeenEntry('working') });
+
+  return sessionId8;
+}
+
+function startQueued(board) {
+  const target = readTarget(board.root);
+  const queued = board.rows.filter((row) => row.stored === 'queued');
+
+  if (queued.length === 0) {
+    process.stdout.write('nothing queued\n');
+
+    return;
+  }
+
+  const startedRows = board.rows.filter((row) => row.stored === 'started');
+  const sessions = readSessions(startedRows);
+  const states = readRows(startedRows, sessions, board).map(({ state }) => state);
+
+  for (const row of queued) {
+    const obstacle = findObstacle(row, states, board);
+
+    if (obstacle) {
+      process.stdout.write(`${row.slug}: ${obstacle}\n`);
+      continue;
+    }
+
+    const sessionId8 = launchRow(row, target, board);
+
+    states.push('working');
+    process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
+  }
+}
+
+function start(args) {
+  const { positionals } = parseCommand(args, {});
+
+  refuseSlug('start', positionals);
+  withBoard(findRoot(), startQueued);
+}
+
+function stopSession(sessionId8, root) {
+  const result = runShortClaude(['stop', sessionId8], root);
+
+  if (result.status === 0) return;
+
+  const session = listSessions().get(sessionId8);
+  const isLive = LIVE_SESSIONS.includes(session?.state);
+
+  if (isLive) throw new Error(`session ${sessionId8} is still ${session.state}: ${describeFailure(result)}`);
+}
+
+function cancelRow(board, slug) {
+  const row = board.rows.find((item) => item.slug === slug);
+
+  if (!row) throw new Error(`unknown request: ${slug}`);
+  if (row.stored === 'cancelled') throw new Error(`${slug} is already cancelled`);
+
+  const isStarted = row.stored === 'started';
+
+  if (isStarted) stopSession(row.sessionId8, board.root);
+
+  saveRow(board, slug, { stored: 'cancelled' });
+  saveSeen(board, { [slug]: toSeenEntry('cancelled') });
+
+  if (isStarted) {
+    const folder = `${toSlashes(board.root)}/.claude/worktrees/desk-${slug}`;
+
+    process.stdout.write(`kept: ${folder} on branch worktree-desk-${slug}\n`);
+  }
+}
+
+function cancel(args) {
+  const { positionals } = parseCommand(args, {});
+  const [slug, ...rest] = positionals;
+  const isUsable = slug !== undefined && rest.length === 0;
+
+  if (!isUsable) throw new UsageError('cancel needs one slug');
+
+  withBoard(findRoot(), (board) => cancelRow(board, slug));
+}
+
+function findSeen(slug, { seen }) {
+  const isSeen = Object.hasOwn(seen, slug);
+
+  if (!isSeen) return toSeenEntry('new');
+
+  return seen[slug];
+}
+
+function isChanged({ slug, state, sha }, board, lastStates) {
+  const seen = findSeen(slug, board);
+  const isSame = seen.state === state && seen.sha === sha;
+
+  if (isSame) return false;
+
+  return !BRIEF_STATES.includes(state) || lastStates.get(slug) === state;
+}
+
+function formatChange({ slug, state, branch, sha, text }, board) {
+  const seen = findSeen(slug, board);
+  const columns = [
+    `${slug}: ${seen.state} -> ${state}`,
+    state === 'ready' && `${branch}@${sha}`,
+    TEXT_KINDS.has(state) && text,
+  ];
+
+  return joinColumns(columns, ' ');
+}
+
+function trySessions(rows) {
+  const result = {};
+
+  try {
+    result.sessions = readSessions(rows);
+  } catch (error) {
+    result.error = error;
+  }
+
+  return result;
+}
+
+// Returns the lines to print once something changed or a newer wait took over.
+async function waitForChange(root, waiterPath, token) {
+  const pollMs = Number(process.env.DESK_POLL_MS || POLL_MS);
+  const isReplaced = () => readText(waiterPath) !== token;
+  let lastStates = new Map();
+  let failures = 0;
+
+  while (!isReplaced()) {
+    const board = openBoard(root);
+    const rows = board.rows.filter((row) => row.stored !== 'cancelled');
+    const { sessions, error } = trySessions(rows);
+
+    failures += 1;
+
+    if (!error) failures = 0;
+    if (failures === MAX_LIST_FAILURES) throw error;
+
+    const readings = readRows(rows, sessions, board);
+    const changed = readings.filter((reading) => isChanged(reading, board, lastStates));
+
+    if (changed.length > 0) {
+      const isOutdated = isReplaced(); // asked again, now that the states are read
+
+      if (isOutdated) break;
+
+      const lines = changed.map((reading) => formatChange(reading, board)); // before saveSeen replaces the old states
+
+      saveSeen(board, toSeen(changed));
+
+      return lines;
+    }
+
+    // Empty after a failed session list, so that round confirms no state for the next one.
+    lastStates = new Map(readings.map(({ slug, state }) => [slug, state]));
+    await delay(pollMs);
+  }
+
+  return ['replaced'];
+}
+
+async function wait(args) {
+  const { positionals } = parseCommand(args, {});
+
+  refuseSlug('wait', positionals);
+
+  const root = findRoot();
+  const { dir } = openBoard(root);
+  const waiterPath = join(dir, 'waiter');
+  const token = randomUUID();
+
+  replaceFile(waiterPath, token);
+
+  const lines = await waitForChange(root, waiterPath, token);
+
+  process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+const COMMANDS = new Map([['add', add], ['status', status], ['start', start], ['cancel', cancel], ['wait', wait]]);
+
+async function main([name, ...args]) {
+  const command = COMMANDS.get(name);
+
+  if (!name) throw new UsageError('no command');
+  if (!command) throw new UsageError(`unknown command: ${name}`);
+
+  await command(args);
+}
+
+function reportError(error) {
+  const isUsage = error instanceof UsageError;
+
+  process.stderr.write(`desk: ${error.message}\n`);
+
+  if (isUsage) process.stderr.write(`${USAGE}\n`);
+
+  process.exitCode = isUsage ? 2 : 1;
+}
+
+main(process.argv.slice(2)).catch(reportError);
