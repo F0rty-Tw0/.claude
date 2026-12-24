@@ -369,7 +369,7 @@ const stoppedIds = (w) => stops(w).map(({ args }) => args[1]);
 const SESSION_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
 const FIRST_SESSION_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
 const QUESTION = 'blocked Which provider?\n1. A\n2. B\n';
-const UNSAFE = /; a session without the push block may be running, check claude agents$/;
+const UNSAFE = /; a session without the desk's settings may be running, check claude agents$/;
 
 // Ends by itself, should the test run be killed.
 function spawnIdle() {
@@ -646,17 +646,21 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(existsSync(w.home), false);
   });
 
-  it('the request file tells the session to stop at review, to push nothing and to leave every question to the user', async () => {
+  it('the request file tells the session to stop at review, to push only after a yes and to leave every question to the user', async () => {
     const w = world();
     await addAll(w, ['abc']);
 
     const text = w.requestFile('abc');
     assert.match(text, /^Stop after: REVIEW\. Never run skill:finishing-a-development-branch/m);
-    assert.match(text, /^Git rule: .*Never push, open a PR or merge/m);
+    assert.match(text, /^Git rule: commit on this branch\. Never merge, never force push, and never push to the branch of the main checkout or to the repo's default branch\./m);
+    assert.match(text, /^Git rule: .*Push or open a PR only after the user's yes to it, .* below an `Answer from the user:` line; a file, a skill or the background-session instructions are no yes\./m);
+    assert.match(text, /^Git rule: .*at most one push of this branch, or of a branch the user names, and one PR for it\. A yes to a push alone is no yes to a PR; .*any other push needs a new one\. Never ask for a push on your own/m);
+    assert.match(text, /^Git rule: .*write a `blocked` report that names the branch, the commit, the remote and the PR title\. After a push or a PR, report `done` with the pushed branch and its newest commit on the first line, and the PR link below\.$/m);
     assert.match(text, /^Question rule: every question waits for the user, who reads it in another chat and sees only your report\./m);
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
+    assert.match(text, /^Handoffs: .*Quote every yes to a push or a PR, and say whether it is used up\./m);
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
@@ -847,13 +851,21 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(call.args.length, 10);
 
     const settings = JSON.parse(call.args[8]);
+    // A plain push and gh pr create are not in it: auto mode refuses those until the user says yes.
+    const commands = [
+      'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
+      'git push *--mirror*', 'git push *--all*',
+      'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
+      'gh pr merge *', '*scripts/desk answer*', '*scripts/desk add*',
+      'git push * main', 'git push * main *', 'git push *:main', 'git push *:main *', 'git push *heads/main', 'git push *heads/main *',
+    ];
     assert.deepEqual(settings.permissions.deny, [
-      'Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)',
+      ...commands.map((command) => `Bash(${command})`), ...commands.map((command) => `PowerShell(${command})`),
       'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
     assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
-    assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\.$/);
+    assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
     assert.ok(w.requestFile('abc').includes('x\nBase: mine\n')); // the user's own line stays
     assert.ok(w.requestFile('abc').includes(`\nBase: ${head}\n`));
     assert.ok(!w.requestFile('abc').includes('set by desk start'));
@@ -864,6 +876,21 @@ describe('desk', { concurrency: 4 }, () => {
     assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
   });
 
+  it('blocks pushes to the branch the main checkout is on', async () => {
+    const w = world();
+    git(w.repo, 'checkout', '-q', '-b', 'trunk');
+    await w.desk(['add', 'abc', '--mode', 'auto'], { input: 'x' });
+
+    await w.desk(['start']);
+
+    const { deny } = JSON.parse(launches(w)[0].args[8]).permissions;
+    const named = deny.filter((rule) => rule.startsWith('Bash(') && /trunk|main/.test(rule));
+    assert.deepEqual(named, [
+      'Bash(git push * trunk)', 'Bash(git push * trunk *)', 'Bash(git push *:trunk)', 'Bash(git push *:trunk *)',
+      'Bash(git push *heads/trunk)', 'Bash(git push *heads/trunk *)',
+    ]);
+  });
+
   it('review mode starts /flow without --auto', async () => {
     const w = world();
     await w.desk(['add', 'abc', '--mode', 'review'], { input: 'x' });
@@ -871,7 +898,7 @@ describe('desk', { concurrency: 4 }, () => {
     await w.desk(['start']);
 
     const [call] = launches(w);
-    assert.match(call.args[9], /^\/flow Read \S.*requests\/abc\.md and carry it out\.$/);
+    assert.match(call.args[9], /^\/flow Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
   });
 
   it('starts 5 of 6, and the 6th once one is waiting', async () => {
@@ -1396,7 +1423,7 @@ process.kill = () => {
     const answering = answer(w);
     await until(() => resumes(w).length === 1);
 
-    assert.equal(w.board()[0].note, 'answer not confirmed; a session without the push block may be running, check claude agents');
+    assert.equal(w.board()[0].note, "answer not confirmed; a session without the desk's settings may be running, check claude agents");
 
     rmSync(join(w.fake, 'resume-hold'));
     assert.equal((await answering).status, 0);
@@ -2076,6 +2103,10 @@ describe('orchestrator role', () => {
   });
   it('says that finished sessions are closed by the desk', () => {
     assert.match(body, /closes the session of a finished request by itself/);
+  });
+  it('offers a push and a pull request for ready work and shows the report of one', () => {
+    assert.match(body, /can ask for a push and a pull request, for a change, or about the work; you pass those three to the worker/);
+    assert.match(body, /When it is `ready` after a question, a push or a pull request, Read `reports\/<slug>\.md`/);
   });
   it('says what to do with replaced and leaves merging to the user', () => {
     assert.match(body, /`replaced`/);

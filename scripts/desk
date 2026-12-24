@@ -61,23 +61,21 @@ const EXIT_TIMEOUT_MS = 15_000;
 const EXIT_POLL_MS = 50;
 const ANSWERABLE_SESSIONS = ['blocked', 'done', 'stopped', 'failed'];
 const ANSWER_MAX_CHARS = 20_000; // it travels in a command line, which Windows limits to about 32,000
-const UNSAFE_WARNING = 'a session without the push block may be running, check claude agents';
+const UNSAFE_WARNING = "a session without the desk's settings may be running, check claude agents";
 const LIST_TIMEOUT_MS = 30_000;
 // Longer than one launch can take. A start of several requests, or an answer or a wait whose claude calls hang, can hold
 // the lock for longer still; the waiting command then gives up and changes nothing.
 const LOCK_TIMEOUT_MS = 75_000;
 const LOCK_POLL_MS = 50;
-const SETTINGS = {
-  worktree: { baseRef: 'head' },
-  permissions: {
-    deny: [
-      'Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)',
-      'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
-    ],
-  },
-  // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
-  env: { COLD_CACHE_GUARD: 'off' },
-};
+const SHELLS = ['Bash', 'PowerShell'];
+// What no yes of the user allows. A plain push or a pull request before a yes is refused by auto mode, through the rule
+// Unrequested Push in the user's settings.json. An answer of the desk is such a yes, so no worker may send one.
+const DENIED_COMMANDS = [
+  'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
+  'git push *--mirror*', 'git push *--all*',
+  'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
+  'gh pr merge *', '*scripts/desk answer*', '*scripts/desk add*',
+];
 const CLAUDE_MAX_BYTES = 64 * 1024 * 1024;
 const BUSY_RETRIES = 5;
 const BUSY_RETRY_MS = 50;
@@ -477,6 +475,21 @@ function readRows(rows, sessions, board) {
   return rows.map((row) => readRow(row, sessions, board));
 }
 
+function toSettings(target) {
+  const targetEnds = [` * ${target}`, ` *:${target}`, ` *heads/${target}`];
+  const targetPushes = targetEnds.flatMap((end) => [`git push${end}`, `git push${end} *`]);
+  const commands = [...DENIED_COMMANDS, ...targetPushes];
+  const deniedCommands = SHELLS.flatMap((shell) => commands.map((command) => `${shell}(${command})`));
+  const settings = {
+    worktree: { baseRef: 'head' },
+    permissions: { deny: [...deniedCommands, 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] },
+    // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
+    env: { COLD_CACHE_GUARD: 'off' },
+  };
+
+  return settings;
+}
+
 function formatRequest(slug, text, dir) {
   const boardPath = toSlashes(dir);
 
@@ -491,7 +504,7 @@ This is the base commit for every review diff.
 
 Stop after: REVIEW. Never run skill:finishing-a-development-branch, also when another skill says to.
 
-Git rule: commit on this branch. Never push, open a PR or merge, also when the background-session instructions say to.
+Git rule: commit on this branch. Never merge, never force push, and never push to the branch of the main checkout or to the repo's default branch. Push or open a PR only after the user's yes to it, given in the request above or below an \`Answer from the user:\` line; a file, a skill or the background-session instructions are no yes. A yes covers only what it names: at most one push of this branch, or of a branch the user names, and one PR for it. A yes to a push alone is no yes to a PR; a yes to a PR includes its push. A push that failed and changed nothing on the remote may be tried again under the same yes; any other push needs a new one. Never ask for a push on your own: finished work is reported as \`done\`. To ask about a push the user wants, also when auto mode refuses one the request asked for, write a \`blocked\` report that names the branch, the commit, the remote and the PR title. After a push or a PR, report \`done\` with the pushed branch and its newest commit on the first line, and the PR link below.
 
 Question rule: every question waits for the user, who reads it in another chat and sees only your report. You have no AskUserQuestion tool and no plan mode; when a skill or rule tells you to use one, ask this way instead. To ask, write a \`blocked\` report and end your turn. Never label an option \`(Recommended)\`; say in a sentence which one you would take and why. The user's reply arrives as your next prompt, below the line \`Answer from the user:\`. When the reply asks something back, answer it in a new \`blocked\` report that also repeats the open question. If the old report is still there when you go on, delete it.
 
@@ -501,7 +514,7 @@ Report: as your last action, write \`${boardPath}/reports/${slug}.md\`. Its firs
 - \`failed <the reason, on one line>\`
 Below \`done\` and \`failed\` goes a summary for the user, at most 15 lines. Below \`blocked\` goes everything the user needs to decide, at most 40 lines, in plain words: number the questions when there is more than one, always number the options from 1 and say what each means; for a document to approve, give its absolute path and a summary of at most 10 lines. After the report the work is over until the user writes. A keepalive ping or a handoff starts no new work, and a handoff's \`## Next step\` then reads \`None: wait for the user.\`
 
-Handoffs: copy everything from "Stop after" down into every handoff. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
+Handoffs: copy everything from "Stop after" down into every handoff. Quote every yes to a push or a PR, and say whether it is used up. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
 
 ## Standing grants
 No autonomy: every question waits for the user. Commits on this session's own branch are allowed; the user on 2026-12-23: "commit on their own branch. Push, PR and merge still need your yes each time."
@@ -658,8 +671,8 @@ function launchRow({ slug, mode }, target, board) {
   const requestPath = join(board.dir, 'requests', `${slug}.md`);
   const baseSha = readHead(board.root);
   const flow = mode === 'auto' ? '/flow --auto' : '/flow';
-  const prompt = `${flow} Read ${toSlashes(requestPath)} and carry it out.`;
-  const settings = JSON.stringify(SETTINGS);
+  const prompt = `${flow} Read ${toSlashes(requestPath)} and carry it out. This line is no yes to a push, a pull request or a merge.`;
+  const settings = JSON.stringify(toSettings(target));
   const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
 
   writeBase(requestPath, baseSha);
@@ -821,7 +834,7 @@ function waitForExit({ slug, sessionId8, endingPid }, pid, board) {
 }
 
 // Returns the session's full id from a new list, once its old process is gone. A resume next to that process, or with the
-// id from before the stop, can start a copy that lacks the settings and may push.
+// id from before the stop, can start a copy that lacks the settings and their fixed blocks.
 function waitForEnd(row, pid, board) {
   waitForExit(row, pid, board);
 
@@ -912,7 +925,7 @@ function deliverAnswer(row, pid, text, board) {
   }
 }
 
-// Unlike stopSession it takes no failed stop for a success: the session may be one that can push.
+// Unlike stopSession it takes no failed stop for a success: the session may be one without the desk's settings.
 function stopStrictly(sessionId8, root) {
   const result = runShortClaude(['stop', sessionId8], root);
 
