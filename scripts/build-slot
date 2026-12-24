@@ -121,9 +121,10 @@ while :; do
   busy=$(busy_count)
   avail=$(avail_gb)
   if admissible && take_slot; then break; fi
-  shown_avail=na
-  [ "$avail" = na ] || shown_avail="${avail}G"
-  [ -n "$said" ] || { echo "build-slot: queued (busy $busy/$slots, avail $shown_avail < ${floor}G)" >&2; said=1; }
+  if [ "$busy" -ge "$slots" ]; then why="busy $busy/$slots"
+  elif [ "$avail" != na ] && [ "$avail" -lt "$floor" ]; then why="avail ${avail}G < ${floor}G"
+  else why="start gap or slot lock, busy $busy/$slots"; fi
+  [ -n "$said" ] || { echo "build-slot: queued ($why)" >&2; said=1; }
   in_background sleep 1
 done
 

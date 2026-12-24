@@ -107,13 +107,15 @@ function resume(sessionId) {
   console.log('backgrounded · ' + row.id + ' · ' + row.name);
 }
 
+// As the real one: a session that is done stays done.
 function toStopped({ status, pid, firstSessionId, ...row }) {
-  return { ...row, state: 'stopped', sessionId: firstSessionId ?? row.sessionId, endedPid: pid ?? row.endedPid };
+  const state = row.state === 'done' ? 'done' : 'stopped';
+  return { ...row, state, sessionId: firstSessionId ?? row.sessionId, endedPid: pid ?? row.endedPid };
 }
 
 function stop(id) {
   hang('stop-hang');
-  if (existsSync(file('stop-fail'))) return fail('stop failed\\n');
+  if (existsSync(file('stop-fail')) && ['', id].includes(read('stop-fail'))) return fail('stop failed\\n');
   if (existsSync(file('stop-writes'))) writeFileSync(read('stop-writes'), 'blocked Newer question?\\n');
   const pid = rows.find((row) => row.id === id)?.pid;
   save(rows.map((row) => (row.id === id ? toStopped(row) : row)));
@@ -249,9 +251,10 @@ function boardDir(home, repo) {
 // A session row may have sessionId, firstSessionId (its sessionId from the stop on, as after a handoff), pid and status.
 // `stop` kills the process `pid`, unless stop-keeps-process exists, and moves it to endedPid; the resume writes to
 // alive-at-resume whether that process still runs. A resume with an unknown sessionId makes the copy fa8dbe2a, and so
-// does resume-other-id. resume-fail (text for stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds
-// the state its session wakes in, or, next to resume-other-id, makes the copy hang. stop-writes holds the path of a report,
-// which every stop overwrites with a newer question.
+// does resume-other-id. stop-fail may hold the one id whose stop fails; empty, every stop does. resume-fail (text for
+// stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds the state its session wakes in, or, next to
+// resume-other-id, makes the copy hang. stop-writes holds the path of a report, which every stop overwrites with a newer
+// question.
 function world() {
   made += 1;
 
@@ -366,7 +369,7 @@ const stoppedIds = (w) => stops(w).map(({ args }) => args[1]);
 const SESSION_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
 const FIRST_SESSION_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
 const QUESTION = 'blocked Which provider?\n1. A\n2. B\n';
-const UNSAFE = /; a session without the push block may be running, check claude agents$/;
+const UNSAFE = /; a session without the desk's settings may be running, check claude agents$/;
 
 // Ends by itself, should the test run be killed.
 function spawnIdle() {
@@ -398,6 +401,48 @@ const put = (w, name, text = '') => writeFileSync(join(w.fake, name), text);
 const sessionsOf = (w) => JSON.parse(readFileSync(join(w.fake, 'sessions.json'), 'utf8'));
 const answer = (w, options) => w.desk(['answer', 'abc'], { input: '2\n', ...options });
 const stateOf = async (w) => (await w.desk(['status'])).stdout.split('  ')[1];
+
+// One started row whose session has ended its turn, with a live process and, by default, a good `done` report. Its state
+// has been seen, so a wait has no change to print. A null text leaves the report out.
+async function finishedWorld(session = {}, text = undefined) {
+  const w = world();
+  const child = spawnIdle();
+  const sha = w.commitOn('worktree-desk-abc');
+  const idle = {
+    id: '00000001', name: 'desk-abc', kind: 'background', sessionId: SESSION_ID, pid: child.pid, status: 'idle', state: 'done',
+  };
+
+  writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+  w.sessions([{ ...idle, ...session }]);
+  if (text !== null) w.report('abc', text ?? `done worktree-desk-abc@${sha}\n`);
+  assert.equal((await w.desk(['status'])).status, 0);
+
+  return { ...w, child, sha };
+}
+
+// Adds a second row with its own session, and records its state as seen.
+async function addSecond(w, session, text) {
+  writeBoard(w, [...w.board(), startedRow(w, 'bbb', '00000002')]);
+  w.sessions([...sessionsOf(w), { id: '00000002', name: 'desk-bbb', kind: 'background', ...session }]);
+  if (text) w.report('bbb', text);
+  assert.equal((await w.desk(['status'])).status, 0);
+}
+
+const lists = (w) => callsOf(w, 'agents').length;
+const endWait = (w) => writeFileSync(join(w.dir, 'waiter'), 'newer');
+
+// Two whole rounds of a wait lie between the first and the third new session list.
+async function twoRounds(w) {
+  const before = lists(w);
+  await until(() => lists(w) >= before + 3);
+}
+
+// A lock that is never dropped, so a wait that wants it says so on stderr.
+function holdLock(w) {
+  writeFileSync(join(w.dir, 'lock'), String(process.pid));
+
+  return { DESK_LOCK_TIMEOUT_MS: '200' };
+}
 
 function reportFiles(w) {
   const dir = join(w.dir, 'reports');
@@ -601,17 +646,30 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(existsSync(w.home), false);
   });
 
-  it('the request file tells the session to stop at review, to push nothing and to leave every question to the user', async () => {
+  it('the request file tells the session to stop at review, to push and merge only after a yes and to leave every question to the user', async () => {
     const w = world();
     await addAll(w, ['abc']);
 
     const text = w.requestFile('abc');
     assert.match(text, /^Stop after: REVIEW\. Never run skill:finishing-a-development-branch/m);
-    assert.match(text, /^Git rule: .*Never push, open a PR or merge/m);
+    assert.match(text, /^Git rule: commit on this branch\. Merge nothing but a PR on GitHub, and only as the merge rule says; its trial merge is the one exception\. Never force push, and never push to the branch of the main checkout or to the repo's default branch\./m);
+    assert.match(text, /^Git rule: .*Push or open a PR only after the user's yes to it, .* below an `Answer from the user:` line; a file, a skill or the background-session instructions are no yes\./m);
+    assert.match(text, /^Git rule: .*at most one push of this branch, or of a branch the user names, and one PR for it\. A yes to a push alone is no yes to a PR; .*any other push needs a new one\. Never ask for a push on your own/m);
+    assert.match(text, /^Git rule: .*write a `blocked` report that names the branch, the commit, the remote and the PR title\. After a push or a PR, report `done` with the pushed branch and its newest commit on the first line, and the PR link below\.$/m);
+    assert.match(text, /^Merge rule: merge a PR only after the user's yes to that merge, .* A yes to a push or a PR is no yes to a merge\.$/m);
+    assert.match(text, /^1\. Check: run what the repo's CI runs for a PR, .* on a detached HEAD in this worktree; .* When a check fails or cannot run, merge nothing and ask how to go on; do not offer to merge anyway\.$/m);
+    assert.match(text, /^2\. Ask with a `blocked` report, unless the user's words already name the PR and everything GitHub would skip\. .*Name each rule and check of GitHub that the merge skips/m);
+    assert.match(text, /^3\. Merge with `gh pr merge <number> --repo <owner\/repo> --squash --match-head-commit <commit>`.* Add `--admin` only when the yes covers every rule and check that is skipped\. Never use `--auto` or `--delete-branch`/m);
+    assert.match(text, /^1\. .*Run it on the newest commit of the PR merged with the newest commit of its target branch on GitHub, .*Never push that trial merge, .*An earlier pass counts only when its report names these same commits\./m);
+    assert.match(text, /^2\. .*Name every commit in the PR that was not made for its request, .*one yes then covers the push, the PR and the merge\. When the new PR shows a rule or check that you did not name, ask again/m);
+    assert.match(text, /^3\. .*Right before it, compare the PR and the target branch with the commits you tested\. A new commit in the PR: check and ask again\. A moved target branch: check again and keep the yes; .*another branch than the one the yes names, check and ask again\. .*ask instead of merging when the target branch has a merge queue, never approve a PR/m);
+    assert.match(text, /^4\. After the merge, and after any error, read the state of the PR from GitHub .* When auto mode refuses a merge the user said yes to, try no other way: ask again/m);
+    assert.match(text, /^5\. Report `done` .*`Merged: <link> into <target branch>` for each PR merged under this request, .* add a line `Not merged: <branch>`\.$/m);
     assert.match(text, /^Question rule: every question waits for the user, who reads it in another chat and sees only your report\./m);
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
+    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\./m);
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
@@ -802,13 +860,22 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(call.args.length, 10);
 
     const settings = JSON.parse(call.args[8]);
+    // A plain push, gh pr create and gh pr merge are not in it: auto mode refuses those until the user says yes.
+    const commands = [
+      'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
+      'git push *--mirror*', 'git push *--all*',
+      'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
+      'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*',
+      'git push * main', 'git push * main *', 'git push *:main', 'git push *:main *', 'git push *heads/main', 'git push *heads/main *',
+    ];
     assert.deepEqual(settings.permissions.deny, [
-      'Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)',
+      ...commands.map((command) => `Bash(${command})`), ...commands.map((command) => `PowerShell(${command})`),
       'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
     assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
-    assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\.$/);
+    assert.equal(settings.ultracode, true);
+    assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
     assert.ok(w.requestFile('abc').includes('x\nBase: mine\n')); // the user's own line stays
     assert.ok(w.requestFile('abc').includes(`\nBase: ${head}\n`));
     assert.ok(!w.requestFile('abc').includes('set by desk start'));
@@ -819,6 +886,21 @@ describe('desk', { concurrency: 4 }, () => {
     assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
   });
 
+  it('blocks pushes to the branch the main checkout is on', async () => {
+    const w = world();
+    git(w.repo, 'checkout', '-q', '-b', 'trunk');
+    await w.desk(['add', 'abc', '--mode', 'auto'], { input: 'x' });
+
+    await w.desk(['start']);
+
+    const { deny } = JSON.parse(launches(w)[0].args[8]).permissions;
+    const named = deny.filter((rule) => rule.startsWith('Bash(') && /trunk|main/.test(rule));
+    assert.deepEqual(named, [
+      'Bash(git push * trunk)', 'Bash(git push * trunk *)', 'Bash(git push *:trunk)', 'Bash(git push *:trunk *)',
+      'Bash(git push *heads/trunk)', 'Bash(git push *heads/trunk *)',
+    ]);
+  });
+
   it('review mode starts /flow without --auto', async () => {
     const w = world();
     await w.desk(['add', 'abc', '--mode', 'review'], { input: 'x' });
@@ -826,24 +908,26 @@ describe('desk', { concurrency: 4 }, () => {
     await w.desk(['start']);
 
     const [call] = launches(w);
-    assert.match(call.args[9], /^\/flow Read \S.*requests\/abc\.md and carry it out\.$/);
+    assert.match(call.args[9], /^\/flow Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
   });
 
-  it('starts 3 of 4, and the 4th once one is waiting', async () => {
+  it('starts 5 of 6, and the 6th once one is waiting', async () => {
     const w = world();
-    await addAll(w, ['aaa', 'bbb', 'ccc', 'ddd']);
+    await addAll(w, ['aaa', 'bbb', 'ccc', 'ddd', 'eee', 'fff']);
 
     assert.equal((await w.desk(['start'])).stdout, [
-      'started aaa [00000001]', 'started bbb [00000002]', 'started ccc [00000003]', 'ddd: no free slot', '',
+      'started aaa [00000001]', 'started bbb [00000002]', 'started ccc [00000003]', 'started ddd [00000004]',
+      'started eee [00000005]', 'fff: no free slot', '',
     ].join('\n'));
 
-    w.sessions([{ id: '00000001', state: 'blocked' }, { id: '00000002', state: 'working' }, { id: '00000003', state: 'working' }]);
-    assert.equal((await w.desk(['start'])).stdout, 'started ddd [00000004]\n');
+    const working = ['00000002', '00000003', '00000004', '00000005'].map((id) => ({ id, state: 'working' }));
+    w.sessions([{ id: '00000001', state: 'blocked' }, ...working]);
+    assert.equal((await w.desk(['start'])).stdout, 'started fff [00000006]\n');
   });
 
-  it('never has more than 5 open', async () => {
+  it('never has more than 10 open', async () => {
     const w = world();
-    const rows = startedRows(w, 5);
+    const rows = startedRows(w, 10);
     writeBoard(w, [...rows, { slug: 'next' }]);
     w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'blocked' })));
 
@@ -856,15 +940,15 @@ describe('desk', { concurrency: 4 }, () => {
 
   it('ready and failed rows free both limits', async () => {
     const w = world();
-    const rows = startedRows(w, 5);
+    const rows = startedRows(w, 10);
     const sha = w.commitOn('work');
     await addAll(w, ['next']); // writes the request file
     writeBoard(w, [...rows, { slug: 'next' }]);
     w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'done' })));
-    for (const { slug } of rows.slice(0, 3)) w.report(slug, `done work@${sha}\n`);
-    for (const { slug } of rows.slice(3)) w.report(slug, 'failed tests red\n');
+    for (const { slug } of rows.slice(0, 5)) w.report(slug, `done work@${sha}\n`);
+    for (const { slug } of rows.slice(5)) w.report(slug, 'failed tests red\n');
 
-    assert.equal((await w.desk(['start'])).stdout, 'started next [00000006]\n');
+    assert.equal((await w.desk(['start'])).stdout, 'started next [00000011]\n');
     assert.equal(callsOf(w, 'agents').length, 1);
   });
 
@@ -1013,7 +1097,7 @@ describe('desk', { concurrency: 4 }, () => {
     ['a running process', String(process.pid), `process ${process.pid} `],
     ['a process that is still writing it', '', 'process unknown '],
   ]) {
-    it(`add, start, cancel and answer give up on a lock of ${name}, status and wait take none`, async () => {
+    it(`add, start, cancel and answer give up on a lock of ${name}, status takes none, nor does wait while no agent is finished`, async () => {
       const w = workingWorld('working');
       const lock = join(w.dir, 'lock');
       const before = w.board();
@@ -1349,7 +1433,7 @@ process.kill = () => {
     const answering = answer(w);
     await until(() => resumes(w).length === 1);
 
-    assert.equal(w.board()[0].note, 'answer not confirmed; a session without the push block may be running, check claude agents');
+    assert.equal(w.board()[0].note, "answer not confirmed; a session without the desk's settings may be running, check claude agents");
 
     rmSync(join(w.fake, 'resume-hold'));
     assert.equal((await answering).status, 0);
@@ -1491,7 +1575,7 @@ process.kill = () => {
     assert.match(await assertUndone(w, /no session id \(ok\)/), UNSAFE);
   });
 
-  for (const state of ['working', 'done']) {
+  for (const [state, expected] of [['working', 'failed'], ['done', 'waiting']]) {
     it(`answer stops a session that woke and reads ${state} while the resume hangs`, async () => {
       const w = answerWorld();
       put(w, 'resume-hang', state);
@@ -1500,7 +1584,7 @@ process.kill = () => {
 
       assert.match(note, UNSAFE);
       assert.deepEqual(stoppedIds(w), ['00000001', '00000001']);
-      assert.equal(await stateOf(w), 'failed');
+      assert.equal(await stateOf(w), expected);
     });
   }
 
@@ -1756,13 +1840,263 @@ process.kill = () => {
     assert.deepEqual(r, { status: 0, stdout: 'abc: working -> waiting\n', stderr: '' });
     assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null }, other });
   });
+
+  for (const [name, session, toText] of [
+    ['a finished agent', {}, () => undefined],
+    ['a finished agent that lists as working', { state: 'working' }, () => undefined],
+    ['the agent of a request without a new commit', {}, (repo) => `done main@${git(repo, 'rev-parse', 'HEAD')}\n`],
+  ]) {
+    it(`wait closes ${name}`, async () => {
+      const w = await finishedWorld(session);
+      const text = toText(w.repo);
+      if (text) w.report('abc', text);
+      assert.equal(await stateOf(w), text ? 'check' : 'ready');
+      const [row] = w.board();
+      const seen = w.seen();
+      const waiting = w.desk(['wait']);
+      await until(() => w.board()[0].endingPid === null);
+      await until(() => w.child.signalCode !== null);
+      await twoRounds(w);
+
+      endWait(w);
+
+      assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+      assert.deepEqual(stoppedIds(w), ['00000001']);
+      assert.deepEqual(w.board(), [{ ...row, endingPid: null }]);
+      assert.deepEqual(w.seen(), seen);
+      assert.equal(existsSync(join(w.dir, 'lock')), false);
+    });
+  }
+
+  for (const [name, session, text] of [
+    ['with a background command', { status: 'busy' }],
+    ['with an open prompt', { status: 'waiting', state: 'blocked' }],
+    ['that is closed already', { status: undefined, pid: undefined }],
+    ['with a question', { state: 'blocked' }, QUESTION],
+    ['that failed', {}, 'failed tests red\n'],
+    ['with an unusable report', {}, 'All good!\n'],
+    ['without a report', {}, null],
+  ]) {
+    it(`wait leaves an agent ${name}`, async () => {
+      const w = await finishedWorld(session, text);
+      const waiting = w.desk(['wait'], { env: holdLock(w) });
+      await twoRounds(w);
+
+      endWait(w);
+
+      assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+      assert.deepEqual(stops(w), []);
+    });
+  }
+
+  it('wait closes an agent once its background command has ended', async () => {
+    const w = await finishedWorld({ status: 'busy' });
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    assert.deepEqual(stops(w), []);
+
+    w.sessions(sessionsOf(w).map((session) => ({ ...session, status: 'idle' })));
+
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stdout, 'replaced\n');
+  });
+
+  it('wait prints the result first, and the next wait closes the agent', async () => {
+    const w = await finishedWorld();
+    writeSeen(w, { abc: { state: 'working', sha: null } });
+
+    assert.equal((await w.desk(['wait'])).stdout, `abc: working -> ready worktree-desk-abc@${w.sha}\n`);
+    assert.deepEqual(stops(w), []);
+
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stdout, 'replaced\n');
+  });
+
+  it('wait leaves an agent that is busy at the second look, and closes it a round later', async () => {
+    const w = await finishedWorld();
+    const idle = sessionsOf(w);
+    const busy = idle.map((session) => ({ ...session, status: 'busy' }));
+    const before = lists(w);
+    put(w, 'sessions-queue.json', JSON.stringify([idle, busy, idle]));
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    const firstStop = w.calls().findIndex(({ args }) => args[0] === 'stop');
+    assert.equal(w.calls().slice(0, firstStop).length, before + 4);
+    assert.deepEqual(stoppedIds(w), ['00000001']);
+  });
+
+  it('wait leaves a request that was cancelled before the second look', async () => {
+    const w = await finishedWorld();
+    const lock = join(w.dir, 'lock');
+    const before = lists(w);
+    writeFileSync(lock, String(process.pid));
+    const waiting = w.desk(['wait'], { env: preload(w, SIGNALS) });
+    await until(() => existsSync(join(w.fake, 'finds-lock')));
+
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), stored: 'cancelled' }]);
+    rmSync(lock);
+
+    await until(() => lists(w) >= before + 2);
+    endWait(w);
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait leaves an agent whose report was set aside before the second look', async () => {
+    const w = await finishedWorld();
+    const lock = join(w.dir, 'lock');
+    writeFileSync(lock, String(process.pid));
+    const waiting = w.desk(['wait'], { env: preload(w, SIGNALS) });
+    await until(() => existsSync(join(w.fake, 'finds-lock')));
+
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+    rmSync(lock);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'abc: ready -> stalled\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait tries a stop that fails once, and still reports a later change', async () => {
+    const w = await finishedWorld();
+    await addSecond(w, { state: 'working', status: 'busy' });
+    put(w, 'stop-fail');
+    const waiting = w.desk(['wait']);
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+
+    w.sessions(sessionsOf(w).map((session) => (session.id === '00000002' ? { ...session, state: 'blocked' } : session)));
+
+    assert.deepEqual(await waiting, {
+      status: 0, stdout: 'bbb: working -> waiting\n', stderr: 'desk: session 00000001 was not stopped: stop failed\n',
+    });
+    assert.deepEqual(stoppedIds(w), ['00000001']);
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+  });
+
+  it('wait closes the second agent when the first cannot be stopped', async () => {
+    const w = await finishedWorld();
+    const second = spawnIdle();
+    const sha = w.commitOn('worktree-desk-bbb');
+    await addSecond(w, { state: 'done', status: 'idle', pid: second.pid }, `done worktree-desk-bbb@${sha}\n`);
+    put(w, 'stop-fail', '00000001');
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[1].endingPid === null);
+
+    endWait(w);
+
+    assert.equal((await waiting).stderr, 'desk: session 00000001 was not stopped: stop failed\n');
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000002']);
+    assert.equal(w.child.signalCode, null);
+  });
+
+  it('wait does not try a failed stop again when another agent finishes later', async () => {
+    const w = await finishedWorld();
+    const second = spawnIdle();
+    const sha = w.commitOn('worktree-desk-bbb');
+    await addSecond(w, { state: 'done', status: 'busy', pid: second.pid }, `done worktree-desk-bbb@${sha}\n`);
+    put(w, 'stop-fail', '00000001');
+    const waiting = w.desk(['wait']);
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+
+    w.sessions(sessionsOf(w).map((session) => ({ ...session, status: 'idle' })));
+
+    await until(() => w.board()[1].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stderr, 'desk: session 00000001 was not stopped: stop failed\n');
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000002']);
+  });
+
+  it('wait goes on when it does not get the lock', async () => {
+    const w = await finishedWorld();
+    const waiting = w.desk(['wait'], { env: holdLock(w) });
+    await twoRounds(w);
+
+    endWait(w);
+
+    const r = await waiting;
+    assert.deepEqual([r.status, r.stdout], [0, 'replaced\n']);
+    assert.match(r.stderr, /^desk: process \d+ holds the board; .*\n$/);
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait goes on when the session list fails at the second look', async () => {
+    const w = await finishedWorld();
+    const idle = sessionsOf(w);
+    put(w, 'sessions-queue.json', JSON.stringify([idle, null, idle]));
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    await twoRounds(w);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, {
+      status: 0, stdout: 'replaced\n', stderr: 'desk: claude agents failed: no session list\n',
+    });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait closes nothing in a round without a session list', async () => {
+    const w = await finishedWorld();
+    const busy = sessionsOf(w).map((session) => ({ ...session, status: 'busy' }));
+    put(w, 'sessions-queue.json', JSON.stringify([null, busy]));
+    const waiting = w.desk(['wait'], { env: holdLock(w) });
+    await twoRounds(w);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('answer does not resume beside a process that outlived the close', async () => {
+    const w = await finishedWorld();
+    const env = { DESK_EXIT_TIMEOUT_MS: '300' };
+    put(w, 'stop-keeps-process');
+    const waiting = w.desk(['wait'], { env });
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+    endWait(w);
+
+    assert.equal((await waiting).stderr, `desk: process ${w.child.pid} of session 00000001 did not end\n`);
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+    assert.equal((await answer(w, { env })).status, 1);
+    assert.deepEqual(resumes(w), []);
+
+    w.child.kill();
+    await once(w.child, 'close');
+
+    assert.equal((await answer(w, { env })).status, 0);
+    assert.equal(readFileSync(join(w.fake, 'alive-at-resume'), 'utf8'), 'false');
+    assert.equal(w.board()[0].endingPid, null);
+  });
+
+  it('answer wakes an agent that wait has closed', async () => {
+    const w = await finishedWorld();
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    await waiting;
+
+    const r = await answer(w);
+
+    assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
+    assert.equal(resumes(w).length, 1);
+  });
 });
 
 describe('orchestrator role', () => {
   const text = readFileSync(join(import.meta.dirname, '..', 'agents', 'orchestrator.md'), 'utf8');
   const [, front, body] = text.split(/^---$/m);
-  it('has the four tools and no model or effort', () => {
-    assert.match(front, /^tools: Bash, Read, Write, AskUserQuestion$/m);
+  it('has the five tools and no model or effort', () => {
+    assert.match(front, /^tools: Bash, Read, Write, AskUserQuestion, SendUserFile$/m);
     assert.doesNotMatch(front, /^(model|effort):/m);
   });
   it('names only desk commands that exist', () => {
@@ -1777,8 +2111,57 @@ describe('orchestrator role', () => {
   it('starts the waiter before the status in a fresh context', () => {
     assert.ok(body.indexOf('scripts/desk wait') < body.indexOf('scripts/desk status'));
   });
-  it('says what to do with replaced and leaves merging to the user', () => {
+  it('says that finished sessions are closed by the desk', () => {
+    assert.match(body, /closes the session of a finished request by itself/);
+  });
+  it('offers a push, a pull request and a merge for ready work and shows the report of one', () => {
+    assert.match(body, /can ask for a push and a pull request, for a merge on GitHub, for a change, or about the work, all of which you pass to the worker, or can merge it themselves/);
+    assert.match(body, /After a question, a push, a pull request or a merge, give the user the answer from the report/);
+  });
+  it('reads the report of ready and check work first and looks for a merge in it', () => {
+    for (const state of ['ready', 'check']) {
+      const item = body.split('\n').find((line) => line.startsWith(`- \`${state}\``));
+      assert.match(item, /: Read `reports\/<slug>\.md`\. When it has a line that starts with `Merged:`, do "After a merge" instead of the rest of this item\./, state);
+    }
+  });
+  it('brings this computer up to date after a merge', () => {
+    const [, section = ''] = body.split(/^## After a merge$/m);
+    const [rules] = section.split(/^## /m);
+    assert.match(rules, /^In a report whose first line starts with `done`, a line that starts with `Merged:` means/m);
+    assert.match(rules, /what was merged, with the link, and give them the rest of the report/);
+    assert.match(rules, /when you first read the line, when the user asks to try again, and in a fresh context/);
+    assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
+    assert.match(rules, /When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`\. After any other error, change nothing/);
+    assert.match(rules, /When the pull worked, every `Merged:` line names that branch, and the report has no line `Not merged:`, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
+    assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge",/);
+    assert.match(body, /Cancel only when the user chose it, or as "After a merge" says/);
+  });
+  it('sends a document to approve as pictures before the question', () => {
+    assert.match(body, /Run `~\/\.claude\/scripts\/spec-shot '<path>'`/);
+    assert.ok(existsSync(join(import.meta.dirname, 'spec-shot')));
+    assert.match(body, /Send all of them with one `SendUserFile` call, in the printed order/);
+    assert.match(body, /Send that document as pictures first \(see "A document to read"\); don't Read it yourself/);
+    assert.match(body, /`SendUserFile` is only for the pictures that `spec-shot` made/);
+  });
+  it('gives the path and the reason when a document has no pictures', () => {
+    assert.match(body, /When a step fails, .* give the path of this one, and say in one line why it has no pictures/);
+  });
+  it('shows every question with described options and advice, also when it repeats one', () => {
+    const [, section = ''] = body.split(/^## How to show a question$/m);
+    const [rules] = section.split(/^## /m);
+    assert.match(rules, /for every time you show it: the first time, in a fresh context, and when you repeat it/);
+    assert.match(rules, /Give every option a short name and one short description: what it means for the user/);
+    assert.match(rules, /Give every question its advice and the reason for it\. `Worker's advice:` is only what the report says\. `My advice:` is for your own questions only/);
+    assert.match(rules, /A repeat .* keeps all of them, the advice and its reason\. A reminder .* but not in a fresh context or after an unclear answer/);
+    assert.match(rules, /Make nothing up: describe a worker's options only with what its report says\. .*`Worker's advice: none given`; .*`no reason given`; .*`My advice: none`\. .* means or costs, leave that out/);
+    assert.match(rules, /Advice is not an answer/);
+    assert.match(body, /Write it as in "How to show a question", shorten only where/);
+    assert.match(body, /Write all of this as in "How to show a question"/);
+    assert.match(body, /without saying how, ask for the words\. Never send a worker the number of your own option/);
+    assert.doesNotMatch(body, /Only a worker's question may be longer|recommending an option/);
+  });
+  it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);
-    assert.match(body, /Never merge, push or open a PR yourself/);
+    assert.match(body, /Never merge, push or open a PR yourself\. The worker does it after the user's yes; the pull in "After a merge" is the only exception/);
   });
 });

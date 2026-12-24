@@ -47,6 +47,14 @@ function toTurnState(session, report) {
   return hasEnded ? 'done' : state;
 }
 
+// Whether the session of a started request can be closed. Its status is `busy` for as long as a turn, a background command or
+// a background subagent runs, and `waiting` while a prompt is open. A closed session has no process id.
+function isFinished(session, report) {
+  const isRunning = Boolean(session?.pid);
+
+  return isRunning && session.status === 'idle' && report?.kind === 'done';
+}
+
 function deriveState({ stored, session, isPromptOpen, report, isCommitGood }) {
   if (stored !== 'started') return stored;
   if (isPromptOpen) return 'waiting';
@@ -71,4 +79,4 @@ function countSlots(states) {
   return slots;
 }
 
-module.exports = { countSlots, deriveState, parseReport, toTurnState };
+module.exports = { countSlots, deriveState, isFinished, parseReport, toTurnState };
