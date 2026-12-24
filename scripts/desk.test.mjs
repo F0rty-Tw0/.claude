@@ -686,6 +686,23 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
+  it('the request file tells the session to do small steps itself and to leave the main folder to the chat', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+
+    const text = w.requestFile('abc');
+    const [rule = ''] = /^Small steps: .*$/m.exec(text) ?? [];
+    assert.ok(text.indexOf('\nStop after: ') < text.indexOf('\nSmall steps: '));
+    assert.ok(text.indexOf('\nSmall steps: ') < text.indexOf('\nQuestion rule: '));
+    assert.match(rule, /a small step is no question\. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages/);
+    assert.match(rule, /a local server for a test, which you stop afterwards/);
+    assert.match(rule, /asks for another version of Node and that one is on this computer, use it/);
+    assert.match(rule, /Stop only what you started; when a port is taken, use another one/);
+    assert.match(rule, /Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder .* included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money\./);
+    assert.match(rule, /After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that/);
+    assert.match(rule, /name the one command and what it changes in the report, and say that it is for the orchestrator chat\. For another repo, such as `~\/\.claude`, still say what is left to do\.$/);
+  });
+
   it('refuses ~/.claude as root and a folder outside git', async () => {
     const w = world();
     const userHome = join(w.home, '..', 'user');
