@@ -697,6 +697,8 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(rule, /a small step is no question\. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages/);
     assert.match(rule, /a local server for a test, which you stop afterwards/);
     assert.match(rule, /asks for another version of Node and that one is on this computer, use it/);
+    assert.match(rule, /installing the repo's packages \(from the lockfile, unless the request changes them\)/);
+    assert.match(rule, /use it for that command only, never as the new default of this computer/);
     assert.match(rule, /Stop only what you started; when a port is taken, use another one/);
     assert.match(rule, /Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder .* included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money\./);
     assert.match(rule, /After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that/);
@@ -2264,7 +2266,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /do steps 1 and 2 for all of them, then step 3 once, then the rest for each/);
     assert.match(rules, /Only when the install worked or was not needed, run the build or the code generation that the report names for you/);
     assert.match(rules, /When one failed or still runs, go on with the next step all the same; when an install in the background ends, run that build or code generation then/);
-    assert.match(rules, /up to date, packages included, only when the pull and step 3 worked/);
+    assert.match(rules, /up to date only when the pull and step 3 worked, and add "packages included" only when an install ran/);
     assert.match(rules, /Leave out what you have done yourself/);
     assert.ok(rules.indexOf('install the packages') < rules.indexOf('scripts/desk cancel <slug>'));
   });
@@ -2274,6 +2276,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /This does not hold for a request that is `waiting` or `working`: .* Never cancel such a request because of them/);
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
+    assert.match(rules, /Otherwise leave the row and say why; .* When the user merged it themselves, offer to take the row off the board all the same/);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
   });
@@ -2285,6 +2288,10 @@ describe('orchestrator role', () => {
     assert.match(rules, /Everything else is not a small step, .* `git`, `gh`, `claude` or the desk; a deploy, a release or a migration, also as a script of the repo; .* `\.env`/);
     assert.match(rules, /only in step 3 of "After a merge", and only when it is a single command that is plainly one of the three things, starts a script or target of this repo by its name, .* a program fetched for the run .* whatever the report says/);
     assert.match(rules, /It changes only files that git ignores and the cache of the package manager/);
+    assert.match(rules, /An install may also run the install scripts of the repo and its packages/);
+    assert.match(rules, /has nothing after the name of the script, target or project, sets no variable, and holds no `\$\(`, backtick, pipe or redirect/);
+    assert.match(body, /Its handoff also names every small step that still runs or waits for another one, .* the next chat finishes it/);
+    assert.match(body, /loses nothing except an answer you hold back .* and, without a handoff, a small step that still waits/);
     assert.match(rules, /Give the Bash call a `timeout` of 60000: .* say that it still runs, and once it ends/);
     assert.match(body, /`Read` is for the output of `desk wait` and of a small step that ran in the background,/);
     assert.match(rules, /Never run two small steps at once:.* only when the install before it worked/);
