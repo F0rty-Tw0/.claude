@@ -2119,6 +2119,20 @@ describe('orchestrator role', () => {
   it('gives the path and the reason when a document has no pictures', () => {
     assert.match(body, /When a step fails, .* give the path of this one, and say in one line why it has no pictures/);
   });
+  it('shows every question with described options and advice, also when it repeats one', () => {
+    const [, section = ''] = body.split(/^## How to show a question$/m);
+    const [rules] = section.split(/^## /m);
+    assert.match(rules, /for every time you show it: the first time, in a fresh context, and when you repeat it/);
+    assert.match(rules, /Give every option a short name and one short description: what it means for the user/);
+    assert.match(rules, /Give every question its advice and the reason for it\. `Worker's advice:` is only what the report says\. `My advice:` is for your own questions only/);
+    assert.match(rules, /A repeat .* keeps all of them, the advice and its reason\. A reminder .* but not in a fresh context or after an unclear answer/);
+    assert.match(rules, /Make nothing up: describe a worker's options only with what its report says\. .*`Worker's advice: none given`; .*`no reason given`; .*`My advice: none`\. .* means or costs, leave that out/);
+    assert.match(rules, /Advice is not an answer/);
+    assert.match(body, /Write it as in "How to show a question", shorten only where/);
+    assert.match(body, /Write all of this as in "How to show a question"/);
+    assert.match(body, /without saying how, ask for the words\. Never send a worker the number of your own option/);
+    assert.doesNotMatch(body, /Only a worker's question may be longer|recommending an option/);
+  });
   it('says what to do with replaced and leaves merging to the user', () => {
     assert.match(body, /`replaced`/);
     assert.match(body, /Never merge, push or open a PR yourself/);
