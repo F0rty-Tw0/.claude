@@ -2188,6 +2188,8 @@ describe('orchestrator role', () => {
     assert.match(rules, /Never guess\. These are unclear: `all` before you have shown a line to copy; a number, a `yes` or an `ok` without a letter/);
     assert.match(rules, /words anywhere in the message ask for or forbid a push, .* could be meant for more than one letter, or also for a `ready` request, hold back the answers/);
     assert.match(body, /With one open question, `all` or `as advised` picks the advised option, unless .* then ask/);
+    assert.match(rules, /"Send it" does not answer that question: send nothing these words could belong to until the user says what they are for/);
+    assert.match(body, /the message is the answer, unless it has words about a push or a merge that could also be for a `ready` request/);
     assert.match(rules, /An unclear letter counts as not answered/);
     assert.match(rules, /"I want a dark theme" are new requests/);
   });
