@@ -865,6 +865,7 @@ describe('desk', { concurrency: 4 }, () => {
     ]);
     assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
+    assert.equal(settings.ultracode, true);
     assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
     assert.ok(w.requestFile('abc').includes('x\nBase: mine\n')); // the user's own line stays
     assert.ok(w.requestFile('abc').includes(`\nBase: ${head}\n`));

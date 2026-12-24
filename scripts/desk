@@ -482,6 +482,7 @@ function toSettings(target) {
   const deniedCommands = SHELLS.flatMap((shell) => commands.map((command) => `${shell}(${command})`));
   const settings = {
     worktree: { baseRef: 'head' },
+    ultracode: true, // it lasts for one session only, so workers do not get it from the user's chat
     permissions: { deny: [...deniedCommands, 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] },
     // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
     env: { COLD_CACHE_GUARD: 'off' },
