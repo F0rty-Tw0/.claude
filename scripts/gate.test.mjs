@@ -37,7 +37,7 @@ const pick = (object, ...keys) => Object.fromEntries(keys.map((key) => [key, obj
 const counter = (path) => ({ name: 'count', run: `echo x >> '${path}'`, heavy: false });
 const keyOf = (line) => line.match(/ key=(\w+) /)[1];
 const storedJson = (dir) => readdirSync(dir).filter((file) => file.endsWith('.json'));
-const dryRun = (dir) => gate(dir, 'task', '--dry-run').stdout;
+const dryRun = (caseEnv, dir) => gateIn(caseEnv, dir, 'task', '--dry-run').stdout;
 
 // Workspace c → b → a (path deps only), with the lock cargo would write, so `cargo metadata` leaves the tree clean.
 function crate(name, dep) {
@@ -55,6 +55,35 @@ function workspaceFiles() {
   const workspace = '[workspace]\nmembers = ["crates/a", "crates/b", "crates/c"]\nresolver = "2"\n';
 
   return Object.assign({ 'Cargo.toml': workspace, 'Cargo.lock': lock }, ...crates.map((one) => one.files));
+}
+
+// What `cargo metadata` prints for workspaceFiles(), cut to the fields gate reads. The stub's shell expands $PWD.
+function workspaceMetadata() {
+  const idOf = (name) => `path+file://$PWD/crates/${name}#0.1.0`;
+  const toPackage = (name) => (
+    { id: idOf(name), name, manifest_path: `$PWD/crates/${name}/Cargo.toml`, targets: [{ doctest: true }] }
+  );
+  const toNode = ([name, ...deps]) => ({ id: idOf(name), deps: deps.map((dep) => ({ name: dep, pkg: idOf(dep) })) });
+  const nodes = [['a'], ['b', 'a'], ['c', 'b']].map(toNode);
+
+  return { packages: ['a', 'b', 'c'].map(toPackage), workspace_root: '$PWD', resolve: { nodes } };
+}
+
+// The real cargo where it and nextest are installed, else a stub, so crate selection is tested on every machine.
+function cargoEnv() {
+  if (spawnSync('cargo', ['nextest', '--version'], { env }).status === 0) return env;
+  const metadata = workspaceMetadata();
+  const print = (data) => `cat <<JSON\n${JSON.stringify(data)}\nJSON\n;;`;
+  const stub = [
+    '#!/bin/sh', 'case "$*" in', "'nextest --version') ;;",
+    `'metadata --format-version 1') ${print(metadata)}`,
+    `'metadata --format-version 1 --no-deps') ${print({ ...metadata, resolve: null })}`,
+    '*) exit 1 ;;', 'esac', '',
+  ];
+  write(root, 'cargo-bin/cargo', stub.join('\n'));
+  chmodSync(join(root, 'cargo-bin/cargo'), 0o755);
+
+  return { ...env, PATH: `${join(root, 'cargo-bin')}:${env.PATH}` };
 }
 
 // A cache dir and run log of the case's own, for counts that other cases must not disturb.
@@ -261,24 +290,25 @@ describe('gate', () => {
   });
 
   it('10 WHEN --dry-run on a 3-crate workspace (c→b→a) THEN reverse deps, root files and groups select right', () => {
+    const caseEnv = cargoEnv();
     const groups = [{ packages: ['c'], nextestArgs: ['--retries', '1'] }];
     const dir = repo({ version: 1, base: 'base', task: { cargo: { groups } } }, workspaceFiles());
     appendFileSync(join(dir, 'crates/a/src/lib.rs'), '// t\n');
-    let out = dryRun(dir);
+    let out = dryRun(caseEnv, dir);
     assert.match(out, /^DRY clippy: .*cargo clippy -p a -p b -p c'$/m);
     assert.match(out, /^DRY nextest: .*cargo nextest run -p a -p b --no-fail-fast'$/m);
     assert.match(out, /^DRY nextest c: .*cargo nextest run -p c --no-fail-fast --retries 1'$/m);
     git(dir, 'checkout', '-q', '--', '.');
     appendFileSync(join(dir, 'crates/c/src/lib.rs'), '// t\n');
-    out = dryRun(dir);
+    out = dryRun(caseEnv, dir);
     assert.match(out, /^DRY clippy: .*cargo clippy -p c'$/m);
     assert.doesNotMatch(out, /-p [ab]\b/);
     git(dir, 'checkout', '-q', '--', '.');
     appendFileSync(join(dir, 'Cargo.lock'), '\n');
-    assert.match(dryRun(dir), /^DRY clippy: .*cargo clippy -p a -p b -p c'$/m);
+    assert.match(dryRun(caseEnv, dir), /^DRY clippy: .*cargo clippy -p a -p b -p c'$/m);
     git(dir, 'checkout', '-q', '--', '.');
     write(dir, 'docs/x.md', 'x\n');
-    assert.doesNotMatch(dryRun(dir), /^DRY clippy/m);
+    assert.doesNotMatch(dryRun(caseEnv, dir), /^DRY clippy/m);
     const nxDir = repo({ version: 1, base: 'base', task: { nx: { targets: ['lint', 'test'] } } }, {
       'nx.json': '{}\n', 'package.json': '{ "name": "n" }\n',
     });
