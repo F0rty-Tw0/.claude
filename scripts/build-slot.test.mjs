@@ -99,7 +99,8 @@ describe('build-slot', () => {
     await hold(env, 3);
     const second = call(env, 1, 'true');
     assert.equal(second.status, 124);
-    assert.match(second.stderr, /build-slot: queued \(busy 1\/1, avail 64G < 6G\)/);
+    // Names the real reason: free disk (64G) is above the floor, so it must not blame disk.
+    assert.match(second.stderr, /build-slot: queued \(busy 1\/1\)/);
   });
 
   it('2. WHEN a slot is busy and BUILD_GAP_S=2 THEN the next admit waits ≥ 2 s; on an idle machine it is at once', async () => {
