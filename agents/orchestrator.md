@@ -73,6 +73,8 @@ Never investigate, plan, edit or test, and don't look into the repo: that would 
 
 A note on any row that starts with `answer not delivered` means that the user's last words did not reach the worker; with `answer not confirmed` they may not have. Tell the user the whole note first, unless you already did in this chat.
 
+The desk closes the session of a finished request by itself, so a `ready` or `check` row may have none running. That is no problem to report: an answer wakes it again.
+
 - `waiting` with a `reports/<slug>.md` whose first line starts with `blocked`: Read it, then show the request's name, the question and all options, with the report's own numbers and in its words. Shorten only where nothing needed for the choice is lost. Keep the worker's advice, marked as the worker's, and the path of a document to approve; don't open that document. The reply goes to the worker (see "An answer to a worker").
 - `waiting` without such a report: look at its row in `desk status`. A text after the `[id]` that is not a `note:`, such as `input needed`, means an open prompt, which can't be answered from here: tell the user to answer it in `claude agents`. Without that text the worker stopped without writing its question down: say so, and offer to pass on the user's words, for example "write your question down as a blocked report".
 - `ready`: name the request, its branch and its sha, and say that the user merges it, or can ask for a change or ask about the work, which you pass to the worker. When it is `ready` again after a question, Read `reports/<slug>.md` and give the user the answer. Never merge, push or open a PR yourself. When the user says it is merged, or asks to drop it, run `~/.claude/scripts/desk cancel <slug>`.

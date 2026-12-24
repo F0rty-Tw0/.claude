@@ -107,13 +107,15 @@ function resume(sessionId) {
   console.log('backgrounded · ' + row.id + ' · ' + row.name);
 }
 
+// As the real one: a session that is done stays done.
 function toStopped({ status, pid, firstSessionId, ...row }) {
-  return { ...row, state: 'stopped', sessionId: firstSessionId ?? row.sessionId, endedPid: pid ?? row.endedPid };
+  const state = row.state === 'done' ? 'done' : 'stopped';
+  return { ...row, state, sessionId: firstSessionId ?? row.sessionId, endedPid: pid ?? row.endedPid };
 }
 
 function stop(id) {
   hang('stop-hang');
-  if (existsSync(file('stop-fail'))) return fail('stop failed\\n');
+  if (existsSync(file('stop-fail')) && ['', id].includes(read('stop-fail'))) return fail('stop failed\\n');
   if (existsSync(file('stop-writes'))) writeFileSync(read('stop-writes'), 'blocked Newer question?\\n');
   const pid = rows.find((row) => row.id === id)?.pid;
   save(rows.map((row) => (row.id === id ? toStopped(row) : row)));
@@ -249,9 +251,10 @@ function boardDir(home, repo) {
 // A session row may have sessionId, firstSessionId (its sessionId from the stop on, as after a handoff), pid and status.
 // `stop` kills the process `pid`, unless stop-keeps-process exists, and moves it to endedPid; the resume writes to
 // alive-at-resume whether that process still runs. A resume with an unknown sessionId makes the copy fa8dbe2a, and so
-// does resume-other-id. resume-fail (text for stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds
-// the state its session wakes in, or, next to resume-other-id, makes the copy hang. stop-writes holds the path of a report,
-// which every stop overwrites with a newer question.
+// does resume-other-id. stop-fail may hold the one id whose stop fails; empty, every stop does. resume-fail (text for
+// stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds the state its session wakes in, or, next to
+// resume-other-id, makes the copy hang. stop-writes holds the path of a report, which every stop overwrites with a newer
+// question.
 function world() {
   made += 1;
 
@@ -398,6 +401,48 @@ const put = (w, name, text = '') => writeFileSync(join(w.fake, name), text);
 const sessionsOf = (w) => JSON.parse(readFileSync(join(w.fake, 'sessions.json'), 'utf8'));
 const answer = (w, options) => w.desk(['answer', 'abc'], { input: '2\n', ...options });
 const stateOf = async (w) => (await w.desk(['status'])).stdout.split('  ')[1];
+
+// One started row whose session has ended its turn, with a live process and, by default, a good `done` report. Its state
+// has been seen, so a wait has no change to print. A null text leaves the report out.
+async function finishedWorld(session = {}, text = undefined) {
+  const w = world();
+  const child = spawnIdle();
+  const sha = w.commitOn('worktree-desk-abc');
+  const idle = {
+    id: '00000001', name: 'desk-abc', kind: 'background', sessionId: SESSION_ID, pid: child.pid, status: 'idle', state: 'done',
+  };
+
+  writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+  w.sessions([{ ...idle, ...session }]);
+  if (text !== null) w.report('abc', text ?? `done worktree-desk-abc@${sha}\n`);
+  assert.equal((await w.desk(['status'])).status, 0);
+
+  return { ...w, child, sha };
+}
+
+// Adds a second row with its own session, and records its state as seen.
+async function addSecond(w, session, text) {
+  writeBoard(w, [...w.board(), startedRow(w, 'bbb', '00000002')]);
+  w.sessions([...sessionsOf(w), { id: '00000002', name: 'desk-bbb', kind: 'background', ...session }]);
+  if (text) w.report('bbb', text);
+  assert.equal((await w.desk(['status'])).status, 0);
+}
+
+const lists = (w) => callsOf(w, 'agents').length;
+const endWait = (w) => writeFileSync(join(w.dir, 'waiter'), 'newer');
+
+// Two whole rounds of a wait lie between the first and the third new session list.
+async function twoRounds(w) {
+  const before = lists(w);
+  await until(() => lists(w) >= before + 3);
+}
+
+// A lock that is never dropped, so a wait that wants it says so on stderr.
+function holdLock(w) {
+  writeFileSync(join(w.dir, 'lock'), String(process.pid));
+
+  return { DESK_LOCK_TIMEOUT_MS: '200' };
+}
 
 function reportFiles(w) {
   const dir = join(w.dir, 'reports');
@@ -1015,7 +1060,7 @@ describe('desk', { concurrency: 4 }, () => {
     ['a running process', String(process.pid), `process ${process.pid} `],
     ['a process that is still writing it', '', 'process unknown '],
   ]) {
-    it(`add, start, cancel and answer give up on a lock of ${name}, status and wait take none`, async () => {
+    it(`add, start, cancel and answer give up on a lock of ${name}, status takes none, nor does wait while no agent is finished`, async () => {
       const w = workingWorld('working');
       const lock = join(w.dir, 'lock');
       const before = w.board();
@@ -1493,7 +1538,7 @@ process.kill = () => {
     assert.match(await assertUndone(w, /no session id \(ok\)/), UNSAFE);
   });
 
-  for (const state of ['working', 'done']) {
+  for (const [state, expected] of [['working', 'failed'], ['done', 'waiting']]) {
     it(`answer stops a session that woke and reads ${state} while the resume hangs`, async () => {
       const w = answerWorld();
       put(w, 'resume-hang', state);
@@ -1502,7 +1547,7 @@ process.kill = () => {
 
       assert.match(note, UNSAFE);
       assert.deepEqual(stoppedIds(w), ['00000001', '00000001']);
-      assert.equal(await stateOf(w), 'failed');
+      assert.equal(await stateOf(w), expected);
     });
   }
 
@@ -1758,6 +1803,256 @@ process.kill = () => {
     assert.deepEqual(r, { status: 0, stdout: 'abc: working -> waiting\n', stderr: '' });
     assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null }, other });
   });
+
+  for (const [name, session, toText] of [
+    ['a finished agent', {}, () => undefined],
+    ['a finished agent that lists as working', { state: 'working' }, () => undefined],
+    ['the agent of a request without a new commit', {}, (repo) => `done main@${git(repo, 'rev-parse', 'HEAD')}\n`],
+  ]) {
+    it(`wait closes ${name}`, async () => {
+      const w = await finishedWorld(session);
+      const text = toText(w.repo);
+      if (text) w.report('abc', text);
+      assert.equal(await stateOf(w), text ? 'check' : 'ready');
+      const [row] = w.board();
+      const seen = w.seen();
+      const waiting = w.desk(['wait']);
+      await until(() => w.board()[0].endingPid === null);
+      await until(() => w.child.signalCode !== null);
+      await twoRounds(w);
+
+      endWait(w);
+
+      assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+      assert.deepEqual(stoppedIds(w), ['00000001']);
+      assert.deepEqual(w.board(), [{ ...row, endingPid: null }]);
+      assert.deepEqual(w.seen(), seen);
+      assert.equal(existsSync(join(w.dir, 'lock')), false);
+    });
+  }
+
+  for (const [name, session, text] of [
+    ['with a background command', { status: 'busy' }],
+    ['with an open prompt', { status: 'waiting', state: 'blocked' }],
+    ['that is closed already', { status: undefined, pid: undefined }],
+    ['with a question', { state: 'blocked' }, QUESTION],
+    ['that failed', {}, 'failed tests red\n'],
+    ['with an unusable report', {}, 'All good!\n'],
+    ['without a report', {}, null],
+  ]) {
+    it(`wait leaves an agent ${name}`, async () => {
+      const w = await finishedWorld(session, text);
+      const waiting = w.desk(['wait'], { env: holdLock(w) });
+      await twoRounds(w);
+
+      endWait(w);
+
+      assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+      assert.deepEqual(stops(w), []);
+    });
+  }
+
+  it('wait closes an agent once its background command has ended', async () => {
+    const w = await finishedWorld({ status: 'busy' });
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    assert.deepEqual(stops(w), []);
+
+    w.sessions(sessionsOf(w).map((session) => ({ ...session, status: 'idle' })));
+
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stdout, 'replaced\n');
+  });
+
+  it('wait prints the result first, and the next wait closes the agent', async () => {
+    const w = await finishedWorld();
+    writeSeen(w, { abc: { state: 'working', sha: null } });
+
+    assert.equal((await w.desk(['wait'])).stdout, `abc: working -> ready worktree-desk-abc@${w.sha}\n`);
+    assert.deepEqual(stops(w), []);
+
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stdout, 'replaced\n');
+  });
+
+  it('wait leaves an agent that is busy at the second look, and closes it a round later', async () => {
+    const w = await finishedWorld();
+    const idle = sessionsOf(w);
+    const busy = idle.map((session) => ({ ...session, status: 'busy' }));
+    const before = lists(w);
+    put(w, 'sessions-queue.json', JSON.stringify([idle, busy, idle]));
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    const firstStop = w.calls().findIndex(({ args }) => args[0] === 'stop');
+    assert.equal(w.calls().slice(0, firstStop).length, before + 4);
+    assert.deepEqual(stoppedIds(w), ['00000001']);
+  });
+
+  it('wait leaves a request that was cancelled before the second look', async () => {
+    const w = await finishedWorld();
+    const lock = join(w.dir, 'lock');
+    const before = lists(w);
+    writeFileSync(lock, String(process.pid));
+    const waiting = w.desk(['wait'], { env: preload(w, SIGNALS) });
+    await until(() => existsSync(join(w.fake, 'finds-lock')));
+
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), stored: 'cancelled' }]);
+    rmSync(lock);
+
+    await until(() => lists(w) >= before + 2);
+    endWait(w);
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait leaves an agent whose report was set aside before the second look', async () => {
+    const w = await finishedWorld();
+    const lock = join(w.dir, 'lock');
+    writeFileSync(lock, String(process.pid));
+    const waiting = w.desk(['wait'], { env: preload(w, SIGNALS) });
+    await until(() => existsSync(join(w.fake, 'finds-lock')));
+
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+    rmSync(lock);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'abc: ready -> stalled\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait tries a stop that fails once, and still reports a later change', async () => {
+    const w = await finishedWorld();
+    await addSecond(w, { state: 'working', status: 'busy' });
+    put(w, 'stop-fail');
+    const waiting = w.desk(['wait']);
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+
+    w.sessions(sessionsOf(w).map((session) => (session.id === '00000002' ? { ...session, state: 'blocked' } : session)));
+
+    assert.deepEqual(await waiting, {
+      status: 0, stdout: 'bbb: working -> waiting\n', stderr: 'desk: session 00000001 was not stopped: stop failed\n',
+    });
+    assert.deepEqual(stoppedIds(w), ['00000001']);
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+  });
+
+  it('wait closes the second agent when the first cannot be stopped', async () => {
+    const w = await finishedWorld();
+    const second = spawnIdle();
+    const sha = w.commitOn('worktree-desk-bbb');
+    await addSecond(w, { state: 'done', status: 'idle', pid: second.pid }, `done worktree-desk-bbb@${sha}\n`);
+    put(w, 'stop-fail', '00000001');
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[1].endingPid === null);
+
+    endWait(w);
+
+    assert.equal((await waiting).stderr, 'desk: session 00000001 was not stopped: stop failed\n');
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000002']);
+    assert.equal(w.child.signalCode, null);
+  });
+
+  it('wait does not try a failed stop again when another agent finishes later', async () => {
+    const w = await finishedWorld();
+    const second = spawnIdle();
+    const sha = w.commitOn('worktree-desk-bbb');
+    await addSecond(w, { state: 'done', status: 'busy', pid: second.pid }, `done worktree-desk-bbb@${sha}\n`);
+    put(w, 'stop-fail', '00000001');
+    const waiting = w.desk(['wait']);
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+
+    w.sessions(sessionsOf(w).map((session) => ({ ...session, status: 'idle' })));
+
+    await until(() => w.board()[1].endingPid === null);
+    endWait(w);
+    assert.equal((await waiting).stderr, 'desk: session 00000001 was not stopped: stop failed\n');
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000002']);
+  });
+
+  it('wait goes on when it does not get the lock', async () => {
+    const w = await finishedWorld();
+    const waiting = w.desk(['wait'], { env: holdLock(w) });
+    await twoRounds(w);
+
+    endWait(w);
+
+    const r = await waiting;
+    assert.deepEqual([r.status, r.stdout], [0, 'replaced\n']);
+    assert.match(r.stderr, /^desk: process \d+ holds the board; .*\n$/);
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait goes on when the session list fails at the second look', async () => {
+    const w = await finishedWorld();
+    const idle = sessionsOf(w);
+    put(w, 'sessions-queue.json', JSON.stringify([idle, null, idle]));
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    await twoRounds(w);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, {
+      status: 0, stdout: 'replaced\n', stderr: 'desk: claude agents failed: no session list\n',
+    });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('wait closes nothing in a round without a session list', async () => {
+    const w = await finishedWorld();
+    const busy = sessionsOf(w).map((session) => ({ ...session, status: 'busy' }));
+    put(w, 'sessions-queue.json', JSON.stringify([null, busy]));
+    const waiting = w.desk(['wait'], { env: holdLock(w) });
+    await twoRounds(w);
+
+    endWait(w);
+
+    assert.deepEqual(await waiting, { status: 0, stdout: 'replaced\n', stderr: '' });
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('answer does not resume beside a process that outlived the close', async () => {
+    const w = await finishedWorld();
+    const env = { DESK_EXIT_TIMEOUT_MS: '300' };
+    put(w, 'stop-keeps-process');
+    const waiting = w.desk(['wait'], { env });
+    await until(() => stops(w).length === 1);
+    await twoRounds(w);
+    endWait(w);
+
+    assert.equal((await waiting).stderr, `desk: process ${w.child.pid} of session 00000001 did not end\n`);
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+    assert.equal((await answer(w, { env })).status, 1);
+    assert.deepEqual(resumes(w), []);
+
+    w.child.kill();
+    await once(w.child, 'close');
+
+    assert.equal((await answer(w, { env })).status, 0);
+    assert.equal(readFileSync(join(w.fake, 'alive-at-resume'), 'utf8'), 'false');
+    assert.equal(w.board()[0].endingPid, null);
+  });
+
+  it('answer wakes an agent that wait has closed', async () => {
+    const w = await finishedWorld();
+    const waiting = w.desk(['wait']);
+    await until(() => w.board()[0].endingPid === null);
+    endWait(w);
+    await waiting;
+
+    const r = await answer(w);
+
+    assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
+    assert.equal(resumes(w).length, 1);
+  });
 });
 
 describe('orchestrator role', () => {
@@ -1778,6 +2073,9 @@ describe('orchestrator role', () => {
   });
   it('starts the waiter before the status in a fresh context', () => {
     assert.ok(body.indexOf('scripts/desk wait') < body.indexOf('scripts/desk status'));
+  });
+  it('says that finished sessions are closed by the desk', () => {
+    assert.match(body, /closes the session of a finished request by itself/);
   });
   it('says what to do with replaced and leaves merging to the user', () => {
     assert.match(body, /`replaced`/);
