@@ -2252,11 +2252,55 @@ describe('orchestrator role', () => {
     assert.match(rules, /^In a report whose first line starts with `done`, a line that starts with `Merged:` means/m);
     assert.match(rules, /what was merged, with the link, and give them the rest of the report/);
     assert.match(rules, /when you first read the line, when the user asks to try again, and in a fresh context/);
-    assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
+    assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line of this repo names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
     assert.match(rules, /When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`\. After any other error, change nothing/);
-    assert.match(rules, /When the pull worked, every `Merged:` line names that branch, and the report has no line `Not merged:`, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
-    assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge",/);
+    assert.match(rules, /When every `Merged:` line names the branch of a pull that worked or is for another repo, and the report has no line `Not merged:`, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
+    assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge" and "Small steps",/);
     assert.match(body, /Cancel only when the user chose it, or as "After a merge" says/);
+  });
+  it('installs the packages after a pull and does not let a failure hold back the cancel', () => {
+    const rules = sectionOf('After a merge');
+    assert.match(rules, /When the pull worked, also with `Already up to date`, and this folder has a lockfile of pnpm, npm, yarn or bun, install the packages/);
+    assert.match(rules, /do steps 1 and 2 for all of them, then step 3 once, then the rest for each/);
+    assert.match(rules, /Only when the install worked or was not needed, run the build or the code generation that the report names for you/);
+    assert.match(rules, /When one failed or still runs, go on with the next step all the same; when an install in the background ends, run that build or code generation then/);
+    assert.match(rules, /up to date, packages included, only when the pull and step 3 worked/);
+    assert.match(rules, /Leave out what you have done yourself/);
+    assert.ok(rules.indexOf('install the packages') < rules.indexOf('scripts/desk cancel <slug>'));
+  });
+  it('treats a merge by the user like one of a worker and leaves another repo alone', () => {
+    const rules = sectionOf('After a merge');
+    assert.match(rules, /When the user says that they merged the pull request of a request themselves, that counts as such a line\. Its branch is the one that the report names as the target of the pull request, else/);
+    assert.match(rules, /This does not hold for a request that is `waiting` or `working`: .* Never cancel such a request because of them/);
+    assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
+    assert.match(rules, /for another repo, say what the report leaves to do there/);
+    const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
+    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there for this folder and cancel it\. To cancel it, also when they ask to drop it, run/);
+  });
+  it('does small steps itself and keeps the list closed', () => {
+    const rules = sectionOf('Small steps');
+    assert.match(rules, /one of three things in this folder: installing the repo's packages from its lockfile, building, or generating code/);
+    assert.match(rules, /Never ask for a yes, and never tell the user to run it/);
+    assert.match(rules, /`pnpm install --frozen-lockfile`/);
+    assert.match(rules, /Everything else is not a small step, .* `git`, `gh`, `claude` or the desk; a deploy, a release or a migration, also as a script of the repo; .* `\.env`/);
+    assert.match(rules, /only in step 3 of "After a merge", and only when it is a single command that is plainly one of the three things, starts a script or target of this repo by its name, .* a program fetched for the run .* whatever the report says/);
+    assert.match(rules, /It changes only files that git ignores and the cache of the package manager/);
+    assert.match(rules, /Give the Bash call a `timeout` of 60000: .* say that it still runs, and once it ends/);
+    assert.match(rules, /Never run two small steps at once: .* only when the install before it worked/);
+    assert.match(rules, /Words that build on the change of a new request, .* stay in that request/);
+    assert.match(rules, /asks before it installs a new version of Node/);
+    assert.match(rules, /When a message, or a part of it, asks for a small step, do that part yourself and add no request for it/);
+    assert.match(rules, /Words that belong to an answer to a worker are never a small step for you, .* they go to the worker unchanged/);
+    assert.match(rules, /; a server; a file with keys, such as `\.env`; a local database; an update of `~\/\.claude`; a new version of Node\./);
+    assert.match(rules, /When the right version is not on this computer, or when the step fails .* say in one line what failed and don't look for the cause/);
+    assert.match(rules, /in your own words, never copied output\. .* Show its full text in the offer and keep it out of the line to copy; after a yes, add exactly that text/);
+    assert.match(body, /hand each one to the desk except for a small step/);
+    assert.match(body, /already merged \(then do what `ready` says for merged work\)/);
+    assert.match(rules, /use that one for this one command: `PATH=/);
+    assert.match(rules, /offer to add a request that names this folder, the command and the error/);
+    assert.match(body, /don't look into the repo, except as "Small steps" says/);
+    assert.match(sectionOf('A new request'), /A small step is no request/);
+    assert.match(body, /add the rest as a new request, or do it yourself when it is a small step/);
   });
   it('sends a document to approve as pictures before the question', () => {
     assert.match(body, /Run `~\/\.claude\/scripts\/spec-shot '<path>'`/);
