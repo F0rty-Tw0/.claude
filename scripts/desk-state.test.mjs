@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { countSlots, deriveState, parseReport, toTurnState } from './desk-state.js';
+import { countSlots, deriveState, isFinished, parseReport, toTurnState } from './desk-state.js';
 
 const SHA = 'a'.repeat(40);
 const done = { kind: 'done', branch: 'b', sha: SHA };
@@ -55,6 +55,28 @@ describe('toTurnState', () => {
   it('has no state for a session that is not listed', () => {
     assert.equal(toTurnState(undefined, question), undefined);
   });
+});
+
+describe('isFinished', () => {
+  const idle = { status: 'idle', state: 'done', pid: 1 };
+
+  for (const [session, report, expected] of [
+    [idle, done, true],
+    [{ ...idle, state: 'working' }, done, true], // Claude Code guessed that more follows
+    [{ ...idle, status: 'busy' }, done, false], // a background command still runs
+    [{ ...idle, status: 'waiting', state: 'blocked' }, done, false], // an open prompt
+    [{ state: 'done' }, done, false], // closed already
+    [{ status: 'idle', state: 'done' }, done, false],
+    [undefined, done, false],
+    [idle, { kind: 'blocked', text: 'q' }, false],
+    [idle, { kind: 'failed', text: 'r' }, false],
+    [idle, { kind: 'unusable' }, false],
+    [idle, undefined, false],
+  ]) {
+    it(`${JSON.stringify(session)} / report ${report?.kind} -> ${expected}`, () => {
+      assert.equal(isFinished(session, report), expected);
+    });
+  }
 });
 
 describe('parseReport', () => {
