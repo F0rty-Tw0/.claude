@@ -2276,7 +2276,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /This does not hold for a request that is `waiting` or `working`: .* Never cancel such a request because of them/);
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
-    assert.match(rules, /Otherwise leave the row and say why; .* When the user merged it themselves, offer to take the row off the board all the same/);
+    assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves, offer to take it off the board all the same/);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
   });
