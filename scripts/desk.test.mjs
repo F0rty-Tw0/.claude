@@ -2173,7 +2173,9 @@ describe('orchestrator role', () => {
     const rules = sectionOf('How to show a question');
     assert.match(rules, /^As advised:\n`A1 B2 D1`$/m);
     assert.match(rules, /A reply that lays out two or more questions ends with the line to copy/);
-    assert.match(rules, /Leave a question out when:\n\n- the advised option, at once/);
+    assert.match(rules, /Leave a question out when:\n\n- the advised option, or a later step that it or its report names, changes/);
+    assert.match(rules, /When you can't tell, leave the question out/);
+    assert.match(rules, /without numbers in the report, .* Say that 1 is yes and 2 is no\. When the report numbers the answers, show its own options/);
     assert.match(rules, /changes something outside this computer \(a push, a pull request, a merge, a message\), deletes files, a branch or data, cancels unfinished work, or spends money/);
     assert.match(rules, /asks the user for something, such as a link, a text or a sentence/);
     assert.match(rules, /no advice, or advice for more than one option/);
@@ -2184,7 +2186,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /never changes an answer you hold back/);
     assert.match(rules, /gets the option named for it \(`all, but C2`, `all, and C1`\), else it stays open \(`all but C`/);
     assert.match(rules, /Never guess\. These are unclear: `all` before you have shown a line to copy; a number, a `yes` or an `ok` without a letter/);
-    assert.match(rules, /could be meant for more than one letter, hold back the answers/);
+    assert.match(rules, /words anywhere in the message ask for or forbid a push, .* could be meant for more than one letter, or also for a `ready` request, hold back the answers/);
     assert.match(body, /With one open question, `all` or `as advised` picks the advised option, unless .* then ask/);
     assert.match(rules, /An unclear letter counts as not answered/);
     assert.match(rules, /"I want a dark theme" are new requests/);
@@ -2197,13 +2199,17 @@ describe('orchestrator role', () => {
     assert.match(body, /An answer to a `blocked` report that has letters .* goes in the form of "Answers by letter"\. .* All other words go unchanged/);
     assert.match(body, /that is only a number for a yes or no question, that belongs to a report with several questions, or that joins an answer you hold back/);
     assert.match(rules, /what you understood, with the name of each option: .* Then remind them of what is still open/);
+    assert.match(body, /Words from a worker's report go only to that same worker, and an option that sends words is never in the line to copy/);
     assert.match(body, /shows these words in full .* Apart from these words and the form's lines for what the user chose, you never write a yes to a push, a pull request or a merge/);
   });
   it('holds back a part of the answers to one worker, but never a question back', () => {
     const rules = sectionOf('Answers by letter');
     assert.match(rules, /answered only some questions of one worker, send nothing to it yet/);
-    assert.match(rules, /When the user says "send it", send what is there and add `Question 2: not answered yet`/);
+    assert.match(rules, /send what is there, .* and add `Question 2: not answered yet`/);
     assert.match(rules, /"Send it" is meant for you and never goes along/);
+    assert.match(rules, /`not answered yet`, `the user asks something back` or `no option chosen`, leave out `all` and every other word that names the advice/);
+    assert.match(rules, /"send it", send what is there, for every worker you hold answers for/);
+    assert.match(rules, /Its line is `Question 2: the user asks something back`/);
     assert.match(body, /ask whether to send the same words again\. Never send them again on your own\. That question gets a new letter/);
     assert.match(rules, /A question back about a worker's question goes at once/);
     assert.match(body, /clearing this chat loses nothing except an answer you hold back/);
