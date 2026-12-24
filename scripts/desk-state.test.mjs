@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { countSlots, deriveState, parseReport } from './desk-state.js';
+import { countSlots, deriveState, parseReport, toTurnState } from './desk-state.js';
 
 const SHA = 'a'.repeat(40);
 const done = { kind: 'done', branch: 'b', sha: SHA };
 const ROWS = [
-  // [stored, session, report, isCommitGood, expected]
+  // [stored, session, report, isCommitGood, expected, isPromptOpen]; isPromptOpen is false when missing
   ['queued', undefined, undefined, false, 'queued'],
   ['cancelled', 'working', done, true, 'cancelled'],
-  ['started', 'blocked', done, true, 'waiting'],
+  ['started', 'blocked', done, true, 'waiting', true], // a prompt is open, whatever the report says
+  ['started', 'blocked', done, true, 'ready'], // the turn has ended, although the session lists as blocked
+  ['started', 'blocked', done, false, 'check'],
+  ['started', 'blocked', { kind: 'failed', text: 'r' }, false, 'failed'],
+  ['started', 'blocked', { kind: 'blocked', text: 'q' }, false, 'waiting'],
+  ['started', 'blocked', undefined, false, 'waiting'], // it asked without writing a report
   ['started', 'working', { kind: 'blocked', text: 'q' }, false, 'working'], // an answered question does not hide the work
   ['started', 'working', done, true, 'working'], // the turn has not ended
   ['started', 'done', done, true, 'ready'],
@@ -25,11 +30,31 @@ const ROWS = [
 ];
 
 describe('deriveState', () => {
-  for (const [stored, session, report, isCommitGood, expected] of ROWS) {
-    it(`${stored} / session ${session} / report ${report?.kind} / good ${isCommitGood} -> ${expected}`, () => {
-      assert.equal(deriveState({ stored, session, report, isCommitGood }), expected);
+  for (const [stored, session, report, isCommitGood, expected, isPromptOpen = false] of ROWS) {
+    it(`${stored} / session ${session} / report ${report?.kind} / good ${isCommitGood} / prompt ${isPromptOpen} -> ${expected}`, () => {
+      assert.equal(deriveState({ stored, session, isPromptOpen, report, isCommitGood }), expected);
     });
   }
+});
+
+describe('toTurnState', () => {
+  const question = { kind: 'blocked', text: 'q' };
+
+  for (const [status, state, report, expected] of [
+    ['idle', 'working', question, 'done'], // Claude Code guessed that more follows, for example after a handoff
+    ['idle', 'working', undefined, 'working'], // a session that has just started also lists like this
+    ['busy', 'working', question, 'working'],
+    ['idle', 'blocked', question, 'blocked'],
+    [undefined, 'stopped', question, 'stopped'],
+  ]) {
+    it(`${status} ${state} / report ${report?.kind} -> ${expected}`, () => {
+      assert.equal(toTurnState({ status, state }, report), expected);
+    });
+  }
+
+  it('has no state for a session that is not listed', () => {
+    assert.equal(toTurnState(undefined, question), undefined);
+  });
 });
 
 describe('parseReport', () => {

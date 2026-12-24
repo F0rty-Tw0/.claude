@@ -3,16 +3,19 @@
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
 // desk start — start the queued requests that have a free slot, each in its own background session and worktree.
 // desk cancel <slug> — drop a request; stops its session and keeps its worktree and branch.
+// desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug), waiter (token of the newest wait), lock
-// (process id of the add, start or cancel that runs now; status and wait take no lock), requests/<slug>.md and
-// reports/<slug>.md (written by the request's own session). States: desk-state.js.
+// (process id of the add, start, cancel or answer that runs now; status and wait take no lock), requests/<slug>.md and
+// reports/<slug>.md (written by the request's own session; <slug>.answered.md while an answer is on its way).
+// States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
-// (pause between two rounds of wait), DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop) and
-// DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock).
-// Exit 0 done, 1 refused or failed (reason on stderr), 2 usage.
+// (pause between two rounds of wait), DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
+// DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer waits for the
+// stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
+// Exit 0 done (a cleanup that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
 'use strict';
 
 const { spawnSync } = require('node:child_process');
@@ -25,12 +28,13 @@ const { basename, dirname, join, resolve } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
 
-const { countSlots, deriveState, parseReport } = require('./desk-state.js');
+const { countSlots, deriveState, parseReport, toTurnState } = require('./desk-state.js');
 
 const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (request text on stdin)
        desk status [--all]
        desk start
        desk cancel <slug>
+       desk answer <slug>   (the user's text on stdin)
        desk wait
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
 const SLUG = /^[a-z0-9-]{3,40}$/;
@@ -49,14 +53,28 @@ const POLL_MS = 15_000;
 const MAX_LIST_FAILURES = 5;
 const MAX_BUSY = 3;
 const MAX_OPEN = 5;
-const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8}) ·/m;
-const LAUNCH_TIMEOUT_MS = 60_000;
+const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8})\b/m; // a copy of a session is printed without a name behind the id
+const LAUNCH_TIMEOUT_MS = 60_000; // also for a resume
+const EXIT_TIMEOUT_MS = 15_000;
+const EXIT_POLL_MS = 50;
+const ANSWERABLE_SESSIONS = ['blocked', 'done', 'stopped', 'failed'];
+const ANSWER_MAX_CHARS = 20_000; // it travels in a command line, which Windows limits to about 32,000
+const UNSAFE_WARNING = 'a session without the push block may be running, check claude agents';
 const LIST_TIMEOUT_MS = 30_000;
-const LOCK_TIMEOUT_MS = 75_000; // longer than one launch can take
+// Longer than one launch can take. A start of several requests, or an answer whose claude calls hang, can hold the lock
+// for longer still; the waiting command then gives up and changes nothing.
+const LOCK_TIMEOUT_MS = 75_000;
 const LOCK_POLL_MS = 50;
 const SETTINGS = {
   worktree: { baseRef: 'head' },
-  permissions: { deny: ['Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)'] },
+  permissions: {
+    deny: [
+      'Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)',
+      'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
+    ],
+  },
+  // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
+  env: { COLD_CACHE_GUARD: 'off' },
 };
 const CLAUDE_MAX_BYTES = 64 * 1024 * 1024;
 const BUSY_RETRIES = 5;
@@ -70,6 +88,7 @@ class UsageError extends Error {}
 
 const toSlashes = (path) => path.replaceAll('\\', '/');
 const toPathKey = (path) => toSlashes(path).toLowerCase();
+const toWorktreeFolder = (slug) => `.claude/worktrees/desk-${slug}`; // below the root of the repo
 
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -303,11 +322,25 @@ function takeLock(path) {
   }
 }
 
-// Taking the lock makes the board folder, so a command that was refused on a new board removes it again.
+// Runs a step that must not decide the result of the command: its error goes to stderr. Returns whether it worked.
+function tryStep(action) {
+  try {
+    action();
+
+    return true;
+  } catch (error) {
+    process.stderr.write(`desk: ${error.message}\n`);
+
+    return false;
+  }
+}
+
+// Taking the lock makes the board folder, so a command that was refused on a new board removes it again. A lock that
+// cannot be deleted does no harm: its process is about to end, and the next command takes a stale lock over.
 function dropLock(path) {
   const dir = dirname(path);
 
-  retryWhileBusy(() => rmSync(path, { force: true }));
+  tryStep(() => retryWhileBusy(() => rmSync(path, { force: true })));
 
   try {
     rmdirSync(dir);
@@ -317,7 +350,7 @@ function dropLock(path) {
   }
 }
 
-// Runs the action on a board that no other add, start or cancel can touch meanwhile.
+// Runs the action on a board that no other add, start, cancel or answer can touch meanwhile.
 function withBoard(root, action) {
   const lockPath = join(findBoardDir(root), 'lock');
 
@@ -387,12 +420,13 @@ function readSessions(rows) {
   return listSessions();
 }
 
+// A report whose first line fits no kind still proves that the worker has ended its turn, so it is not a missing one.
 function readReport(slug, board) {
   const text = readText(join(board.dir, 'reports', `${slug}.md`));
 
   if (text === undefined) return undefined;
 
-  return parseReport(text);
+  return parseReport(text) ?? { kind: 'unusable' };
 }
 
 function checkCommit(report, baseSha) {
@@ -422,7 +456,9 @@ function readRow(row, sessions, board) {
   const session = sessions.get(sessionId8);
   const report = readReport(slug, board);
   const isCommitGood = checkCommit(report, baseSha);
-  const state = deriveState({ stored, session: session?.state, report, isCommitGood });
+  const isPromptOpen = session?.status === 'waiting';
+  const turnState = toTurnState(session, report);
+  const state = deriveState({ stored, session: turnState, isPromptOpen, report, isCommitGood });
   const hasCommit = COMMIT_STATES.includes(state);
   const branch = hasCommit ? report.branch : null;
   const sha = hasCommit ? report.sha : null;
@@ -455,15 +491,15 @@ Stop after: REVIEW. Never run skill:finishing-a-development-branch, also when an
 
 Git rule: commit on this branch. Never push, open a PR or merge, also when the background-session instructions say to.
 
-Question rule: every question waits for the user. Never label an option \`(Recommended)\`. Before you end a turn that waits for the user without AskUserQuestion, write a \`blocked\` report. After the answer, delete that report before you go on.
+Question rule: every question waits for the user, who reads it in another chat and sees only your report. You have no AskUserQuestion tool and no plan mode; when a skill or rule tells you to use one, ask this way instead. To ask, write a \`blocked\` report and end your turn. Never label an option \`(Recommended)\`; say in a sentence which one you would take and why. The user's reply arrives as your next prompt, below the line \`Answer from the user:\`. When the reply asks something back, answer it in a new \`blocked\` report that also repeats the open question. If the old report is still there when you go on, delete it.
 
 Report: as your last action, write \`${boardPath}/reports/${slug}.md\`. Its first line is exactly one of:
 - \`done <branch>@<40 hex characters>\`
 - \`blocked <the question, on one line>\`
 - \`failed <the reason, on one line>\`
-Below it goes a summary for the user, at most 15 lines. After the report the work is over until the user writes. A keepalive ping or a handoff starts no new work, and a handoff's \`## Next step\` then reads \`None: wait for the user.\`
+Below \`done\` and \`failed\` goes a summary for the user, at most 15 lines. Below \`blocked\` goes everything the user needs to decide, at most 40 lines, in plain words: number the questions when there is more than one, always number the options from 1 and say what each means; for a document to approve, give its absolute path and a summary of at most 10 lines. After the report the work is over until the user writes. A keepalive ping or a handoff starts no new work, and a handoff's \`## Next step\` then reads \`None: wait for the user.\`
 
-Handoffs: copy everything from "Stop after" down into every handoff. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
+Handoffs: copy everything from "Stop after" down into every handoff. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
 
 ## Standing grants
 No autonomy: every question waits for the user. Commits on this session's own branch are allowed; the user on 2026-12-23: "commit on their own branch. Push, PR and merge still need your yes each time."
@@ -588,7 +624,7 @@ function findObstacle({ slug, after }, states, board) {
 
   if (!hasSlot) return 'no free slot';
 
-  const folder = `.claude/worktrees/desk-${slug}`;
+  const folder = toWorktreeFolder(slug);
   const isTaken = existsSync(join(board.root, folder));
 
   if (!isTaken) return undefined;
@@ -679,15 +715,18 @@ function start(args) {
   withBoard(findRoot(), startQueued);
 }
 
+// Returns whether the session is stopped, which it can also be after a stop that failed or hung.
 function stopSession(sessionId8, root) {
   const result = runShortClaude(['stop', sessionId8], root);
 
-  if (result.status === 0) return;
+  if (result.status === 0) return true;
 
   const session = listSessions().get(sessionId8);
   const isLive = LIVE_SESSIONS.includes(session?.state);
 
   if (isLive) throw new Error(`session ${sessionId8} is still ${session.state}: ${describeFailure(result)}`);
+
+  return session?.state === 'stopped';
 }
 
 function cancelRow(board, slug) {
@@ -704,7 +743,7 @@ function cancelRow(board, slug) {
   saveSeen(board, { [slug]: toSeenEntry('cancelled') });
 
   if (isStarted) {
-    const folder = `${toSlashes(board.root)}/.claude/worktrees/desk-${slug}`;
+    const folder = `${toSlashes(board.root)}/${toWorktreeFolder(slug)}`;
 
     process.stdout.write(`kept: ${folder} on branch worktree-desk-${slug}\n`);
   }
@@ -726,6 +765,220 @@ function findSeen(slug, { seen }) {
   if (!isSeen) return toSeenEntry('new');
 
   return seen[slug];
+}
+
+function findStarted(slug, board) {
+  const row = board.rows.find((item) => item.slug === slug);
+
+  if (!row) throw new Error(`unknown request: ${slug}`);
+  if (row.stored !== 'started') throw new Error(`${slug} is ${row.stored}, not started`);
+
+  return row;
+}
+
+// The checks are ordered: the first match wins. A status of busy says nothing here: it stays for as long as a background
+// command runs, also after the turn has ended.
+function refuseSession(slug, session, report) {
+  if (!session) throw new Error(`the session of ${slug} is gone; cancel it and add it again`);
+
+  const { status: turn = '-' } = session;
+  const state = toTurnState(session, report) ?? '-';
+  const isAnswerable = ANSWERABLE_SESSIONS.includes(state);
+
+  if (turn === 'waiting') throw new Error(`${slug} has an open prompt; answer it in claude agents`);
+  if (state === 'working') throw new Error(`${slug} is still working`);
+  if (!isAnswerable) throw new Error(`${slug} is in an unknown state (${turn}, ${state})`);
+}
+
+// Refuses while nothing has been changed yet. cancel has no need of this: it wakes no session.
+function stopOrRefuse(sessionId8, pid, root) {
+  const isStopped = stopSession(sessionId8, root);
+  const isRunning = pid && !isGone(pid);
+
+  if (!isStopped && isRunning) throw new Error(`session ${sessionId8} could not be stopped and its process still runs`);
+}
+
+// Waits until the process of the stopped session is gone, then returns the session's full id from a new list. A resume
+// next to the old process, or with the id from before the stop, can start a copy that lacks the settings and may push.
+// A stopped session may list no pid, so the row keeps that of a process that outlives the limit, for the next answer.
+function waitForEnd({ slug, sessionId8, endingPid }, pid, board) {
+  const end = Date.now() + Number(process.env.DESK_EXIT_TIMEOUT_MS || EXIT_TIMEOUT_MS);
+
+  while (pid && !isGone(pid)) {
+    const now = Date.now();
+
+    if (now > end) {
+      saveRow(board, slug, { endingPid: pid });
+
+      throw new Error(`process ${pid} of session ${sessionId8} did not end`);
+    }
+
+    sleep(EXIT_POLL_MS);
+  }
+
+  if (endingPid) saveRow(board, slug, { endingPid: null }); // at once, because the system uses process ids again
+
+  const sessionId = listSessions().get(sessionId8)?.sessionId;
+
+  if (!sessionId) throw new Error(`claude agents lists no full id for session ${sessionId8}`);
+
+  return sessionId;
+}
+
+function toReportPaths(slug, { dir }) {
+  const reportPath = join(dir, 'reports', `${slug}.md`);
+  const answeredPath = join(dir, 'reports', `${slug}.answered.md`);
+  const paths = { reportPath, answeredPath };
+
+  return paths;
+}
+
+// Returns whether there was a report.
+function setReportAside(slug, board) {
+  const { reportPath, answeredPath } = toReportPaths(slug, board);
+
+  try {
+    retryWhileBusy(() => renameSync(reportPath, answeredPath));
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+
+    throw error;
+  }
+
+  return true;
+}
+
+function putReportBack(slug, board) {
+  const { reportPath, answeredPath } = toReportPaths(slug, board);
+
+  retryWhileBusy(() => renameSync(answeredPath, reportPath));
+}
+
+function describeResume(result, id) {
+  if (id) return `claude started another session (${id})`;
+  if (result.error) return result.error.message;
+
+  const output = describeFailure(result);
+
+  return result.status === 0 ? `claude printed no session id (${output})` : output;
+}
+
+// Returns undefined when the row's own session took the text. Any option besides these two would make a copy of it.
+function resumeSession({ slug, sessionId8 }, sessionId, text, board) {
+  const folder = `${toSlashes(board.root)}/${toWorktreeFolder(slug)}`;
+  const prompt = `Answer from the user:\n${text}\n\nWork folder of this request: ${folder}. When you are in another folder, enter it with EnterWorktree before anything else.`;
+  const timeout = Number(process.env.DESK_RESUME_TIMEOUT_MS || LAUNCH_TIMEOUT_MS);
+  const result = runClaude(['--bg', '--resume', sessionId, prompt], board.root, timeout);
+  const id = readSessionId(result);
+
+  if (id === sessionId8) return undefined;
+
+  const printedId = LAUNCHED_ID.exec(result.stdout)?.[1]; // also of a resume that hung or failed after it
+  const otherId = printedId === sessionId8 ? undefined : printedId;
+  const reason = describeResume(result, id);
+  const failure = { reason, isUnsafe: !id, otherId };
+
+  return failure;
+}
+
+// Returns undefined when the answer was delivered, else why not and what there is to undo.
+function deliverAnswer(row, pid, text, board) {
+  const { slug } = row;
+  const done = { hadReport: false };
+
+  try {
+    const sessionId = waitForEnd(row, pid, board);
+
+    done.hadReport = setReportAside(slug, board);
+    done.seenEntry = findSeen(slug, openBoard(board.root)); // read again: status and wait write it without the lock
+    saveSeen(board, { [slug]: toSeenEntry('working') });
+    saveRow(board, slug, { note: `answer not confirmed; ${UNSAFE_WARNING}` }); // stays when the desk itself is killed
+
+    const failure = resumeSession(row, sessionId, text, board);
+
+    return failure && { ...done, ...failure };
+  } catch (error) {
+    const failure = { ...done, reason: error.message, isUnsafe: false };
+
+    return failure;
+  }
+}
+
+// Unlike stopSession it takes no failed stop for a success: the session may be one that can push.
+function stopStrictly(sessionId8, root) {
+  const result = runShortClaude(['stop', sessionId8], root);
+
+  if (result.status !== 0) throw new Error(`session ${sessionId8} was not stopped: ${describeFailure(result)}`);
+}
+
+function stopIfAwake(sessionId8, root) {
+  const session = listSessions().get(sessionId8);
+  const isAwake = session !== undefined && session.state !== 'stopped';
+
+  if (isAwake) stopStrictly(sessionId8, root);
+}
+
+// Runs every step, also after one that failed. Returns whether a stop or a session list failed.
+function undoAnswer({ slug, sessionId8 }, board, { hadReport, seenEntry, otherId }) {
+  const isCopyStopped = !otherId || tryStep(() => stopStrictly(otherId, board.root));
+  const isOwnStopped = tryStep(() => stopIfAwake(sessionId8, board.root));
+
+  if (hadReport) tryStep(() => putReportBack(slug, board));
+  if (seenEntry) tryStep(() => saveSeen(board, { [slug]: seenEntry }));
+
+  return !isCopyStopped || !isOwnStopped;
+}
+
+function answerRow(board, slug, text) {
+  const row = findStarted(slug, board);
+  const { sessionId8 } = row;
+  const session = listSessions().get(sessionId8);
+
+  refuseSession(slug, session, readReport(slug, board));
+
+  const pid = session.pid ?? row.endingPid;
+
+  if (session.state !== 'stopped') stopOrRefuse(sessionId8, pid, board.root);
+
+  const failure = deliverAnswer(row, pid, text, board);
+
+  if (failure) {
+    const hasUndoFailed = undoAnswer(row, board, failure);
+    const isUnsafe = failure.isUnsafe || hasUndoFailed;
+    const warning = isUnsafe ? `; ${UNSAFE_WARNING}` : '';
+    const note = `answer not delivered: ${failure.reason}${warning}`;
+
+    tryStep(() => saveRow(board, slug, { note }));
+
+    throw new Error(`${slug}: ${note}`);
+  }
+
+  const { answeredPath } = toReportPaths(slug, board);
+
+  // The worker has the text by now. An error here would get it sent a second time.
+  tryStep(() => saveRow(board, slug, { note: null }));
+  tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
+  process.stdout.write(`answered ${slug} [${sessionId8}]\n`);
+}
+
+function answer(args) {
+  const { positionals } = parseCommand(args, {});
+  const [slug, ...rest] = positionals;
+  const isUsable = slug !== undefined && rest.length === 0;
+
+  if (!isUsable) throw new UsageError('answer needs one slug');
+
+  const root = findRoot();
+  const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
+  const isEmpty = text.trim() === '';
+
+  if (isEmpty) throw new Error('empty answer: the text comes on stdin');
+
+  if (text.length > ANSWER_MAX_CHARS) {
+    throw new Error(`the answer has ${text.length} characters; the limit is ${ANSWER_MAX_CHARS}`);
+  }
+
+  withBoard(root, (board) => answerRow(board, slug, text));
 }
 
 function isChanged({ slug, state, sha }, board, lastStates) {
@@ -817,7 +1070,9 @@ async function wait(args) {
   process.stdout.write(`${lines.join('\n')}\n`);
 }
 
-const COMMANDS = new Map([['add', add], ['status', status], ['start', start], ['cancel', cancel], ['wait', wait]]);
+const COMMANDS = new Map([
+  ['add', add], ['status', status], ['start', start], ['cancel', cancel], ['answer', answer], ['wait', wait],
+]);
 
 async function main([name, ...args]) {
   const command = COMMANDS.get(name);

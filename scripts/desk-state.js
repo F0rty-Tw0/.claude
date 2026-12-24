@@ -3,6 +3,9 @@
 //   waiting    needs an answer from the user      working    the session's turn is running
 //   ready      reported done, commit is good      check      reported done, commit is not good
 //   failed     crashed, gone or reported failed   stalled    the turn ended without a usable report
+// An open prompt always reads waiting. A session that lists as blocked without one has ended its turn: its report decides,
+// and without a usable report it reads waiting, not stalled.
+// A session that lists as idle and working reads by its report when it has one, see toTurnState.
 // The checks in deriveState are ordered: the first match wins.
 'use strict';
 
@@ -34,9 +37,19 @@ function parseReport(text) {
   return textReport;
 }
 
-function deriveState({ stored, session, report, isCommitGood }) {
+// Claude Code guesses the state from the last words of a turn, and can guess `working` for one that has ended, for good. An
+// idle session with a report, usable or not, counts as ended: a report is the worker's last action, and `desk answer` moves
+// the old one away. Without a report the session may have just started, or be about to go on.
+function toTurnState(session, report) {
+  const { status, state } = session ?? {};
+  const hasEnded = status === 'idle' && state === 'working' && report !== undefined;
+
+  return hasEnded ? 'done' : state;
+}
+
+function deriveState({ stored, session, isPromptOpen, report, isCommitGood }) {
   if (stored !== 'started') return stored;
-  if (session === 'blocked') return 'waiting';
+  if (isPromptOpen) return 'waiting';
   if (session === 'working') return 'working';
   if (report?.kind === 'done') return isCommitGood ? 'ready' : 'check';
 
@@ -45,6 +58,7 @@ function deriveState({ stored, session, report, isCommitGood }) {
   if (isSessionDead) return 'failed';
   if (report?.kind === 'blocked') return 'waiting';
   if (report?.kind === 'failed') return 'failed';
+  if (session === 'blocked') return 'waiting';
 
   return 'stalled';
 }
@@ -57,4 +71,4 @@ function countSlots(states) {
   return slots;
 }
 
-module.exports = { countSlots, deriveState, parseReport };
+module.exports = { countSlots, deriveState, parseReport, toTurnState };

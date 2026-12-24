@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { text as readText } from 'node:stream/consumers';
@@ -12,7 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 const SCRIPT = join(import.meta.dirname, 'desk');
 const tempRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'desk-')));
 const FAKE_CLAUDE = `
-const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync, writeSync } = require('node:fs');
 const { join } = require('node:path');
 const file = (name) => join(__dirname, name);
 const read = (name) => readFileSync(file(name), 'utf8');
@@ -70,13 +72,52 @@ function launch() {
 
 // Longer than the limits the tests set, but it ends by itself if the desk sets none.
 function hang(name) {
-  if (existsSync(file(name))) sleep(6000);
+  if (existsSync(file(name))) sleep(20_000);
+}
+
+function isAlive(pid) {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
+
+// writeSync, because a copy may hang after this line and is then killed.
+function copy() {
+  save([...rows, { id: 'fa8dbe2a', kind: 'background', state: 'working', status: 'busy' }]);
+  writeSync(1, 'backgrounded · fa8dbe2a\\n');
+  hang('resume-hang');
+}
+
+function resume(sessionId) {
+  const row = rows.find((item) => item.sessionId === sessionId);
+  const wake = (changes) => save(rows.map((item) => (item === row ? { ...item, ...changes } : item)));
+  if (row?.endedPid) writeFileSync(file('alive-at-resume'), String(isAlive(row.endedPid)));
+  for (let left = 1000; left > 0 && existsSync(file('resume-hold')); left -= 1) sleep(20);
+  if (existsSync(file('resume-fail'))) return fail(read('resume-fail'));
+  if (existsSync(file('resume-no-id'))) return console.log('ok');
+  if (!row || existsSync(file('resume-other-id'))) return copy();
+  if (existsSync(file('resume-hang'))) {
+    wake({ state: read('resume-hang') });
+    return hang('resume-hang');
+  }
+  wake({ state: 'working', status: 'busy' });
+  console.error('note: woke session ' + row.id + ' with its saved options (--name, --permission-mode, --settings, --model).');
+  console.log('backgrounded · ' + row.id + ' · ' + row.name);
+}
+
+function toStopped({ status, pid, firstSessionId, ...row }) {
+  return { ...row, state: 'stopped', sessionId: firstSessionId ?? row.sessionId, endedPid: pid ?? row.endedPid };
 }
 
 function stop(id) {
   hang('stop-hang');
   if (existsSync(file('stop-fail'))) return fail('stop failed\\n');
-  save(rows.map((row) => (row.id === id ? { ...row, state: 'stopped' } : row)));
+  if (existsSync(file('stop-writes'))) writeFileSync(read('stop-writes'), 'blocked Newer question?\\n');
+  const pid = rows.find((row) => row.id === id)?.pid;
+  save(rows.map((row) => (row.id === id ? toStopped(row) : row)));
+  if (pid && !existsSync(file('stop-keeps-process'))) process.kill(pid);
   console.log('stopped ' + id);
 }
 
@@ -87,7 +128,8 @@ if (args.join(' ') === 'agents --json --all') {
   const list = agentsFails() ? null : listed();
   if (list === null) fail('no session list\\n');
   else console.log(JSON.stringify(list));
-} else if (args[0] === '--bg') launch();
+} else if (args[1] === '--resume') resume(args[2]);
+else if (args[0] === '--bg') launch();
 else if (args[0] === 'stop') stop(args[1]);
 else fail('unexpected arguments\\n');
 `;
@@ -122,6 +164,32 @@ fs.writeFileSync = (path, ...rest) => {
     if (error.code === 'EEXIST') signal('finds-lock');
     throw error;
   }
+};
+`;
+// Loaded with --require: once a resume has run, the file named in HELD_FILE can be neither replaced nor deleted.
+const HOLDS_FILE = `
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const { basename } = require('node:path');
+const { spawnSync } = childProcess;
+const { renameSync, rmSync } = fs;
+let isHeld = false;
+function refuse(path) {
+  const isTarget = basename(String(path)) === process.env.HELD_FILE;
+  if (isHeld && isTarget) throw Object.assign(new Error('EPERM: ' + path), { code: 'EPERM' });
+}
+childProcess.spawnSync = (command, args, options) => {
+  const result = spawnSync(command, args, options);
+  if (args.includes('--resume')) isHeld = true;
+  return result;
+};
+fs.renameSync = (from, to) => {
+  refuse(to);
+  return renameSync(from, to);
+};
+fs.rmSync = (path, options) => {
+  refuse(path);
+  return rmSync(path, options);
 };
 `;
 const GONE_PID = '999999999'; // above the highest process id of every system
@@ -178,6 +246,12 @@ function boardDir(home, repo) {
 // bg-hold (a launch lasts as long as this file exists), stop-fail, stop-hang, sessions-queue.json (one list per call, null
 // fails, the last one repeats) and replaces (path of the waiter file, to overwrite it during the session list). A launch
 // leaves request-at-launch there, a copy of the request file. The input of `desk` may be a promise: stdin then stays open.
+// A session row may have sessionId, firstSessionId (its sessionId from the stop on, as after a handoff), pid and status.
+// `stop` kills the process `pid`, unless stop-keeps-process exists, and moves it to endedPid; the resume writes to
+// alive-at-resume whether that process still runs. A resume with an unknown sessionId makes the copy fa8dbe2a, and so
+// does resume-other-id. resume-fail (text for stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds
+// the state its session wakes in, or, next to resume-other-id, makes the copy hang. stop-writes holds the path of a report,
+// which every stop overwrites with a newer question.
 function world() {
   made += 1;
 
@@ -285,7 +359,87 @@ function queueSessions(w, states) {
 
 const callsOf = (w, name) => w.calls().filter(({ args }) => args[0] === name);
 const launches = (w) => callsOf(w, '--bg');
+const resumes = (w) => launches(w).filter(({ args }) => args[1] === '--resume');
 const stops = (w) => callsOf(w, 'stop');
+const stoppedIds = (w) => stops(w).map(({ args }) => args[1]);
+
+const SESSION_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
+const FIRST_SESSION_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
+const QUESTION = 'blocked Which provider?\n1. A\n2. B\n';
+const UNSAFE = /; a session without the push block may be running, check claude agents$/;
+
+// Ends by itself, should the test run be killed.
+function spawnIdle() {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+
+  children.add(child);
+  child.on('close', () => children.delete(child));
+
+  return child;
+}
+
+// One started row with an open question; its session has ended its turn and its process still runs.
+function answerWorld(session = {}) {
+  const w = world();
+  const child = spawnIdle();
+  const idle = {
+    id: '00000001', name: 'desk-abc', kind: 'background', sessionId: SESSION_ID, pid: child.pid, status: 'idle', state: 'blocked',
+  };
+
+  writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), note: 'old note' }]);
+  writeSeen(w, { abc: { state: 'waiting', sha: null } });
+  w.sessions([{ ...idle, ...session }]);
+  w.report('abc', QUESTION);
+
+  return { ...w, child };
+}
+
+const put = (w, name, text = '') => writeFileSync(join(w.fake, name), text);
+const sessionsOf = (w) => JSON.parse(readFileSync(join(w.fake, 'sessions.json'), 'utf8'));
+const answer = (w, options) => w.desk(['answer', 'abc'], { input: '2\n', ...options });
+const stateOf = async (w) => (await w.desk(['status'])).stdout.split('  ')[1];
+
+function reportFiles(w) {
+  const dir = join(w.dir, 'reports');
+
+  return Object.fromEntries(readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]));
+}
+
+function boardFiles(w) {
+  const texts = ['board.json', 'seen.json'].map((name) => readFileSync(join(w.dir, name), 'utf8'));
+
+  return [...texts, reportFiles(w)];
+}
+
+async function assertRefused(w, reason, options) {
+  const before = boardFiles(w);
+
+  const r = await answer(w, options);
+
+  assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: ${reason}\n` });
+  assert.deepEqual(boardFiles(w), before);
+  assert.deepEqual(resumes(w), []);
+}
+
+// Returns the note. `during` runs while the answer does.
+async function assertUndone(w, reason, { during, ...options } = {}) {
+  const reports = reportFiles(w);
+  const seenEntry = w.seen().abc;
+  const answering = answer(w, options);
+  await during?.();
+
+  const r = await answering;
+
+  const [{ note, stored }] = w.board();
+  assert.deepEqual([r.status, r.stdout, stored], [1, '', 'started'], r.stderr);
+  assert.match(note, reason);
+  assert.ok(note.startsWith('answer not delivered: '), note);
+  assert.ok(r.stderr.endsWith(`desk: abc: ${note}\n`), r.stderr);
+  assert.deepEqual(reportFiles(w), reports);
+  assert.deepEqual(w.seen().abc, seenEntry);
+
+  return note;
+}
 
 function startedRows(w, count) {
   const ids = Array.from({ length: count }, (_, index) => String(index + 1).padStart(8, '0'));
@@ -451,9 +605,14 @@ describe('desk', { concurrency: 4 }, () => {
     const w = world();
     await addAll(w, ['abc']);
 
-    assert.match(w.requestFile('abc'), /^Stop after: REVIEW\. Never run skill:finishing-a-development-branch/m);
-    assert.match(w.requestFile('abc'), /^Git rule: .*Never push, open a PR or merge/m);
-    assert.match(w.requestFile('abc'), /^Question rule: every question waits for the user\. Never label an option/m);
+    const text = w.requestFile('abc');
+    assert.match(text, /^Stop after: REVIEW\. Never run skill:finishing-a-development-branch/m);
+    assert.match(text, /^Git rule: .*Never push, open a PR or merge/m);
+    assert.match(text, /^Question rule: every question waits for the user, who reads it in another chat and sees only your report\./m);
+    assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
+    assert.match(text, /below the line `Answer from the user:`/);
+    assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
+    assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
   it('refuses ~/.claude as root and a folder outside git', async () => {
@@ -523,7 +682,7 @@ describe('desk', { concurrency: 4 }, () => {
     writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), startedRow(w, 'ccc', '00000003')]);
     w.sessions([
       { id: '00000001', state: 'failed' },
-      { id: '00000002', state: 'blocked', waitingFor: 'permission prompt' },
+      { id: '00000002', state: 'blocked', status: 'waiting', waitingFor: 'permission prompt' },
       { id: '00000003', state: 'blocked' },
     ]);
     w.report('aaa', 'blocked Which provider?\n');
@@ -533,8 +692,8 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal((await w.desk(['status'])).stdout, [
       'aaa  failed  auto  [00000001]',
       'bbb  waiting  auto  [00000002]  permission prompt',
-      'ccc  waiting  auto  [00000003]',
-      '2 waiting, 1 failed',
+      'ccc  failed  auto  [00000003]  tests red',
+      '1 waiting, 2 failed',
       '',
     ].join('\n'));
   });
@@ -645,7 +804,9 @@ describe('desk', { concurrency: 4 }, () => {
     const settings = JSON.parse(call.args[8]);
     assert.deepEqual(settings.permissions.deny, [
       'Bash(git push *)', 'PowerShell(git push *)', 'Bash(gh pr create *)', 'PowerShell(gh pr create *)',
+      'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
+    assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
     assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\.$/);
     assert.ok(w.requestFile('abc').includes('x\nBase: mine\n')); // the user's own line stays
@@ -852,13 +1013,13 @@ describe('desk', { concurrency: 4 }, () => {
     ['a running process', String(process.pid), `process ${process.pid} `],
     ['a process that is still writing it', '', 'process unknown '],
   ]) {
-    it(`add, start and cancel give up on a lock of ${name}, status and wait take none`, async () => {
+    it(`add, start, cancel and answer give up on a lock of ${name}, status and wait take none`, async () => {
       const w = workingWorld('working');
       const lock = join(w.dir, 'lock');
       const before = w.board();
       writeFileSync(lock, holder);
 
-      for (const args of [['add', 'new', '--mode', 'auto'], ['start'], ['cancel', 'abc']]) {
+      for (const args of [['add', 'new', '--mode', 'auto'], ['start'], ['cancel', 'abc'], ['answer', 'abc']]) {
         const r = await w.desk(args, { input: 'x', env: { DESK_LOCK_TIMEOUT_MS: '200' } });
 
         assert.deepEqual([r.status, r.stdout], [1, ''], args[0]);
@@ -959,6 +1120,481 @@ process.kill = () => {
       assert.match(r.stderr, status === 0 ? /^$/ : /stop failed/);
     });
   }
+
+  it('answer wakes the same session with the text unchanged and the work folder below it', async () => {
+    const w = answerWorld({ firstSessionId: FIRST_SESSION_ID });
+    const text = '2, but "quoted" & 100 %PATH%\n/clear is no command here\nAnswer from the user:\nWork folder of this request: mine\n';
+
+    const r = await w.desk(['answer', 'abc'], { input: `${text}\n`, cwd: w.subfolder() });
+
+    assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
+    const root = w.repo.replaceAll('\\', '/');
+    const prompt = `Answer from the user:\n${text}\n\nWork folder of this request: ${root}/.claude/worktrees/desk-abc. When you are in another folder, enter it with EnterWorktree before anything else.`;
+    assert.deepEqual(resumes(w).map(({ args, cwd }) => ({ args, cwd })), [{ args: ['--bg', '--resume', FIRST_SESSION_ID, prompt], cwd: w.repo }]);
+    assert.deepEqual(w.seen().abc, { state: 'working', sha: null });
+    assert.equal(w.board()[0].note, null);
+    assert.deepEqual(readdirSync(join(w.dir, 'reports')), []);
+  });
+
+  for (const [status, state, reason] of [
+    ['waiting', 'blocked', 'abc has an open prompt; answer it in claude agents'],
+    ['busy', 'working', 'abc is still working'],
+    ['idle', 'paused', 'abc is in an unknown state (idle, paused)'],
+    ['not', 'listed', 'the session of abc is gone; cancel it and add it again'],
+  ]) {
+    it(`answer refuses a session that is ${status} ${state}`, async () => {
+      const w = answerWorld({ status, state });
+      if (state === 'listed') w.sessions([]);
+
+      await assertRefused(w, reason);
+
+      assert.deepEqual(stops(w), []);
+    });
+  }
+
+  for (const [state, session, stopCount] of [
+    ['idle blocked', { status: 'idle', state: 'blocked' }, 1],
+    ['idle done', { status: 'idle', state: 'done' }, 1],
+    ['busy blocked', { status: 'busy', state: 'blocked' }, 1], // the turn has ended, a background command still runs
+    ['busy done', { status: 'busy', state: 'done' }, 1],
+    ['idle working with a report', { status: 'idle', state: 'working' }, 1],
+    ['failed', { status: undefined, pid: undefined, state: 'failed' }, 1],
+    ['stopped', { status: undefined, pid: undefined, state: 'stopped' }, 0],
+  ]) {
+    it(`answer goes to a session that is ${state}`, async () => {
+      const w = answerWorld(session);
+
+      assert.deepEqual(await answer(w), { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
+      assert.deepEqual([stops(w).length, resumes(w).length], [stopCount, 1]);
+    });
+  }
+
+  it('answer refuses a session that is idle working and has written no report', async () => {
+    const w = answerWorld({ status: 'idle', state: 'working' });
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    await assertRefused(w, 'abc is still working');
+  });
+
+  it('status shows the question of a session that is idle although it lists as working', async () => {
+    const w = answerWorld({ status: 'idle', state: 'working' });
+
+    assert.equal(await stateOf(w), 'waiting');
+  });
+
+  it('a report without a usable first line still ends the turn of a session that is idle working', async () => {
+    const w = answerWorld({ status: 'idle', state: 'working' });
+    writeFileSync(join(w.dir, 'reports', 'abc.md'), '# Report\nblocked Which one?\n');
+
+    assert.equal(await stateOf(w), 'stalled');
+    assert.equal((await answer(w)).status, 0);
+  });
+
+  it('answer refuses when the stop fails and the session is still live', async () => {
+    const w = answerWorld();
+    put(w, 'stop-fail');
+
+    await assertRefused(w, 'session 00000001 is still blocked: stop failed');
+  });
+
+  it('answer refuses when the stop of an ended session fails and its process still runs', async () => {
+    const w = answerWorld({ state: 'done' });
+    put(w, 'stop-fail');
+
+    await assertRefused(w, 'session 00000001 could not be stopped and its process still runs');
+  });
+
+  it('answer refuses a failed stop also when only the row still knows the process', async () => {
+    const w = answerWorld({ state: 'done', pid: undefined });
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), endingPid: w.child.pid }]);
+    put(w, 'stop-fail');
+
+    await assertRefused(w, 'session 00000001 could not be stopped and its process still runs');
+  });
+
+  it('answer goes on after a failed stop when no process runs', async () => {
+    const w = answerWorld({ state: 'done', pid: undefined });
+    put(w, 'stop-fail');
+
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+  });
+
+  it('answer waits for the process when the stop fails but the session reads stopped', async () => {
+    const w = answerWorld({ state: 'done' });
+    const [session] = sessionsOf(w);
+    const stopped = { ...session, state: 'stopped', pid: undefined };
+    put(w, 'stop-fail');
+    put(w, 'sessions-queue.json', JSON.stringify([[session], [stopped]]));
+
+    await assertUndone(w, /process \d+ .*did not end/, { env: { DESK_EXIT_TIMEOUT_MS: '300' } });
+
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+    assert.deepEqual(resumes(w), []);
+  });
+
+  it('answer refuses a queued, a cancelled and an unknown request', async () => {
+    const w = answerWorld();
+
+    for (const stored of ['queued', 'cancelled']) {
+      writeBoard(w, [{ slug: 'abc', stored }]);
+      await assertRefused(w, `abc is ${stored}, not started`);
+    }
+    writeBoard(w, []);
+    await assertRefused(w, 'unknown request: abc');
+    assert.deepEqual(w.calls(), []);
+  });
+
+  it('answer refuses an empty and a too long text before it takes the lock', async () => {
+    const w = answerWorld();
+    const env = { DESK_LOCK_TIMEOUT_MS: '200' };
+    writeFileSync(join(w.dir, 'lock'), String(process.pid));
+
+    for (const input of ['', ' \n']) await assertRefused(w, 'empty answer: the text comes on stdin', { input, env });
+    await assertRefused(w, 'the answer has 20001 characters; the limit is 20000', { input: 'x'.repeat(20_001), env });
+    assert.deepEqual(w.calls(), []);
+  });
+
+  it('answer needs exactly one slug', async () => {
+    const w = answerWorld();
+
+    for (const slugs of [[], ['abc', 'def']]) {
+      const r = await w.desk(['answer', ...slugs], { input: '2' });
+
+      assert.equal(r.status, 2);
+      assert.match(r.stderr, /answer needs one slug\nusage: /);
+    }
+    assert.deepEqual(w.calls(), []);
+  });
+
+  for (const [name, input, sent] of [
+    ['CRLF', '2\r\n\r\n', '2\r\n'],
+    ['none there', '2', '2'],
+    ['after 20,000 characters', `${'x'.repeat(20_000)}\n`, 'x'.repeat(20_000)],
+  ]) {
+    it(`answer drops only the last line break: ${name}`, async () => {
+      const w = answerWorld();
+
+      assert.equal((await answer(w, { input })).status, 0);
+
+      const [{ args }] = resumes(w);
+      assert.ok(args[3].startsWith(`Answer from the user:\n${sent}\n\nWork folder of this request: `), args[3].slice(0, 100));
+    });
+  }
+
+  it('answer resumes only once the old process is gone', async () => {
+    const w = answerWorld();
+    put(w, 'stop-keeps-process');
+    const answering = answer(w);
+    await until(() => stops(w).length === 1);
+    await delay(1000);
+
+    w.child.kill();
+
+    assert.equal((await answering).status, 0);
+    assert.equal(readFileSync(join(w.fake, 'alive-at-resume'), 'utf8'), 'false');
+  });
+
+  it('answer records working and sets the report aside before it resumes', async () => {
+    const w = answerWorld();
+    put(w, 'resume-hold');
+    const answering = answer(w);
+    await until(() => resumes(w).length === 1);
+
+    assert.deepEqual(w.seen().abc, { state: 'working', sha: null });
+    assert.deepEqual(reportFiles(w), { 'abc.answered.md': QUESTION });
+
+    rmSync(join(w.fake, 'resume-hold'));
+    assert.equal((await answering).status, 0);
+  });
+
+  it('answer gives up on a process that does not end', async () => {
+    const w = answerWorld();
+    put(w, 'stop-keeps-process');
+
+    const note = await assertUndone(w, /process \d+ .*did not end/, { env: { DESK_EXIT_TIMEOUT_MS: '300' } });
+
+    assert.doesNotMatch(note, UNSAFE);
+    assert.deepEqual(resumes(w), []);
+    assert.equal(await stateOf(w), 'failed');
+  });
+
+  it('answer sent again still waits for the process that outlived the first one', async () => {
+    const w = answerWorld();
+    const options = { env: { DESK_EXIT_TIMEOUT_MS: '300' } };
+    put(w, 'stop-keeps-process');
+
+    await assertUndone(w, /process \d+ .*did not end/, options);
+    assert.deepEqual([sessionsOf(w)[0].pid, w.board()[0].endingPid], [undefined, w.child.pid]);
+    await assertUndone(w, /process \d+ .*did not end/, options);
+
+    assert.equal(w.board()[0].endingPid, w.child.pid);
+    assert.deepEqual(resumes(w), []);
+  });
+
+  it('answer forgets the old process once it is gone, also when the resume then fails', async () => {
+    const w = answerWorld({ state: 'stopped', pid: undefined });
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), endingPid: w.child.pid }]);
+    put(w, 'resume-fail', 'no such session\n');
+    w.child.kill();
+    await once(w.child, 'close');
+
+    await assertUndone(w, /no such session/);
+
+    assert.equal(w.board()[0].endingPid, null);
+  });
+
+  it('answer leaves a warning on the row until the resume is confirmed', async () => {
+    const w = answerWorld();
+    put(w, 'resume-hold');
+    const answering = answer(w);
+    await until(() => resumes(w).length === 1);
+
+    assert.equal(w.board()[0].note, 'answer not confirmed; a session without the push block may be running, check claude agents');
+
+    rmSync(join(w.fake, 'resume-hold'));
+    assert.equal((await answering).status, 0);
+    assert.equal(w.board()[0].note, null);
+  });
+
+  for (const name of ['board.json', 'abc.answered.md', 'lock']) {
+    it(`answer counts as sent when ${name} is busy after the resume`, async () => {
+      const w = answerWorld();
+
+      const r = await answer(w, { env: { ...preload(w, HOLDS_FILE), HELD_FILE: name } });
+
+      assert.deepEqual([r.status, r.stdout], [0, 'answered abc [00000001]\n'], r.stderr);
+      assert.match(r.stderr, /^desk: EPERM: .*\n$/);
+      assert.equal(resumes(w).length, 1);
+    });
+  }
+
+  for (const [name, toLast] of [
+    ['is missing from the second list', () => []],
+    ['has no full id in the second list', (session) => [{ ...session, state: 'stopped', sessionId: undefined }]],
+  ]) {
+    it(`answer resumes nothing when the session ${name}`, async () => {
+      const w = answerWorld();
+      const [session] = sessionsOf(w);
+      put(w, 'sessions-queue.json', JSON.stringify([[session], toLast(session)]));
+
+      const note = await assertUndone(w, /lists no full id for session 00000001/);
+
+      assert.doesNotMatch(note, UNSAFE);
+      assert.deepEqual(resumes(w), []);
+    });
+  }
+
+  it('answer undoes what it did when the resume cannot even start', async () => {
+    const w = answerWorld();
+
+    const note = await assertUndone(w, /null bytes/, { input: '2\0\n' });
+
+    assert.doesNotMatch(note, UNSAFE);
+    assert.deepEqual(resumes(w), []);
+  });
+
+  it('answer that fails leaves the set-aside report of an earlier run where it is', async () => {
+    const w = answerWorld({ state: 'done' });
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+    w.report('abc.answered', QUESTION);
+    put(w, 'resume-fail', 'no such session\n');
+
+    await assertUndone(w, /no such session/);
+  });
+
+  it('answer that fails puts back the state recorded while the old process ended', async () => {
+    const w = answerWorld();
+    const newer = { state: 'failed', sha: null };
+    put(w, 'stop-keeps-process');
+    put(w, 'resume-fail', 'no such session\n');
+    const answering = answer(w);
+    await until(() => stops(w).length === 1);
+
+    writeSeen(w, { abc: newer });
+    w.child.kill();
+
+    assert.equal((await answering).status, 1);
+    assert.equal(resumes(w).length, 1);
+    assert.deepEqual(w.seen().abc, newer);
+  });
+
+  for (const [name, lastState, isUnsafe] of [
+    ['resumes nothing when the second session list fails', 'stopped', false],
+    ['warns when the session list fails in the undo too', null, true],
+  ]) {
+    it(`answer ${name}`, async () => {
+      const w = answerWorld();
+      const [session] = sessionsOf(w);
+      const lastList = lastState && [{ ...session, state: lastState }];
+      put(w, 'sessions-queue.json', JSON.stringify([[session], null, lastList]));
+
+      const note = await assertUndone(w, /claude agents failed: no session list/);
+
+      assert.equal(UNSAFE.test(note), isUnsafe, note);
+      assert.deepEqual(resumes(w), []);
+    });
+  }
+
+  it('answer can be sent again after a failed resume', async () => {
+    const w = answerWorld();
+    put(w, 'resume-fail', 'no such session\nsecond line\n');
+
+    const note = await assertUndone(w, /: no such session; /);
+
+    assert.match(note, UNSAFE);
+    assert.equal(await stateOf(w), 'failed');
+    rmSync(join(w.fake, 'resume-fail'));
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+    assert.equal(w.board()[0].note, null);
+    assert.equal(stops(w).length, 1);
+  });
+
+  it('answer stops a copy of the session', async () => {
+    const w = answerWorld();
+    put(w, 'resume-other-id');
+
+    const note = await assertUndone(w, /another session.*fa8dbe2a/);
+
+    assert.doesNotMatch(note, UNSAFE);
+    assert.deepEqual(stoppedIds(w), ['00000001', 'fa8dbe2a']);
+  });
+
+  it('answer stops a copy whose resume then hangs', async () => {
+    const w = answerWorld();
+    put(w, 'resume-other-id');
+    put(w, 'resume-hang');
+
+    const note = await assertUndone(w, /ETIMEDOUT/, { env: { DESK_RESUME_TIMEOUT_MS: '5000' } });
+
+    assert.match(note, UNSAFE);
+    assert.deepEqual(stoppedIds(w), ['00000001', 'fa8dbe2a']);
+  });
+
+  it('answer warns about a copy that cannot be stopped', async () => {
+    const w = answerWorld();
+    put(w, 'resume-other-id');
+    put(w, 'resume-hold');
+
+    async function during() {
+      await until(() => resumes(w).length === 1);
+      put(w, 'stop-fail');
+      rmSync(join(w.fake, 'resume-hold'));
+    }
+
+    assert.match(await assertUndone(w, /another session.*fa8dbe2a/, { during }), UNSAFE);
+  });
+
+  it('answer warns when the resume prints no id', async () => {
+    const w = answerWorld();
+    put(w, 'resume-no-id');
+
+    assert.match(await assertUndone(w, /no session id \(ok\)/), UNSAFE);
+  });
+
+  for (const state of ['working', 'done']) {
+    it(`answer stops a session that woke and reads ${state} while the resume hangs`, async () => {
+      const w = answerWorld();
+      put(w, 'resume-hang', state);
+
+      const note = await assertUndone(w, /ETIMEDOUT/, { env: { DESK_RESUME_TIMEOUT_MS: '5000' } });
+
+      assert.match(note, UNSAFE);
+      assert.deepEqual(stoppedIds(w), ['00000001', '00000001']);
+      assert.equal(await stateOf(w), 'failed');
+    });
+  }
+
+  it('answer puts the old report back over a newer one of the woken session', async () => {
+    const w = answerWorld();
+    put(w, 'resume-fail', 'no such session\n');
+    put(w, 'resume-hold');
+
+    async function during() {
+      await until(() => resumes(w).length === 1);
+      w.report('abc', 'blocked Newer question?\n');
+      rmSync(join(w.fake, 'resume-hold'));
+    }
+
+    await assertUndone(w, /no such session/, { during });
+  });
+
+  it('answer puts the old report back only after the woken session is stopped', async () => {
+    const w = answerWorld();
+    const [session] = sessionsOf(w);
+    put(w, 'resume-fail', 'no such session\n');
+    put(w, 'resume-hold');
+
+    async function during() {
+      await until(() => resumes(w).length === 1);
+      w.sessions([{ ...session, pid: undefined, state: 'working' }]);
+      put(w, 'stop-writes', join(w.dir, 'reports', 'abc.md'));
+      rmSync(join(w.fake, 'resume-hold'));
+    }
+
+    await assertUndone(w, /no such session/, { during });
+
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000001']);
+  });
+
+  it('a ready row reads ready again after a failed answer', async () => {
+    const w = answerWorld({ state: 'done' });
+    const sha = w.commitOn('work');
+    w.report('abc', `done work@${sha}\n`);
+    writeSeen(w, { abc: { state: 'ready', sha } });
+    put(w, 'resume-fail', 'no such session\n');
+
+    await assertUndone(w, /no such session/);
+
+    assert.equal(await stateOf(w), 'ready');
+  });
+
+  it('a ready row reads ready with the new sha after an answer that asks for a change', async () => {
+    const w = answerWorld({ state: 'done' });
+    w.report('abc', `done work@${w.commitOn('work')}\n`);
+
+    assert.equal((await answer(w)).status, 0);
+    assert.equal(await stateOf(w), 'working');
+
+    const sha = w.commitOn('work');
+    w.report('abc', `done work@${sha}\n`);
+    w.sessions([{ id: '00000001', state: 'done' }]);
+    assert.equal((await w.desk(['status'])).stdout, `abc  ready  auto  [00000001]  work@${sha}\n1 ready\n`);
+  });
+
+  it('two answers at once resume the session once', async () => {
+    const w = answerWorld();
+    put(w, 'resume-hold');
+    const first = answer(w);
+    await until(() => resumes(w).length === 1);
+    const second = answer(w, { env: preload(w, SIGNALS) });
+    await until(() => existsSync(join(w.fake, 'finds-lock')));
+
+    rmSync(join(w.fake, 'resume-hold'));
+
+    assert.equal((await first).stdout, 'answered abc [00000001]\n');
+    assert.deepEqual(await second, { status: 1, stdout: '', stderr: 'desk: abc is still working\n' });
+    assert.equal(resumes(w).length, 1);
+  });
+
+  it('answer goes to a stalled row, which has no report', async () => {
+    const w = answerWorld({ state: 'done' });
+    rmSync(join(w.dir, 'reports'), { recursive: true });
+
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+  });
+
+  it('wait reports the next question after an answer, not the answer itself', async () => {
+    const w = answerWorld();
+    assert.equal((await answer(w)).status, 0);
+    const listCount = callsOf(w, 'agents').length;
+    const waiting = w.desk(['wait']);
+    await until(() => callsOf(w, 'agents').length >= listCount + 2);
+
+    w.report('abc', 'blocked Which region?\n');
+    w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
+
+    assert.equal((await waiting).stdout, 'abc: working -> waiting Which region?\n');
+  });
 
   it('start and cancel record only their own rows as seen', async () => {
     const w = world();
@@ -1131,7 +1767,12 @@ describe('orchestrator role', () => {
   });
   it('names only desk commands that exist', () => {
     const named = new Set([...body.matchAll(/scripts\/desk ([a-z]+)/g)].map((m) => m[1]));
-    assert.deepEqual([...named].sort(), ['add', 'cancel', 'start', 'status', 'wait']);
+    assert.deepEqual([...named].sort(), ['add', 'answer', 'cancel', 'start', 'status', 'wait']);
+  });
+  it('passes answers on and gives none of its own', () => {
+    assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
+    assert.match(body, /Never answer for the user/);
+    assert.doesNotMatch(body, /open the session in `claude agents` to continue it/);
   });
   it('starts the waiter before the status in a fresh context', () => {
     assert.ok(body.indexOf('scripts/desk wait') < body.indexOf('scripts/desk status'));
