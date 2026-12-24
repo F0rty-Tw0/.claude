@@ -11,6 +11,9 @@ const hook = fileURLToPath(new URL('./cold-cache.js', import.meta.url));
 const dir = mkdtempSync(join(tmpdir(), 'cold-cache-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
+// Guard settings dropped: scripts/desk starts its workers with COLD_CACHE_GUARD=off, which would silence the hook here.
+const { COLD_CACHE_GUARD, COLD_CACHE_MIN_TOKENS, ...outer } = process.env;
+
 const ago = (s) => new Date(Date.now() - s * 1000).toISOString();
 const response = (id, secondsAgo, { read = 0, write = 0, hour = true, sidechain = false } = {}) => JSON.stringify({
   type: 'assistant', isSidechain: sidechain, timestamp: ago(secondsAgo),
@@ -33,7 +36,7 @@ const transcript = (...lines) => {
 const run = ({ file, session }, prompt, env = {}) => {
   const r = spawnSync('node', [hook], {
     input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, transcript_path: file, prompt }),
-    env: { ...process.env, TMPDIR: dir, TEMP: dir, TMP: dir, ...env },
+    env: { ...outer, TMPDIR: dir, TEMP: dir, TMP: dir, ...env },
     encoding: 'utf8',
   });
   assert.strictEqual(r.status, 0, r.stderr);
