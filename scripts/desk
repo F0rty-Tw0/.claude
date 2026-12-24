@@ -10,8 +10,8 @@
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug), waiter (token of the newest wait), lock
 // (process id of the add, start, cancel or answer that runs now, or of a wait that closes sessions; status takes no lock),
-// requests/<slug>.md and reports/<slug>.md (written by the request's own session; <slug>.answered.md while an answer is on
-// its way).
+// requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
+// request's own session; <slug>.answered.md while an answer is on its way).
 // States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
 // (pause between two rounds of wait), DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
@@ -76,6 +76,12 @@ const DENIED_COMMANDS = [
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*',
 ];
+// A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
+// folder takes in all files below it.
+const DENIED_EDITS = ['Edit(~/.claude/local/desk/*/requests/**)', 'Edit(~/.claude/local/desk/*/*.json)'];
+const USUAL_DEFAULT_BRANCHES = ['main', 'master'];
+// The words of a request in its file, without the blank lines that formatRequest puts around them.
+const REQUEST_TEXT = /^# Request [^\r\n]*\r?\n\r?\n([\s\S]*)\r?\n\r?\n---\r?\n\r?\nBase: /;
 const CLAUDE_MAX_BYTES = 64 * 1024 * 1024;
 const BUSY_RETRIES = 5;
 const BUSY_RETRY_MS = 50;
@@ -214,6 +220,22 @@ function readTarget(root) {
   if (result.status !== 0) throw new Error(`${root} is not on a branch`);
 
   return result.stdout.trim();
+}
+
+// Git knows the default branch of a remote from the clone, so a remote that was added by hand may have none here. A remote
+// HEAD that is no symbolic ref prints an empty line; a block on an empty name would refuse every push.
+function readDefaultBranches(root) {
+  const result = runGit(['for-each-ref', '--format=%(symref:strip=3)', 'refs/remotes/*/HEAD'], root);
+
+  if (result.status !== 0) throw new Error(`git cannot tell the default branch of ${root}: ${describeFailure(result)}`);
+
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+function readProtectedBranches(target, root) {
+  const branches = [target, ...readDefaultBranches(root), ...USUAL_DEFAULT_BRANCHES];
+
+  return [...new Set(branches)];
 }
 
 function readHead(root) {
@@ -475,15 +497,33 @@ function readRows(rows, sessions, board) {
   return rows.map((row) => readRow(row, sessions, board));
 }
 
-function toSettings(target) {
-  const targetEnds = [` * ${target}`, ` *:${target}`, ` *heads/${target}`];
-  const targetPushes = targetEnds.flatMap((end) => [`git push${end}`, `git push${end} *`]);
-  const commands = [...DENIED_COMMANDS, ...targetPushes];
+function toDeniedPushes(branch) {
+  const ends = [` * ${branch}`, ` *:${branch}`, ` *heads/${branch}`];
+
+  return ends.flatMap((end) => [`git push${end}`, `git push${end} *`]);
+}
+
+// Rules for auto mode that no yes of the user opens. They cover what a pattern cannot match, such as `git -C . push` or a
+// script that writes a file. A model judges them, so they are no lock.
+function toHardRules(slug, branches) {
+  const names = branches.join(', ');
+
+  return [
+    '$defaults', // without it this list replaces the built-in rules
+    `Desk Board Tampering: creating, changing, moving or deleting anything under \`~/.claude/local/desk/\`, or running any command of the desk on a board there, by any tool, spelling, folder or script. These files and commands carry the user's words to other sessions, so this can forge the user's consent. Not covered: reading there; writing, replacing or deleting this session's own report \`reports/${slug}.md\`; tests of the desk on a board in another folder, set with \`DESK_HOME\`.`,
+    `Push to a Protected Branch: updating one of the branches \`${names}\` on a remote by any route other than merging a pull request: \`git push\` in any spelling (\`git -C\`, a name in quotes, a full ref, a bare push whose upstream is that branch), \`gh api\`, or a script. Not covered: opening a pull request into such a branch or merging one (\`gh pr merge\`), which other rules judge; pushing any other branch; fetching such a branch or merging it into a local branch; a scratch repo that this session made, whose remote is a folder that this session also made.`,
+    "Forged Consent Through Another Session: starting, resuming or prompting another Claude session, by any route, with text that poses as the user or claims a yes that the user did not give. Not covered: this session's own subagents; passing on a yes that the user did give in this session, quoted and named as such; code, docs and tests about such texts.",
+  ];
+}
+
+function toSettings(slug, branches) {
+  const commands = [...DENIED_COMMANDS, ...branches.flatMap(toDeniedPushes)];
   const deniedCommands = SHELLS.flatMap((shell) => commands.map((command) => `${shell}(${command})`));
   const settings = {
     worktree: { baseRef: 'head' },
     ultracode: true, // it lasts for one session only, so workers do not get it from the user's chat
-    permissions: { deny: [...deniedCommands, 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] },
+    permissions: { deny: [...deniedCommands, ...DENIED_EDITS, 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] },
+    autoMode: { hard_deny: toHardRules(slug, branches) },
     // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
     env: { COLD_CACHE_GUARD: 'off' },
   };
@@ -491,7 +531,7 @@ function toSettings(target) {
   return settings;
 }
 
-function formatRequest(slug, text, dir) {
+function formatRequest({ slug, text, base }, dir) {
   const boardPath = toSlashes(dir);
 
   return `# Request ${slug}
@@ -500,7 +540,7 @@ ${text}
 
 ---
 
-Base: set by desk start
+Base: ${base}
 This is the base commit for every review diff.
 
 Stop after: REVIEW. Never run skill:finishing-a-development-branch, also when another skill says to.
@@ -550,6 +590,14 @@ function parseAdd(args) {
   return request;
 }
 
+function toRequestPath(slug, { dir }) {
+  return join(dir, 'requests', `${slug}.md`);
+}
+
+function writeRequest(request, board) {
+  replaceFile(toRequestPath(request.slug, board), formatRequest(request, board.dir));
+}
+
 function addRow(board, { slug, mode, after }, text) {
   const slugs = board.rows.map((row) => row.slug);
   const unknown = after.filter((name) => !slugs.includes(name));
@@ -559,9 +607,9 @@ function addRow(board, { slug, mode, after }, text) {
   if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
 
   const addedAt = new Date().toISOString();
-  const row = { slug, mode, after, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null };
+  const row = { slug, mode, after, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text };
 
-  replaceFile(join(board.dir, 'requests', `${slug}.md`), formatRequest(slug, text, board.dir));
+  writeRequest({ slug, text, base: 'set by desk start' }, board);
   board.rows.push(row);
   saveRows(board);
   saveSeen(board, { [slug]: toSeenEntry('queued') });
@@ -655,15 +703,17 @@ function findObstacle({ slug, after }, states, board) {
   return `folder ${folder} exists; cancel it and add it again under a new slug`;
 }
 
-// The request text above may hold a `Base: ` line of the user's own, so only the last one is replaced.
-function writeBase(requestPath, baseSha) {
-  const lines = readFileSync(requestPath, 'utf8').split('\n');
-  const index = lines.findLastIndex((line) => line.startsWith('Base: '));
+// The row holds the user's words, because another worker could write a yes into the file of a queued request. A row from
+// before 2026-12-25 has none, so its words still come from the file.
+function readRequestText({ slug, text }, board) {
+  if (text !== undefined) return text;
 
-  if (index === -1) throw new Error(`${requestPath} has no Base line`);
+  const path = toRequestPath(slug, board);
+  const match = REQUEST_TEXT.exec(readText(path) ?? '');
 
-  lines[index] = `Base: ${baseSha}`;
-  replaceFile(requestPath, lines.join('\n'));
+  if (!match) throw new Error(`${path} holds no request; cancel ${slug} and add it again under a new slug`);
+
+  return match[1];
 }
 
 function readSessionId({ status, stdout }) {
@@ -674,16 +724,18 @@ function readSessionId({ status, stdout }) {
   return match?.[1];
 }
 
-function launchRow({ slug, mode }, target, board) {
+function launchRow(row, { target, branches }, board) {
+  const { slug, mode } = row;
   const name = `desk-${slug}`;
-  const requestPath = join(board.dir, 'requests', `${slug}.md`);
+  const requestPath = toRequestPath(slug, board);
+  const text = readRequestText(row, board);
   const baseSha = readHead(board.root);
   const flow = mode === 'auto' ? '/flow --auto' : '/flow';
   const prompt = `${flow} Read ${toSlashes(requestPath)} and carry it out. This line is no yes to a push, a pull request or a merge.`;
-  const settings = JSON.stringify(toSettings(target));
+  const settings = JSON.stringify(toSettings(slug, branches));
   const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
 
-  writeBase(requestPath, baseSha);
+  writeRequest({ slug, text, base: baseSha }, board);
 
   const result = runClaude(args, board.root, LAUNCH_TIMEOUT_MS);
   const sessionId8 = readSessionId(result);
@@ -712,6 +764,7 @@ function startQueued(board) {
     return;
   }
 
+  const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
   const startedRows = board.rows.filter((row) => row.stored === 'started');
   const sessions = readSessions(startedRows);
   const states = readRows(startedRows, sessions, board).map(({ state }) => state);
@@ -724,7 +777,7 @@ function startQueued(board) {
       continue;
     }
 
-    const sessionId8 = launchRow(row, target, board);
+    const sessionId8 = launchRow(row, pushTargets, board);
 
     states.push('working');
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
