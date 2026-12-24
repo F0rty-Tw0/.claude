@@ -829,21 +829,23 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(call.args[9], /^\/flow Read \S.*requests\/abc\.md and carry it out\.$/);
   });
 
-  it('starts 3 of 4, and the 4th once one is waiting', async () => {
+  it('starts 5 of 6, and the 6th once one is waiting', async () => {
     const w = world();
-    await addAll(w, ['aaa', 'bbb', 'ccc', 'ddd']);
+    await addAll(w, ['aaa', 'bbb', 'ccc', 'ddd', 'eee', 'fff']);
 
     assert.equal((await w.desk(['start'])).stdout, [
-      'started aaa [00000001]', 'started bbb [00000002]', 'started ccc [00000003]', 'ddd: no free slot', '',
+      'started aaa [00000001]', 'started bbb [00000002]', 'started ccc [00000003]', 'started ddd [00000004]',
+      'started eee [00000005]', 'fff: no free slot', '',
     ].join('\n'));
 
-    w.sessions([{ id: '00000001', state: 'blocked' }, { id: '00000002', state: 'working' }, { id: '00000003', state: 'working' }]);
-    assert.equal((await w.desk(['start'])).stdout, 'started ddd [00000004]\n');
+    const working = ['00000002', '00000003', '00000004', '00000005'].map((id) => ({ id, state: 'working' }));
+    w.sessions([{ id: '00000001', state: 'blocked' }, ...working]);
+    assert.equal((await w.desk(['start'])).stdout, 'started fff [00000006]\n');
   });
 
-  it('never has more than 5 open', async () => {
+  it('never has more than 10 open', async () => {
     const w = world();
-    const rows = startedRows(w, 5);
+    const rows = startedRows(w, 10);
     writeBoard(w, [...rows, { slug: 'next' }]);
     w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'blocked' })));
 
@@ -856,15 +858,15 @@ describe('desk', { concurrency: 4 }, () => {
 
   it('ready and failed rows free both limits', async () => {
     const w = world();
-    const rows = startedRows(w, 5);
+    const rows = startedRows(w, 10);
     const sha = w.commitOn('work');
     await addAll(w, ['next']); // writes the request file
     writeBoard(w, [...rows, { slug: 'next' }]);
     w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'done' })));
-    for (const { slug } of rows.slice(0, 3)) w.report(slug, `done work@${sha}\n`);
-    for (const { slug } of rows.slice(3)) w.report(slug, 'failed tests red\n');
+    for (const { slug } of rows.slice(0, 5)) w.report(slug, `done work@${sha}\n`);
+    for (const { slug } of rows.slice(5)) w.report(slug, 'failed tests red\n');
 
-    assert.equal((await w.desk(['start'])).stdout, 'started next [00000006]\n');
+    assert.equal((await w.desk(['start'])).stdout, 'started next [00000011]\n');
     assert.equal(callsOf(w, 'agents').length, 1);
   });
 
