@@ -1,0 +1,239 @@
+#!/usr/bin/env node
+// spec-shot <file.md> — turn a Markdown document into pictures the size of a phone screen, for reading it in the chat.
+// Prints the absolute path of each PNG, one per line, in page order. They stay in a new folder in the system's temp folder.
+// Needs Chrome and pdftoppm (poppler-utils). vendor/marked.umd.js is marked 18.4.4 from npm, unchanged.
+// Exit 0 done, 1 failed (reason on stderr), 2 usage.
+'use strict';
+
+const { spawnSync } = require('node:child_process');
+const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const { Marked } = require('./vendor/marked.umd.js');
+
+const USAGE = 'usage: spec-shot <file.md>';
+const CHROMES = [
+  'google-chrome', 'google-chrome-stable', 'chromium', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+];
+const TOOL_TIMEOUT_MS = 30_000; // two tools run, and the Bash call of the orchestrator ends after 120 s
+const MAX_TEMP_CHARS = 62; // Chrome adds 41 for a socket, whose path may have 103 on macOS and 107 on Linux
+const DOTS_PER_INCH = 216; // 2.25 picture pixels per CSS pixel
+const DEEP = Array(6).fill(':is(ul, ol, blockquote)').join(' ');
+// Colors as in skills/html-output/house.html, light theme.
+const STYLE = `
+@page {
+  size: 390px 844px;
+  margin: 28px 0 34px;
+  @bottom-center { content: counter(page) " / " counter(pages); font: 12px sans-serif; color: #475665; }
+}
+body { margin: 0; padding: 0 18px; font: 16px/1.5 Verdana, "DejaVu Sans", sans-serif; color: #16222d; overflow-wrap: anywhere; }
+h1, h2, h3, h4, h5, h6 { margin: 18px 0 6px; font-size: 17px; line-height: 1.25; break-after: avoid; }
+h1 { margin: 0 0 12px; font-size: 23px; }
+h2 { margin: 22px 0 8px; font-size: 19px; }
+ul { padding-left: 22px; }
+ol { padding-left: 44px; } /* room for the number; Chrome cuts what lies outside the page */
+li { margin: 5px 0; }
+code, pre { font-family: "DejaVu Sans Mono", Menlo, monospace; font-size: 13.5px; background: #edf1f4; }
+pre { padding: 8px; white-space: pre-wrap; }
+blockquote { margin: 8px 0; padding-left: 12px; border-left: 3px solid #275a87; }
+${DEEP} { padding-left: 0; border: 0; } /* deep nesting would push the text off the page */
+u { color: #275a87; }
+.row { margin: 8px 0; padding: 8px 10px; border: 1px solid #c1cbd4; border-radius: 6px; break-inside: avoid; }
+.cell + .cell { margin-top: 6px; }
+.cell > b { font-size: 13px; color: #475665; }
+`;
+// It stops scripts and loading, but not a redirect by a meta tag, so no HTML of the document may reach the page.
+const POLICY = "default-src 'none'; style-src 'unsafe-inline'";
+// Characters that show nothing or turn the text around them. The pictures name them instead.
+const HIDDEN = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]/gu;
+const CELL_END = /(?<=(?<!\\)(?:\\\\)*)\|/; // a bar behind an odd number of backslashes is text
+
+class UsageError extends Error {}
+
+const nameHidden = (char) => `[U+${char.codePointAt(0).toString(16).toUpperCase()}]`;
+
+// An entity such as &copy; stays as it is written, so it cannot bring in a hidden character.
+function escapeAll(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
+}
+
+function countCells(line) {
+  const cells = line.trim().replace(/^\|/, '').split(CELL_END);
+  const isClosed = cells.at(-1).trim() === '';
+
+  return isClosed ? cells.length - 1 : cells.length;
+}
+
+// The user approves a document from its pictures, so nothing in it may be missing there. Where marked would drop or change
+// text, these show it as it is written. marked calls them with its parser as `this`.
+const tokenizer = {
+  def() {
+    return undefined;
+  },
+  del(source) {
+    const isDouble = source.startsWith('~~');
+
+    return isDouble ? false : undefined; // false: marked's own version goes on
+  },
+};
+const renderer = {
+  html({ text, block }) {
+    const html = escapeAll(text);
+
+    return block ? `<pre>${html}</pre>\n` : html;
+  },
+  image({ text, title, href }) {
+    const parts = [text, title, href].filter(Boolean);
+
+    return escapeAll(`[picture: ${parts.join(' ')}]`);
+  },
+  link({ text, title, href, tokens }) {
+    const isShown = [text, `mailto:${text}`, `http://${text}`].includes(href);
+    const parts = [!isShown && href, title].filter(Boolean);
+    const target = parts.length > 0 ? ` (${parts.join(' ')})` : '';
+
+    return `<u>${this.parser.parseInline(tokens)}</u>${escapeAll(target)}`;
+  },
+  code({ text, lang = '' }) {
+    const hasMore = /\s/.test(lang.trim()); // more than the name of the language
+    const info = hasMore ? `${lang}\n` : '';
+
+    return `<pre><code>${escapeAll(info + text)}</code></pre>\n`;
+  },
+  // marked's own version prints the text behind an inline <pre>, <code>, <kbd> or <script> without escaping it.
+  text({ type, raw, text, tokens }) {
+    if (tokens) return this.parser.parseInline(tokens);
+
+    return escapeAll(type === 'text' ? raw : text); // in a text token marked has already turned entities into characters
+  },
+  // A wide table cannot be read on a phone, so each row becomes a box with the column names.
+  table({ header, rows, raw }) {
+    const lines = raw.trim().split('\n');
+    const hasLostCell = lines.some((line) => countCells(line) > header.length);
+
+    if (hasLostCell) return `<pre>${escapeAll(raw)}</pre>\n`;
+
+    const names = header.map(({ tokens }) => `<b>${this.parser.parseInline(tokens)}</b>`);
+    const toCell = ({ tokens }, index) => `<div class="cell">${names[index]}<div>${this.parser.parseInline(tokens)}</div></div>`;
+    const toBox = (cells) => `<div class="row">${cells.join('')}</div>\n`;
+
+    if (rows.length === 0) return toBox(names.map((name) => `<div class="cell">${name}</div>`));
+
+    return rows.map((row) => toBox(row.map(toCell))).join('');
+  },
+};
+const marked = new Marked({ gfm: true, renderer, tokenizer });
+
+function toHtml(markdown) {
+  const body = marked.parse(markdown.replace(HIDDEN, nameHidden));
+
+  return `<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="${POLICY}">
+<style>${STYLE}</style>
+${body}`;
+}
+
+// The real path decides, so a link named .md cannot put another file, such as one with a key, into the chat.
+function readDocument(path) {
+  const realPath = realpathSync(path);
+  const isMarkdown = realPath.endsWith('.md') && statSync(realPath).isFile();
+
+  if (!isMarkdown) throw new Error(`${realPath} is not a Markdown file (.md)`);
+
+  const markdown = readFileSync(realPath, 'utf8').replace(/^\ufeff/, '');
+  const isEmpty = markdown.trim() === '';
+
+  if (isEmpty) throw new Error(`${realPath} is empty`);
+
+  return markdown;
+}
+
+// Returns undefined when the tool is not installed.
+function runTool(command, args, workDir) {
+  const isShort = workDir.length <= MAX_TEMP_CHARS;
+  const tempDir = isShort ? { TMPDIR: workDir } : {}; // Chrome sometimes leaves folders in its temp folder
+  const env = { ...process.env, ...tempDir };
+  const result = spawnSync(command, args, { env, encoding: 'utf8', timeout: TOOL_TIMEOUT_MS, killSignal: 'SIGKILL' });
+
+  if (result.error?.code === 'ENOENT') return undefined;
+  if (result.error) throw new Error(`${command} failed: ${result.error.message}`);
+  if (result.status !== 0) throw new Error(`${command} failed: ${result.stderr.trim() || `exit ${result.status}`}`);
+
+  return result;
+}
+
+function printPdf(htmlPath, pdfPath, workDir) {
+  const profileDir = join(workDir, 'profile');
+  const url = pathToFileURL(htmlPath).href;
+  const args = [
+    '--headless', '--disable-gpu', '--no-first-run', '--disable-background-networking', '--no-pdf-header-footer',
+    `--user-data-dir=${profileDir}`, `--print-to-pdf=${pdfPath}`, url,
+  ];
+  const isFound = CHROMES.some((command) => runTool(command, args, workDir));
+
+  if (!isFound) throw new Error(`Chrome not found (tried ${CHROMES.join(', ')})`);
+
+  const hasPdf = existsSync(pdfPath);
+
+  if (!hasPdf) throw new Error('Chrome made no PDF');
+}
+
+function makePictures(markdown, dir) {
+  const workDir = join(dir, 'work');
+  const htmlPath = join(workDir, 'page.html');
+  const pdfPath = join(workDir, 'page.pdf');
+
+  mkdirSync(workDir);
+  writeFileSync(htmlPath, toHtml(markdown));
+  printPdf(htmlPath, pdfPath, workDir);
+
+  const args = ['-r', String(DOTS_PER_INCH), '-png', pdfPath, join(dir, 'page')];
+  const result = runTool('pdftoppm', args, workDir);
+
+  if (!result) throw new Error('pdftoppm not found; it is in the package poppler-utils (macOS: poppler)');
+
+  rmSync(workDir, { recursive: true, force: true, maxRetries: 5 }); // Chrome's helpers may still write for a moment
+
+  const names = readdirSync(dir).sort(); // pdftoppm pads the numbers, so the names sort in page order
+
+  if (names.length === 0) throw new Error('pdftoppm made no pictures');
+
+  return names.map((name) => join(dir, name));
+}
+
+function main(args) {
+  const [path] = args;
+
+  if (args.length !== 1) throw new UsageError(USAGE);
+
+  const markdown = readDocument(path);
+  const dir = mkdtempSync(join(tmpdir(), 'spec-shot-'));
+
+  try {
+    const paths = makePictures(markdown, dir);
+
+    process.stdout.write(`${paths.join('\n')}\n`);
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+
+    throw error;
+  }
+}
+
+function reportError(error) {
+  process.stderr.write(`spec-shot: ${error.message}\n`);
+  process.exitCode = error instanceof UsageError ? 2 : 1;
+}
+
+if (require.main === module) {
+  try {
+    main(process.argv.slice(2));
+  } catch (error) {
+    reportError(error);
+  }
+}
+
+module.exports = { toHtml };
