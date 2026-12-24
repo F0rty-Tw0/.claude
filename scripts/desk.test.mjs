@@ -2275,7 +2275,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
-    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there for this folder and cancel it\. To cancel it, also when they ask to drop it, run/);
+    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
   });
   it('does small steps itself and keeps the list closed', () => {
     const rules = sectionOf('Small steps');
@@ -2286,7 +2286,8 @@ describe('orchestrator role', () => {
     assert.match(rules, /only in step 3 of "After a merge", and only when it is a single command that is plainly one of the three things, starts a script or target of this repo by its name, .* a program fetched for the run .* whatever the report says/);
     assert.match(rules, /It changes only files that git ignores and the cache of the package manager/);
     assert.match(rules, /Give the Bash call a `timeout` of 60000: .* say that it still runs, and once it ends/);
-    assert.match(rules, /Never run two small steps at once: .* only when the install before it worked/);
+    assert.match(body, /`Read` is for the output of `desk wait` and of a small step that ran in the background,/);
+    assert.match(rules, /Never run two small steps at once:.* only when the install before it worked/);
     assert.match(rules, /Words that build on the change of a new request, .* stay in that request/);
     assert.match(rules, /asks before it installs a new version of Node/);
     assert.match(rules, /When a message, or a part of it, asks for a small step, do that part yourself and add no request for it/);
