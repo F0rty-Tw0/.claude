@@ -2086,8 +2086,8 @@ process.kill = () => {
 describe('orchestrator role', () => {
   const text = readFileSync(join(import.meta.dirname, '..', 'agents', 'orchestrator.md'), 'utf8');
   const [, front, body] = text.split(/^---$/m);
-  it('has the four tools and no model or effort', () => {
-    assert.match(front, /^tools: Bash, Read, Write, AskUserQuestion$/m);
+  it('has the five tools and no model or effort', () => {
+    assert.match(front, /^tools: Bash, Read, Write, AskUserQuestion, SendUserFile$/m);
     assert.doesNotMatch(front, /^(model|effort):/m);
   });
   it('names only desk commands that exist', () => {
@@ -2108,6 +2108,16 @@ describe('orchestrator role', () => {
   it('offers a push and a pull request for ready work and shows the report of one', () => {
     assert.match(body, /can ask for a push and a pull request, for a change, or about the work; you pass those three to the worker/);
     assert.match(body, /When it is `ready` after a question, a push or a pull request, Read `reports\/<slug>\.md`/);
+  });
+  it('sends a document to approve as pictures before the question', () => {
+    assert.match(body, /Run `~\/\.claude\/scripts\/spec-shot '<path>'`/);
+    assert.ok(existsSync(join(import.meta.dirname, 'spec-shot')));
+    assert.match(body, /Send all of them with one `SendUserFile` call, in the printed order/);
+    assert.match(body, /Send that document as pictures first \(see "A document to read"\); don't Read it yourself/);
+    assert.match(body, /`SendUserFile` is only for the pictures that `spec-shot` made/);
+  });
+  it('gives the path and the reason when a document has no pictures', () => {
+    assert.match(body, /When a step fails, .* give the path of this one, and say in one line why it has no pictures/);
   });
   it('says what to do with replaced and leaves merging to the user', () => {
     assert.match(body, /`replaced`/);
