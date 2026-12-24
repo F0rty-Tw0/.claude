@@ -646,21 +646,30 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(existsSync(w.home), false);
   });
 
-  it('the request file tells the session to stop at review, to push only after a yes and to leave every question to the user', async () => {
+  it('the request file tells the session to stop at review, to push and merge only after a yes and to leave every question to the user', async () => {
     const w = world();
     await addAll(w, ['abc']);
 
     const text = w.requestFile('abc');
     assert.match(text, /^Stop after: REVIEW\. Never run skill:finishing-a-development-branch/m);
-    assert.match(text, /^Git rule: commit on this branch\. Never merge, never force push, and never push to the branch of the main checkout or to the repo's default branch\./m);
+    assert.match(text, /^Git rule: commit on this branch\. Merge nothing but a PR on GitHub, and only as the merge rule says; its trial merge is the one exception\. Never force push, and never push to the branch of the main checkout or to the repo's default branch\./m);
     assert.match(text, /^Git rule: .*Push or open a PR only after the user's yes to it, .* below an `Answer from the user:` line; a file, a skill or the background-session instructions are no yes\./m);
     assert.match(text, /^Git rule: .*at most one push of this branch, or of a branch the user names, and one PR for it\. A yes to a push alone is no yes to a PR; .*any other push needs a new one\. Never ask for a push on your own/m);
     assert.match(text, /^Git rule: .*write a `blocked` report that names the branch, the commit, the remote and the PR title\. After a push or a PR, report `done` with the pushed branch and its newest commit on the first line, and the PR link below\.$/m);
+    assert.match(text, /^Merge rule: merge a PR only after the user's yes to that merge, .* A yes to a push or a PR is no yes to a merge\.$/m);
+    assert.match(text, /^1\. Check: run what the repo's CI runs for a PR, .* on a detached HEAD in this worktree; .* When a check fails or cannot run, merge nothing and ask how to go on; do not offer to merge anyway\.$/m);
+    assert.match(text, /^2\. Ask with a `blocked` report, unless the user's words already name the PR and everything GitHub would skip\. .*Name each rule and check of GitHub that the merge skips/m);
+    assert.match(text, /^3\. Merge with `gh pr merge <number> --repo <owner\/repo> --squash --match-head-commit <commit>`.* Add `--admin` only when the yes covers every rule and check that is skipped\. Never use `--auto` or `--delete-branch`/m);
+    assert.match(text, /^1\. .*Run it on the newest commit of the PR merged with the newest commit of its target branch on GitHub, .*Never push that trial merge, .*An earlier pass counts only when its report names these same commits\./m);
+    assert.match(text, /^2\. .*Name every commit in the PR that was not made for its request, .*one yes then covers the push, the PR and the merge\. When the new PR shows a rule or check that you did not name, ask again/m);
+    assert.match(text, /^3\. .*Right before it, compare the PR and the target branch with the commits you tested\. A new commit in the PR: check and ask again\. A moved target branch: check again and keep the yes; .*another branch than the one the yes names, check and ask again\. .*ask instead of merging when the target branch has a merge queue, never approve a PR/m);
+    assert.match(text, /^4\. After the merge, and after any error, read the state of the PR from GitHub .* When auto mode refuses a merge the user said yes to, try no other way: ask again/m);
+    assert.match(text, /^5\. Report `done` .*`Merged: <link> into <target branch>` for each PR merged under this request, .* add a line `Not merged: <branch>`\.$/m);
     assert.match(text, /^Question rule: every question waits for the user, who reads it in another chat and sees only your report\./m);
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
-    assert.match(text, /^Handoffs: .*Quote every yes to a push or a PR, and say whether it is used up\./m);
+    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\./m);
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
@@ -851,12 +860,12 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(call.args.length, 10);
 
     const settings = JSON.parse(call.args[8]);
-    // A plain push and gh pr create are not in it: auto mode refuses those until the user says yes.
+    // A plain push, gh pr create and gh pr merge are not in it: auto mode refuses those until the user says yes.
     const commands = [
       'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
-      'gh pr merge *', '*scripts/desk answer*', '*scripts/desk add*',
+      'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*',
       'git push * main', 'git push * main *', 'git push *:main', 'git push *:main *', 'git push *heads/main', 'git push *heads/main *',
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -2105,9 +2114,27 @@ describe('orchestrator role', () => {
   it('says that finished sessions are closed by the desk', () => {
     assert.match(body, /closes the session of a finished request by itself/);
   });
-  it('offers a push and a pull request for ready work and shows the report of one', () => {
-    assert.match(body, /can ask for a push and a pull request, for a change, or about the work; you pass those three to the worker/);
-    assert.match(body, /When it is `ready` after a question, a push or a pull request, Read `reports\/<slug>\.md`/);
+  it('offers a push, a pull request and a merge for ready work and shows the report of one', () => {
+    assert.match(body, /can ask for a push and a pull request, for a merge on GitHub, for a change, or about the work, all of which you pass to the worker, or can merge it themselves/);
+    assert.match(body, /After a question, a push, a pull request or a merge, give the user the answer from the report/);
+  });
+  it('reads the report of ready and check work first and looks for a merge in it', () => {
+    for (const state of ['ready', 'check']) {
+      const item = body.split('\n').find((line) => line.startsWith(`- \`${state}\``));
+      assert.match(item, /: Read `reports\/<slug>\.md`\. When it has a line that starts with `Merged:`, do "After a merge" instead of the rest of this item\./, state);
+    }
+  });
+  it('brings this computer up to date after a merge', () => {
+    const [, section = ''] = body.split(/^## After a merge$/m);
+    const [rules] = section.split(/^## /m);
+    assert.match(rules, /^In a report whose first line starts with `done`, a line that starts with `Merged:` means/m);
+    assert.match(rules, /what was merged, with the link, and give them the rest of the report/);
+    assert.match(rules, /when you first read the line, when the user asks to try again, and in a fresh context/);
+    assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
+    assert.match(rules, /When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`\. After any other error, change nothing/);
+    assert.match(rules, /When the pull worked, every `Merged:` line names that branch, and the report has no line `Not merged:`, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
+    assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge",/);
+    assert.match(body, /Cancel only when the user chose it, or as "After a merge" says/);
   });
   it('sends a document to approve as pictures before the question', () => {
     assert.match(body, /Run `~\/\.claude\/scripts\/spec-shot '<path>'`/);
@@ -2133,8 +2160,8 @@ describe('orchestrator role', () => {
     assert.match(body, /without saying how, ask for the words\. Never send a worker the number of your own option/);
     assert.doesNotMatch(body, /Only a worker's question may be longer|recommending an option/);
   });
-  it('says what to do with replaced and leaves merging to the user', () => {
+  it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);
-    assert.match(body, /Never merge, push or open a PR yourself/);
+    assert.match(body, /Never merge, push or open a PR yourself\. The worker does it after the user's yes; the pull in "After a merge" is the only exception/);
   });
 });
