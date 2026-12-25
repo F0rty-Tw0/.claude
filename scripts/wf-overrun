@@ -1,19 +1,27 @@
 #!/usr/bin/env node
-// wf-overrun <transcriptDir> [--now <ISO>] [--factor 2] [--watch <sec>] — list Workflow agents past factor × their Expected.
+// wf-overrun <transcriptDir> [--now <ISO>] [--factor 2] [--watch <sec> [--give-up 60]] — list Workflow agents past factor × their Expected.
 // <transcriptDir> is a run's `…/subagents/workflows/wf_<id>` dir: journal.jsonl plus agent-<id>.jsonl per agent.
-// Open agent = a `started` journal line with no `result` line. Start = first transcript record's timestamp;
-// Expected = `Expected: N min` in that record's message.content. Missing ones are reported on stderr
-// (`no-transcript <id>`, `no-expected <id>`) and skipped.
+// After a /clear or a resume, transcripts go to the same path under a sibling session folder: those are read too.
+// Open agent = a `started` journal line with no `result` or `failed` line (`failed`: it was stopped or died).
+// Its brief = the earliest user record that has a timestamp (the start) and `Expected: N min` in its
+// message.content. Missing ones are reported on stderr (`no-transcript <id>`, `no-expected <id>`) and skipped.
 // stdout: one row per overrun agent, `<agentId>\t<label>\t<elapsed>m of <expected>m` (elapsed floored).
 // Exit 0: rows printed. Exit 1: none. Exit 2: bad args, or (one-shot) no journal.
 // --watch <sec>: real clock (--now ignored), re-check every <sec>, retry a missing journal; exits 0 on the first rows.
+// It also ends, with the reason on stderr and exit 1, when no row can come any more (ages are file modification times):
+//   - run ended: no open agent, and the journal is quiet for 10 min (a script may still start its next agent);
+//   - gave up: no open agent has a brief, and the journal and their transcripts are quiet for --give-up <min>;
+//   - gave up: still no journal --give-up <min> after the watcher's start.
 'use strict';
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const USAGE = 'usage: wf-overrun <transcriptDir> [--now <ISO>] [--factor <n>] [--watch <sec>]';
+const USAGE = 'usage: wf-overrun <transcriptDir> [--now <ISO>] [--factor <n>] [--watch <sec> [--give-up <min>]]';
 const EXPECTED = /Expected: (\d+) min/;
+const RUN_ENDED_MIN = 10;
+// The brief is near the top of a transcript, which grows to tens of MB.
+const HEAD_BYTES = 1024 * 1024;
 
 function usage() {
   process.stderr.write(`${USAGE}\n`);
@@ -21,7 +29,7 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const opts = { dir: null, now: null, factor: 2, watch: null };
+  const opts = { dir: null, now: null, factor: 2, watch: null, giveUp: 60 };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = argv[i + 1];
@@ -37,6 +45,11 @@ function parseArgs(argv) {
     } else if (arg === '--watch') {
       if (!/^[1-9]\d*$/.test(value ?? '')) usage();
       opts.watch = Number(value);
+      i += 1;
+    } else if (arg === '--give-up') {
+      const giveUp = Number(value);
+      if (!(giveUp > 0)) usage();
+      opts.giveUp = giveUp;
       i += 1;
     } else if (!arg.startsWith('--') && opts.dir === null) {
       opts.dir = arg;
@@ -57,15 +70,41 @@ function parseLine(line) {
   }
 }
 
-function readRecords(file) {
-  const lines = fs.readFileSync(file, 'utf8').split('\n');
+function parseRecords(text) {
+  const records = text.split('\n').map(parseLine);
 
-  return lines.map(parseLine).filter((r) => r !== null && typeof r === 'object');
+  return records.filter((r) => r !== null && typeof r === 'object');
+}
+
+// Folders and files of other sessions can disappear at any moment: what cannot be read counts as absent.
+function orElse(fallback, read) {
+  try {
+    return read();
+  } catch {
+    return fallback;
+  }
+}
+
+function readHead(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buffer = Buffer.alloc(HEAD_BYTES);
+    const size = fs.readSync(fd, buffer, 0, HEAD_BYTES, 0);
+
+    return buffer.toString('utf8', 0, size);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function lastWrite(file) {
+  return orElse(0, () => fs.statSync(file).mtimeMs);
 }
 
 function openAgents(records) {
-  const finished = new Set(records.filter((r) => r.type === 'result').map((r) => r.agentId));
-  const started = records.filter((r) => r.type === 'started' && !finished.has(r.agentId));
+  const closings = records.filter((r) => r.type === 'result' || r.type === 'failed');
+  const closed = new Set(closings.map((r) => r.agentId));
+  const started = records.filter((r) => r.type === 'started' && !closed.has(r.agentId));
 
   return started.map((r) => ({ id: r.agentId, label: r.label ?? '' }));
 }
@@ -78,10 +117,40 @@ function contentText(content) {
   return texts.join('\n');
 }
 
-function firstRecord(file) {
-  const firstLine = fs.readFileSync(file, 'utf8').split('\n', 1)[0];
+// The run's folder in every session of the project, the given one first.
+function runDirs(dir) {
+  const own = path.resolve(dir);
+  const project = path.resolve(own, '../../../..');
+  const sessions = orElse([], () => fs.readdirSync(project));
+  const siblings = sessions.map((s) => path.join(project, s, 'subagents', 'workflows', path.basename(own)));
 
-  return parseLine(firstLine);
+  return [...new Set([own, ...siblings])].filter((d) => fs.existsSync(d));
+}
+
+// isMeta marks loaded skills and harness notes, which may quote an Expected of their own.
+function isBrief(record) {
+  const isDated = !Number.isNaN(Date.parse(record.timestamp));
+  const isFromCaller = record.message?.role === 'user' && !record.isMeta;
+
+  return isDated && isFromCaller && EXPECTED.test(contentText(record.message.content));
+}
+
+// A continued transcript can quote the brief again in its summary, so the earliest one starts the clock.
+function readBrief(files) {
+  const records = files.flatMap((file) => parseRecords(orElse('', () => readHead(file))));
+  const briefs = records.filter(isBrief).map((r) => ({
+    start: Date.parse(r.timestamp),
+    expected: Number(EXPECTED.exec(contentText(r.message.content))[1]),
+  }));
+  briefs.sort((a, b) => a.start - b.start);
+
+  return briefs[0] ?? null;
+}
+
+function withTranscripts(dirs, agent) {
+  const files = dirs.map((d) => path.join(d, `agent-${agent.id}.jsonl`)).filter((file) => fs.existsSync(file));
+
+  return { ...agent, files, brief: readBrief(files) };
 }
 
 function skip(reason, id) {
@@ -90,26 +159,25 @@ function skip(reason, id) {
   return null;
 }
 
-function overrunRow(dir, agent, now, factor) {
-  const file = path.join(dir, `agent-${agent.id}.jsonl`);
-  const record = fs.existsSync(file) ? firstRecord(file) : null;
-  if (!record) return skip('no-transcript', agent.id);
-  const match = EXPECTED.exec(contentText(record.message?.content));
-  if (!match) return skip('no-expected', agent.id);
-  const expected = Number(match[1]);
-  const elapsedMs = now - Date.parse(record.timestamp);
+function overrunRow(agent, now, factor) {
+  if (agent.files.length === 0) return skip('no-transcript', agent.id);
+  if (!agent.brief) return skip('no-expected', agent.id);
+  const { start, expected } = agent.brief;
+  const elapsedMs = now - start;
   const isOverrun = elapsedMs > factor * expected * 60000;
 
   return isOverrun ? `${agent.id}\t${agent.label}\t${Math.floor(elapsedMs / 60000)}m of ${expected}m` : null;
 }
 
-// Returns the rows, or null when the journal is missing.
+// Returns the rows and the open agents, or null when the journal is missing.
 function check(dir, now, factor) {
   const journal = path.join(dir, 'journal.jsonl');
   if (!fs.existsSync(journal)) return null;
-  const agents = openAgents(readRecords(journal));
+  const dirs = runDirs(dir);
+  const agents = openAgents(parseRecords(fs.readFileSync(journal, 'utf8'))).map((agent) => withTranscripts(dirs, agent));
+  const rows = agents.map((agent) => overrunRow(agent, now, factor)).filter((row) => row !== null);
 
-  return agents.map((agent) => overrunRow(dir, agent, now, factor)).filter((row) => row !== null);
+  return { journal, agents, rows };
 }
 
 function printRows(rows) {
@@ -117,22 +185,43 @@ function printRows(rows) {
 }
 
 function oneShot(opts) {
-  const rows = check(opts.dir, opts.now ?? Date.now(), opts.factor);
-  if (rows === null) {
+  const state = check(opts.dir, opts.now ?? Date.now(), opts.factor);
+  if (state === null) {
     process.stderr.write(`wf-overrun: no journal: ${path.join(opts.dir, 'journal.jsonl')}\n`);
     process.exitCode = 2;
 
     return;
   }
-  printRows(rows);
-  process.exitCode = rows.length > 0 ? 0 : 1;
+  printRows(state.rows);
+  process.exitCode = state.rows.length > 0 ? 0 : 1;
+}
+
+// Why no row can come any more, or null while one can.
+function endReason(state, dir, startedAt, giveUp) {
+  const minutesSince = (time) => (Date.now() - time) / 60000;
+  if (state === null) return minutesSince(startedAt) >= giveUp ? `gave up: no journal in ${dir} for ${giveUp} min` : null;
+  const { journal, agents } = state;
+  if (agents.length === 0) {
+    const isEnded = minutesSince(lastWrite(journal)) >= RUN_ENDED_MIN;
+
+    return isEnded ? `run ended: no open agent, journal quiet for ${RUN_ENDED_MIN} min` : null;
+  }
+  if (agents.some((agent) => agent.brief)) return null;
+  const writes = [journal, ...agents.flatMap((agent) => agent.files)].map(lastWrite);
+  const isQuiet = minutesSince(Math.max(...writes)) >= giveUp;
+
+  return isQuiet ? `gave up: no open agent has a readable Expected, nothing written for ${giveUp} min` : null;
 }
 
 function watch(opts) {
+  const startedAt = Date.now();
   const tick = () => {
-    const rows = check(opts.dir, Date.now(), opts.factor) ?? [];
-    if (rows.length === 0) return setTimeout(tick, opts.watch * 1000);
-    printRows(rows);
+    const state = check(opts.dir, Date.now(), opts.factor);
+    if (state?.rows.length > 0) return printRows(state.rows);
+    const reason = endReason(state, opts.dir, startedAt, opts.giveUp);
+    if (reason === null) return setTimeout(tick, opts.watch * 1000);
+    process.stderr.write(`wf-overrun: ${reason}\n`);
+    process.exitCode = 1;
   };
   tick();
 }
