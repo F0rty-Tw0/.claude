@@ -2801,6 +2801,35 @@ process.kill = () => {
     assert.deepEqual(w.calls(), []);
   });
 
+  for (const [command, saved, readWords] of [['agree', 'agreed', readAgreement], ['decide', 'decided', readDecision]]) {
+    it(`${command} names the started requests that are not done, below the line that says it is saved`, async () => {
+      const w = world();
+      const sha = w.commitOn('work');
+      const cancelled = { ...startedRow(w, 'ddd', '00000003'), stored: 'cancelled' };
+      writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), { slug: 'ccc' }, cancelled]);
+      w.report('bbb', `done work@${sha}\n`);
+
+      const r = await w.desk([command], { input: 'new words' });
+
+      assert.deepEqual(r, { status: 0, stdout: `${saved}\naaa\n`, stderr: '' });
+      assert.equal(readWords(w).text, 'new words');
+    });
+
+    it(`${command} saves the words also when a report cannot be read, and says that the list is missing`, async () => {
+      const w = world();
+      writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+      mkdirSync(join(w.dir, 'reports', 'abc.md'), { recursive: true });
+
+      const r = await w.desk([command], { input: 'new words' });
+
+      assert.deepEqual([r.status, r.stdout], [0, `${saved}\n`]);
+      assert.match(r.stderr, /EISDIR|EPERM|EACCES/);
+      assert.match(r.stderr, /the started requests are not listed; see desk status\n$/);
+      assert.equal(readWords(w).text, 'new words');
+      assert.equal(existsSync(join(w.dir, 'lock')), false);
+    });
+  }
+
   for (const [name, args, input, status, reason] of [
     ['empty text', ['agree'], ' \n', 1, /empty standing yes: the text comes on stdin/],
     ['2,001 characters', ['agree'], 'a'.repeat(2001), 1, /has 2001 characters; the limit is 2000/],
@@ -3293,7 +3322,7 @@ process.kill = () => {
     const [started, agreed] = await duringLaunch(w, ['agree'], AGREEMENT);
 
     assert.ok(existsSync(join(w.fake, 'finds-lock')));
-    assert.deepEqual([started.status, agreed.stdout], [0, 'agreed\n'], started.stderr);
+    assert.deepEqual([started.status, agreed.stdout], [0, 'agreed\nabc\nbbb\n'], started.stderr);
     assert.equal(readAgreement(w).text, AGREEMENT);
     for (const slug of ['abc', 'bbb']) assert.ok(!w.requestFile(slug).includes(AGREEMENT), slug);
   });
