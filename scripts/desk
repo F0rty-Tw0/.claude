@@ -1114,18 +1114,28 @@ function hasCommit(sha, root) {
   return runGit(['cat-file', '-e', `${sha}^{commit}`], root).status === 0;
 }
 
-// Returns undefined only when git is sure that this repo has no such branch: a damaged one may have commits. Only the exit
-// code 2 of `--exists` says that; git before 2.43 lacks the option, so there a missing branch is refused too. Next to a branch
-// `fix` there can be no `fix/abc`, but git then fails to look it up.
+// Next to a branch `fix` git makes no `fix/abc`, but `--exists` then calls a missing one unreadable. A damaged one, or one that
+// the file of `fix` hides, still shows up in the list or as a warning.
+function isGoneBelowBranch(name, root) {
+  const parts = name.split('/');
+  const hasParent = parts.some((_, index) => index > 0 && readTip(parts.slice(0, index).join('/')) !== undefined);
+
+  if (!hasParent) return false;
+
+  const { status, stdout, stderr } = runGit(['for-each-ref', `refs/heads/${name}`], root);
+
+  return status === 0 && stdout === '' && stderr === '';
+}
+
+// Returns undefined only when git is sure that this repo has no such branch: a damaged one may have commits. The exit
+// code 2 of `--exists` says that; git before 2.43 lacks the option, so there a missing branch is refused too.
 function readTipOrRefuse(name, root) {
   const tip = readTip(name);
   const isReadable = tip !== undefined && hasCommit(tip, root); // rev-list counts 0 for a commit whose file is empty
 
   if (isReadable) return tip;
 
-  const parts = name.split('/');
-  const isBelowBranch = parts.some((_, index) => index > 0 && readTip(parts.slice(0, index).join('/')) !== undefined);
-  const isMissing = isBelowBranch || runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2;
+  const isMissing = runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2 || isGoneBelowBranch(name, root);
 
   if (!isMissing) throw new Error(`git cannot read the branch ${name}, so nothing shows that no work is left`);
 

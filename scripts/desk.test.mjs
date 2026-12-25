@@ -1525,25 +1525,53 @@ process.kill = () => {
   ];
 
   for (const [name, damage] of DAMAGES) {
-    for (const branch of ['work', 'worktree-desk-abc']) {
+    for (const branch of ['work', 'fix/abc', 'worktree-desk-abc']) {
       it(`cancel --finished keeps a request with a late commit on the branch ${branch} ${name}`, async () => {
-        const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+        const w = workingWorld('done');
+        const reported = branch === 'worktree-desk-abc' ? 'work' : branch;
+        const sha = w.commitOn(reported);
+        w.report('abc', `done ${reported}@${sha}\nMerged: https://example.com/pull/1 into main\n`);
         damage(w, branch, w.commitOn(branch));
 
-        await assertKept(w, w.sha, `git cannot read the branch ${branch}, so nothing shows that no work is left`);
+        await assertKept(w, sha, `git cannot read the branch ${branch}, so nothing shows that no work is left`);
       });
     }
   }
 
-  it('cancel --finished closes a request whose branch is gone when a branch has the first part of its name', async () => {
-    const w = workingWorld('done');
-    const sha = w.commitOn('fix/abc');
-    w.report('abc', `done fix/abc@${sha}\nMerged: https://example.com/pull/1 into main\n`);
-    git(w.repo, 'branch', '-D', 'fix/abc');
-    git(w.repo, 'branch', 'fix');
+  for (const [branch, parent] of [['fix/abc', 'fix'], ['fix/a/bc', 'fix/a']]) {
+    it(`cancel --finished closes a request whose branch ${branch} is gone when there is a branch ${parent}`, async () => {
+      const w = workingWorld('done');
+      const sha = w.commitOn(branch);
+      w.report('abc', `done ${branch}@${sha}\nMerged: https://example.com/pull/1 into main\n`);
+      git(w.repo, 'branch', '-D', branch);
+      git(w.repo, 'branch', parent);
 
-    await assertClosed(w, sha);
-  });
+      await assertClosed(w, sha);
+    });
+  }
+
+  // Git makes neither state itself on a disk that tells fix from Fix.
+  for (const [name, damage] of [
+    ['a file fix hides the packed fix/abc', (w) => {
+      git(w.repo, 'pack-refs', '--all');
+      rmSync(refPath(w, 'fix'), { recursive: true, force: true });
+      writeFileSync(refPath(w, 'fix'), `${w.head()}\n`);
+    }],
+    ['the file of fix/abc is empty next to a packed fix', (w) => {
+      writeFileSync(refPath(w, 'fix/abc'), '');
+      writeFileSync(join(w.repo, '.git', 'packed-refs'), `${w.head()} refs/heads/fix\n`);
+    }],
+  ]) {
+    it(`cancel --finished keeps a request with a late commit when ${name}`, async () => {
+      const w = workingWorld('done');
+      const sha = w.commitOn('fix/abc');
+      w.report('abc', `done fix/abc@${sha}\nMerged: https://example.com/pull/1 into main\n`);
+      w.commitOn('fix/abc');
+      damage(w);
+
+      await assertKept(w, sha, 'git cannot read the branch fix/abc, so nothing shows that no work is left');
+    });
+  }
 
   it('cancel --finished takes no branch below the name of a main branch for one', async () => {
     const w = workingWorld('done');
