@@ -4,7 +4,7 @@ export const meta = {
   whenToUse: 'Executing plan tasks with Needs lines in any repo; pass the RULES.md text as args.rules',
   phases: [
     { title: 'impl', detail: 'executor implements, runs the Check and commits' },
-    { title: 'gate', detail: 'gate.cmd on the impl workdir' },
+    { title: 'gate', detail: 'gate.cmd in the folder of the last commit' },
     { title: 'review', detail: 'code-reviewer on the commit and gate log' },
     { title: 'fix', detail: 'executor fixes gate or review findings' },
   ],
@@ -130,6 +130,9 @@ const prompt = (minutes, role) => `${args.rules}\nExpected: ${minutes} min\n${ro
 
 const cdLines = (workdir) => `cd ${workdir}\nRun every command from there (\`cd ${workdir} && …\`): the shell may reset between calls.`;
 
+// unsafeImpl refuses a parallel commit with a space or a shell character, so the prompt names the format.
+const commitAsk = isolated ? 'commit (`git rev-parse HEAD`, the hash only)' : 'commit';
+
 const lanes = (task) => `Gate: lane\nCommit: yes\nCheck: ${task.check}`;
 
 function mergeLines(task) {
@@ -141,7 +144,7 @@ function mergeLines(task) {
 }
 
 function implText(task) {
-  const ask = 'Return status, branch (`git branch --show-current`), commit, tree (`git rev-parse HEAD^{tree}`), workdir (absolute path of the checkout you committed in) and a one-line summary.';
+  const ask = `Return status, branch (\`git branch --show-current\`), ${commitAsk}, tree (\`git rev-parse HEAD^{tree}\`), workdir (absolute path of the checkout you committed in) and a one-line summary.`;
 
   return `${mergeLines(task)}Task ${task.id}: ${task.title ?? ''}\n${task.brief}\n\n${lanes(task)}\n${ask}`;
 }
@@ -155,7 +158,7 @@ function gateText(task, head) {
 
 function reviewText(task, impl, head, gated) {
   const place = isolated
-    ? "Read the branch with `git show` and `git diff` from the folder you start in; don't change into another folder. Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named."
+    ? `Read the branch with \`git show\` and \`git diff\` from the folder you start in; don't change into another folder. The first commit counts too: start with \`git show ${impl.commit}\`. Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named. This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.`
     : cdLines(head.workdir);
   const gateLine = gated ? `Gate: exit ${gated.exit}, log ${gated.log}` : 'Gate: none';
   const scope = `Review task ${task.id}: ${task.title ?? ''} on branch ${head.branch}, commits from ${impl.commit} to ${head.commit} (tree ${head.tree}).`;
@@ -172,7 +175,7 @@ function fixText(task, head, trouble, round) {
     ? `Fix task ${task.id}: ${task.title ?? ''}, from branch ${head.branch} at ${head.commit}. Commit on the new branch.`
     : `Fix task ${task.id}: ${task.title ?? ''} on branch ${head.branch} (now at ${head.commit}). Commit on that branch.`;
   const ask = isolated
-    ? 'Return status, branch (`git branch --show-current`), commit, tree (`git rev-parse HEAD^{tree}`) and workdir (absolute path of the checkout you committed in).'
+    ? `Return status, branch (\`git branch --show-current\`), ${commitAsk}, tree (\`git rev-parse HEAD^{tree}\`) and workdir (absolute path of the checkout you committed in).`
     : 'Return status, commit and tree (`git rev-parse HEAD^{tree}`).';
 
   return `${place}\n${scope}\nBrief:\n${task.brief}\n\n${trouble}\n\n${lanes(task)}\n${ask}`;

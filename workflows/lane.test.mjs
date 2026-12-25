@@ -228,6 +228,29 @@ describe('FEATURE: lane.js', () => {
     assert.match(review, /Run no gate or test there/);
   });
 
+  it('11. WHEN a parallel review has no gate log THEN its prompt and RULES.md both say that it runs no gate', async () => {
+    const { calls } = await runLane(base({ maxParallel: 3, gate: null }));
+    const review = roleText(calls, 'review:A');
+
+    assert.ok(review.includes('This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.'), review);
+    assert.match(readFileSync(RULES, 'utf8'), /Reviewers, unless your prompt says to run no gate: with `\.claude\/gate\.json`/);
+  });
+
+  it('11. WHEN a parallel lane asks for a review or a commit THEN the review starts at the first commit and the commit is asked for as a hash only', async () => {
+    const { calls } = await runLane(base({ maxParallel: 3 }), { 'review:A': CHANGES });
+    const review = roleText(calls, 'review:A#1');
+
+    assert.ok(review.includes('The first commit counts too: start with `git show c-A`.'), review);
+    for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
+  });
+
+  it('11. WHEN maxParallel is 1 THEN a commit with its subject behind the hash still ends in done', async () => {
+    const impl = { ...defaults('impl:A'), commit: 'c-A add a map' };
+    const { result } = await runLane(base({ maxParallel: 1 }), { 'impl:A': impl });
+
+    assert.deepEqual(result.done.map((d) => d.commit), ['c-A add a map']);
+  });
+
   it('11. WHEN a parallel fix follows CHANGES THEN the next gate, the next review, done and the merge of a dependent use its branch, commit and folder', async () => {
     const tasks = [t('A'), t('B', ['A'])];
     const { result, calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
