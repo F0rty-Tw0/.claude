@@ -1514,6 +1514,7 @@ process.kill = () => {
   const refPath = (w, branch) => join(w.repo, '.git', 'refs', 'heads', branch);
   const DAMAGES = [
     ['whose file is empty', (w, branch) => writeFileSync(refPath(w, branch), '')],
+    ['that points to no branch', (w, branch) => writeFileSync(refPath(w, branch), 'ref: refs/heads/nowhere\n')],
     ['whose newest commit is lost', (w, branch) => writeFileSync(refPath(w, branch), `${'a'.repeat(40)}\n`)],
     ['whose newest commit is an empty file', (w, branch, sha) => {
       const path = join(w.repo, '.git', 'objects', sha.slice(0, 2), sha.slice(2));
@@ -1533,6 +1534,16 @@ process.kill = () => {
       });
     }
   }
+
+  it('cancel --finished closes a request whose branch is gone when a branch has the first part of its name', async () => {
+    const w = workingWorld('done');
+    const sha = w.commitOn('fix/abc');
+    w.report('abc', `done fix/abc@${sha}\nMerged: https://example.com/pull/1 into main\n`);
+    git(w.repo, 'branch', '-D', 'fix/abc');
+    git(w.repo, 'branch', 'fix');
+
+    await assertClosed(w, sha);
+  });
 
   it('cancel --finished takes no branch below the name of a main branch for one', async () => {
     const w = workingWorld('done');
@@ -3348,12 +3359,12 @@ describe('orchestrator role', () => {
     assert.match(rules, /When you pulled, installed or built since you read the report, Read it again before the cancel; when it changed, go through the list again/);
     assert.match(rules, /`the report of <slug> is a newer one`: Read the report again and go through the list again/);
     assert.match(rules, /`<slug> is <state>, not finished`: do what "What each state asks of you" says for that state\. For `working`, try the same cancel again when `desk wait` ends the next time/);
-    assert.match(rules, /`commits on <branch>`, `commits of <slug>`, `this repo does not have the reported commit` or `git cannot read the branch <branch>`: offer two choices instead of those of its state: pass the words `Check with git what is left to merge, and write your report again\.` on to the worker, which is your advice, or cancel, after which a request that waits only for this row starts without what may be left\. For `git cannot read the branch <branch>`, put the printed reason in front of these words: the worker may not notice the damage/);
+    assert.match(rules, /`commits on <branch>`, `commits of <slug>`, `this repo does not have the reported commit`, `git cannot read the branch <branch>` or `git cannot count the commits of <commit>`: offer two choices instead of those of its state: pass the words `Check with git what is left to merge, and write your report again\.` on to the worker, which is your advice, or cancel, after which a request that waits only for this row starts without what may be left\. For a reason that starts with `git cannot`, put the printed reason in front of these words: the worker may not notice the damage/);
     assert.match(rules, /`commits of <slug>` when the user has said in this chat that this work is merged: don't ask again\. The user has decided, so run the cancel without `--finished`/);
   });
   it('quotes the reasons that the desk prints', () => {
     const script = readFileSync(SCRIPT, 'utf8');
-    for (const reason of ['the report of ${slug} is a newer one', '${slug} is ${state}, not finished', '`commits on ${name} that', '`commits of ${slug} that', '`this repo does not have the reported commit', '`git cannot read the branch ${name}']) {
+    for (const reason of ['the report of ${slug} is a newer one', '${slug} is ${state}, not finished', '`commits on ${name} that', '`commits of ${slug} that', '`this repo does not have the reported commit', '`git cannot read the branch ${name}', '`git cannot count the commits of ${tip}']) {
       assert.ok(script.includes(reason), reason);
     }
   });

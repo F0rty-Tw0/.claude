@@ -494,7 +494,7 @@ function readReport(slug, board) {
   return parseReport(text) ?? { kind: 'unusable' };
 }
 
-// Returns undefined when this repo has no such branch, and also when git cannot read it.
+// Returns undefined when this repo has no such branch, and also when its ref is damaged. It does not open the commit.
 function readTip(branch) {
   const result = runGit(['show-ref', '--verify', '--hash', `refs/heads/${branch}`]);
 
@@ -1115,14 +1115,17 @@ function hasCommit(sha, root) {
 }
 
 // Returns undefined only when git is sure that this repo has no such branch: a damaged one may have commits. Only the exit
-// code 2 of `--exists` says that; git before 2.43 lacks the option, so there a missing branch is refused too.
+// code 2 of `--exists` says that; git before 2.43 lacks the option, so there a missing branch is refused too. Next to a branch
+// `fix` there can be no `fix/abc`, but git then fails to look it up.
 function readTipOrRefuse(name, root) {
   const tip = readTip(name);
   const isReadable = tip !== undefined && hasCommit(tip, root); // rev-list counts 0 for a commit whose file is empty
 
   if (isReadable) return tip;
 
-  const isMissing = runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2;
+  const parts = name.split('/');
+  const isBelowBranch = parts.some((_, index) => index > 0 && readTip(parts.slice(0, index).join('/')) !== undefined);
+  const isMissing = isBelowBranch || runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2;
 
   if (!isMissing) throw new Error(`git cannot read the branch ${name}, so nothing shows that no work is left`);
 
