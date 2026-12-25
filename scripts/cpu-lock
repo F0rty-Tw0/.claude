@@ -4,6 +4,16 @@
 #   gate:  shared lock; any number of gates run together, none while a bench holds it.
 #          gate mode queues for a build slot first (scripts/build-slot; BUILD_SLOT_OFF=1 skips it).
 # Replaces "perf start?" / "perf done" messages for the wait itself; the lock frees when CMD exits.
+# Memory: CMD runs in a systemd scope of its own, and all of them share one slice with a memory ceiling.
+# Over it, the kernel kills the biggest process in the slice (exit 137 or 143), which need not be in the job
+# that grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
+# A bench outlives its terminal for the same reason, and keeps the lock until CMD exits. So does a gate whose
+# terminal is killed outright (SIGKILL); its build slot is free again by then.
+# Files a job leaves in a tmpfs /tmp still count. No systemd user manager → CMD runs without a ceiling.
+# Every call sets the ceiling again, for the jobs already running too:
+#   CPU_LOCK_MEM_MAX   ceiling for all jobs together (default 60% of RAM; infinity: none, until the next call)
+#   CPU_LOCK_SWAP_MAX  swap for all jobs together (default 2G)
+#   CPU_LOCK_SLICE     slice name (default claude-heavy.slice; the tests use their own)
 set -euo pipefail
 
 LOCK="${CPU_LOCK_FILE:-$HOME/.cache/cpu-heavy.lock}"
@@ -39,8 +49,24 @@ if [ "$mode" = gate ] && [ -z "${CPU_LOCK_HELD:-}" ] && command -v pgrep >/dev/n
     sleep 5
   done
 fi
+# A nested call is already inside its parent's scope. --runtime: nothing is left behind after a reboot.
+# --expand-environment=no: without it systemd-run rewrites $VAR and ${VAR} in CMD before its shell sees them,
+# so "${dir}/*" turns into "/*". A systemd that lacks the option fails the probe → no ceiling.
+# --description: the default is the whole command line, which systemd writes to the journal, secrets included.
+# Bytes, not "60%": systemd keeps a percentage in a file of its own, which later beats an absolute value.
+slice="${CPU_LOCK_SLICE:-claude-heavy.slice}"
+scope=()
+if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version >/dev/null 2>&1; then
+  mem_max="${CPU_LOCK_MEM_MAX:-$(awk '/^MemTotal:/ { printf "%dK", $2 * 0.6 }' /proc/meminfo)}"
+  if systemctl --user set-property --runtime "$slice" "MemoryMax=$mem_max" "MemorySwapMax=${CPU_LOCK_SWAP_MAX:-2G}" 2>/dev/null; then
+    scope=(systemd-run --user --scope --quiet --collect --expand-environment=no --description="cpu-lock $mode" --slice="$slice" --)
+  else
+    echo "cpu-lock: cannot set the limits of $slice, running without a memory ceiling" >&2
+  fi
+fi
 export CPU_LOCK_HELD=1
 # Say why the call stalls instead of hanging silently behind a peer's lock.
 flock -n "$flag" "$LOCK" true || echo "cpu-lock: waiting for the $mode lock ($LOCK)" >&2
 # -o: the lock frees when CMD exits, not when a child it left running in the background does.
-exec flock -o "$flag" "$LOCK" "$@"
+# ${scope[@]+…}: bash before 4.4 calls an empty array unset. flock inside the scope: when the caller's terminal is stopped, CMD and its lock live or die together.
+exec ${scope[@]+"${scope[@]}"} flock -o "$flag" "$LOCK" "$@"
