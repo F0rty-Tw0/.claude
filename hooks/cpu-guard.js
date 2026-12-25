@@ -61,7 +61,7 @@ const HEAVY = [
   String.raw`(?:pnpm|npm|yarn)\s+(?:-r\s+|--filter\s+\S+\s+)*test\b`,
   String.raw`(?:pnpm|npx)\s+(?:turbo|nx)\s`,
   // Not a dev server or a watch: it never exits, so it would hold a build slot and the lock for good.
-  // Only where nx takes a target: `--configuration=dev` and `app:build:preview` are builds.
+  // `--configuration=dev` and `app:build:preview` are builds. Missed, left out of the queue: `-c dev`, `-p dev`.
   String.raw`(?:pnpm|npx)\s+exec\s+nx\s(?![^;&|\n]*(?<=[\s,]|\s[^\s:]+:|\s(?:-t|--targets?)=)(?:serve|storybook|dev|start|preview|show|reset|graph)(?=[\s:,]|$))`,
   String.raw`(?:\S*/)?gradlew?(?=\s|$)(?![^;&|\n]*[\s:](?:bootRun|run|-t|--continuous|--stop|--version)(?=\s|$))`,
   String.raw`node\s+--test\b(?:(?<=\bxargs\s[^;&|\n]*)|(?!${FEW_TEST_FILES}))`,
