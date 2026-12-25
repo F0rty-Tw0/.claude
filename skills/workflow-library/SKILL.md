@@ -14,7 +14,7 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
   - Returns `{done: [{id, branch, commit, tree}], failed: [{id, stage, reason, log}], stopped: [id], skipped: [{id, because}]}`.
   - Parse the plan's tasks and `Needs:` lines into `args.tasks`.
   - `gate.cmd` is `~/.claude/scripts/gate task` when the repo has `.claude/gate.json`, else `gate: null`. `gate: null` also when the session is tied to a worktree and `maxParallel` is above 1; run the gate after the merges.
-  - After the run, queue `done[].branch` (last `branch@commit` per branch, needs order) to `merge-batch`.
+  - After the run, queue `done[].branch` (last `branch@commit` per branch, needs order) to `merge-batch`. A desk request merges them into its own branch instead.
 - **Watchdog:** right after launch, start `~/.claude/scripts/wf-overrun <dir> --watch 60` with `run_in_background`.
   - `<dir>` comes from the Workflow result, else `ls -d ~/.claude/projects/*/*/subagents/workflows/wf_<runId-prefix>*`.
   - On a row: `TaskStop <agentId>` (probe 2026-12-13: TaskStop works on a workflow agent id and the script gets `null`; lane marks the task stopped and skips its dependents), then restart the watcher.
