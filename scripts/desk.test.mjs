@@ -363,6 +363,18 @@ function workingWorld(state) {
   return w;
 }
 
+// One started row whose question the chat has shown, with that report still there.
+function askedWorld(session) {
+  const w = world();
+
+  writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+  writeSeen(w, { abc: { state: 'waiting', sha: null, question: 'Which provider?' } });
+  w.sessions([{ id: '00000001', ...session }]);
+  w.report('abc', QUESTION);
+
+  return w;
+}
+
 // A null state is a session list that fails.
 function queueSessions(w, states) {
   const lists = states.map((state) => state && [{ id: '00000001', state }]);
@@ -761,7 +773,7 @@ describe('desk', { concurrency: 4 }, () => {
       '1 waiting, 1 ready',
       '',
     ].join('\n'));
-    assert.deepEqual(w.seen(), { aaa: { state: 'ready', sha }, bbb: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { aaa: { state: 'ready', sha }, bbb: { state: 'waiting', sha: null, question: 'Which provider?' } });
   });
 
   it('status shows the open prompt of a session without a report, the reason of a failed row, after and note', async () => {
@@ -1868,7 +1880,7 @@ process.kill = () => {
     w.sessions([{ id: '00000001', state: 'blocked' }]);
 
     assert.equal((await waiting).stdout, 'abc: working -> waiting\n');
-    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: null } });
   });
 
   it('wait reports a new sha of a row that was ready before', async () => {
@@ -1898,9 +1910,120 @@ process.kill = () => {
     w.report('aaa', 'failed tests red\n');
 
     assert.equal((await w.desk(['wait'])).stdout, 'bbb: working -> waiting permission prompt\n');
-    assert.deepEqual(w.seen(), { aaa: working, bbb: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { aaa: working, bbb: { state: 'waiting', sha: null, question: 'permission\nprompt' } });
     assert.equal((await w.desk(['wait'])).stdout, 'aaa: working -> failed tests red\n');
   });
+
+  it('wait is silent while a waiting request wakes for a moment, and reports only another question', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const before = w.seen();
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  working /);
+    assert.deepEqual(w.seen(), before);
+
+    w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
+    await twoRounds(w);
+    assert.deepEqual(w.seen(), before);
+
+    w.report('abc', 'blocked Which region?\n');
+    assert.deepEqual(await waiting, { status: 0, stdout: 'abc: waiting -> waiting Which region?\n', stderr: '' });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: 'Which region?' } });
+  });
+
+  it('wait reports a waiting request that works again once its old report is gone', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    assert.equal((await w.desk(['wait'])).stdout, 'abc: waiting -> working\n');
+    assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
+  });
+
+  it('wait reports the result of a waiting request that went on by itself', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    const sha = w.commitOn('work');
+
+    w.report('abc', `done work@${sha}\n`);
+    w.sessions([{ id: '00000001', status: 'idle', state: 'done' }]);
+
+    assert.equal((await waiting).stdout, `abc: waiting -> ready work@${sha}\n`);
+  });
+
+  for (const [name, change] of [
+    ['whose question was seen before the desk kept it', (w) => writeSeen(w, { abc: { state: 'waiting', sha: null } })],
+    ['whose report was moved away after the sessions were listed', (w) => rmSync(join(w.dir, 'reports', 'abc.md'))],
+  ]) {
+    it(`wait says nothing of a waiting request ${name}`, async () => {
+      const w = askedWorld({ status: 'idle', state: 'blocked' });
+      change(w);
+      const before = w.seen();
+      const waiting = w.desk(['wait']);
+
+      await twoRounds(w);
+      endWait(w);
+
+      assert.equal((await waiting).stdout, 'replaced\n');
+      assert.deepEqual(w.seen(), before);
+    });
+  }
+
+  it('wait says nothing of a prompt that ends within the grace time, and status shows it without recording it', async () => {
+    const w = workingWorld('working');
+    const before = w.seen();
+    w.sessions([{ id: '00000001', status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' }]);
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  waiting  auto  \[00000001\]  permission prompt$/m);
+    assert.deepEqual(w.seen(), before);
+
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+    await twoRounds(w);
+    endWait(w);
+
+    assert.equal((await waiting).stdout, 'replaced\n');
+    assert.deepEqual(w.seen(), before);
+  });
+
+  it('wait counts the grace time of a second prompt from its own start', async () => {
+    const env = { DESK_PROMPT_GRACE_MS: '2500' };
+    const w = workingWorld('working');
+    const prompt = [{ id: '00000001', status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' }];
+    w.sessions(prompt);
+    const waiting = w.desk(['wait'], { env });
+    await twoRounds(w);
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+    await twoRounds(w);
+
+    const second = Date.now();
+    w.sessions(prompt);
+
+    assert.equal((await waiting).stdout, 'abc: working -> waiting permission prompt\n');
+    assert.ok(Date.now() - second >= 2500);
+  });
+
+  for (const [name, waitingFor, text] of [['its text', 'permission prompt', 'permission prompt'], ['a text of its own when it has none', undefined, 'open prompt']]) {
+    it(`wait reports a prompt that stays open, also over an old question, once, with ${name}`, async () => {
+      const env = { DESK_PROMPT_GRACE_MS: '200' };
+      const w = askedWorld({ status: 'waiting', state: 'working', waitingFor });
+      const started = Date.now();
+
+      const r = await w.desk(['wait'], { env });
+
+      assert.deepEqual(r, { status: 0, stdout: `abc: waiting -> waiting ${text}\n`, stderr: '' });
+      assert.ok(Date.now() - started >= 200);
+      assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: text } });
+
+      const again = w.desk(['wait'], { env });
+      await until(() => lists(w) > 0);
+      await delay(600);
+      endWait(w);
+      assert.equal((await again).stdout, 'replaced\n');
+    });
+  }
 
   it('a newer waiter replaces the older one, which records nothing', async () => {
     const w = workingWorld('working');
@@ -1986,7 +2109,7 @@ process.kill = () => {
     const r = await w.desk(['wait'], { env: preload(w, BUSY_FILES) });
 
     assert.deepEqual(r, { status: 0, stdout: 'abc: working -> waiting\n', stderr: '' });
-    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null }, other });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: null }, other });
   });
 
   for (const [name, session, toText] of [
