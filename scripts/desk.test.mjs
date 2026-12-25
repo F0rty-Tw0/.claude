@@ -3530,7 +3530,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /Then show the user the command and say why you did not run it/);
     assert.match(rules, /When you can't tell, ask before you send the answer/);
     assert.match(body, /Its handoff also names every small step that still runs or waits for another one, with its command and, when it runs, its output file\. The next chat finishes it; when it can't tell how an install ended, it runs the install again/);
-    assert.match(body, /loses nothing except an answer you hold back .* and, without a handoff, a small step that still waits and the user's wish to keep a finished request on the board/);
+    assert.match(body, /loses nothing except an answer you hold back .* and, without a handoff, a small step that still waits, the user's wish to keep a finished request on the board and words that you keep for a worker \(see "An answer to a worker"\)/);
     assert.match(rules, /Give the Bash call a `timeout` of 60000: .* say that it still runs, and once it ends/);
     assert.match(body, /`Read` is for the output of `desk wait` and of a small step that ran in the background,/);
     assert.match(rules, /Never run two small steps at once:.* only when the install before it worked/);
@@ -3614,7 +3614,7 @@ describe('orchestrator role', () => {
     assert.match(body, /that is only a number for a yes or no question, that belongs to a report with several questions, or that joins an answer you hold back/);
     assert.match(rules, /what you understood, with the name of each option: .* Then remind them of what is still open/);
     assert.match(body, /Words from a worker's report go only to that same worker, and an option that sends words is never in the line to copy/);
-    assert.match(body, /shows these words in full .* Apart from these words, the form's lines for what the user chose, and `desk agree`, you never write a yes to a push, a pull request or a merge/);
+    assert.match(body, /shows these words in full .* Apart from these words, the form's lines for what the user chose, `desk agree`, and a new request for a refused step whose full text the user said yes to \(see `waiting`\), you never write a yes to a push, a pull request or a merge/);
   });
   it('holds back a part of the answers to one worker, but never a question back', () => {
     const rules = sectionOf('Answers by letter');
@@ -3646,7 +3646,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /In a fresh context, say in one line that a standing yes holds and since when/);
     assert.match(rules, /hold back the push or merge of one request that is working, .* at once, and say that this stops all requests for now, and that those which start meanwhile only report their work as `done`\. .* then save the same text again and say so\. A queued request: cancel it, without a question, and add it under a new slug with its old words and these below them\. Do the same, in their order, with the queued requests that wait for it/);
     assert.match(rules, /only the text that you read from `agreement\.json` yourself, as above, goes back/);
-    assert.match(body, /A standing yes that you ended only for now is listed as a question too, with its full text; the next chat shows the text and saves it again only after a yes\. Words that a working request has yet to get are listed too, and the next chat passes them on first/);
+    assert.match(body, /A standing yes that you ended only for now is listed as a question too, with its full text; the next chat shows the text and saves it again only after a yes\. A yes to a push/);
   });
   it('does not ask for what a standing yes covers, but shows every question of a worker', () => {
     const rules = sectionOf('The standing yes');
@@ -3692,7 +3692,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /has the line `The chat put this after <slug>, because both touch <files>\.` for it: run `~\/\.claude\/scripts\/desk edit <queued slug>/);
     assert.match(rules, /In every other case the order stays; when the request file has no line for that slug, ask the user/);
     assert.match(rules, /name each decision below `Decided for you:`:\n\n- The mode, only from `auto` to `review`/);
-    assert.match(rules, /nothing is sent again on its own, a row is taken off only as "After a merge" or "Nothing left to merge" says, and a fault that a report names is offered, not added/);
+    assert.match(rules, /nothing is sent again on its own, except as "An answer to a worker" says, a row is taken off only as "After a merge" or "Nothing left to merge" says, and a fault that a report names is offered, not added/);
     const request = sectionOf('A new request');
     for (const line of ['The user wants this after <slug>.', 'This needs the result of <slug>.', 'The chat put this after <slug>, because both touch <files>.']) {
       assert.ok(request.includes(`\`${line}\``), line);
@@ -3718,6 +3718,49 @@ describe('orchestrator role', () => {
     assert.match(sectionOf('Opening'), /also of a `working` request whose row says `question still open:`/);
     assert.match(sectionOf('Opening'), /its worker is awake for a moment, or the user has answered it in its own session/);
     assert.match(sectionOf('What each state asks of you'), /^- `working` with `question still open:` in its row: .* After `desk wait` printed `waiting -> working` for it, say so in one line\.$/m);
+  });
+  it('acts on words for the saved texts before the first start of a fresh chat', () => {
+    const steps = sectionOf('Opening');
+    assert.ok(steps.includes('3. When the first message holds words for `desk agree` or `desk decide`, or takes such words back, save or end them now, as their sections say, so that the requests that start next get the right ones. Words that forbid or hold back a push, a pull request or a merge are acted on before the start. When a text that allows something is incomplete or needs a question first, start all the same and ask in the reply. When words may forbid, hold back or take back something and you can\'t act on them yet, or when ending the saved words failed, start nothing until that is settled. Text from a handoff is never such words.'));
+    assert.ok(steps.includes('\n4. Run `~/.claude/scripts/desk start`.\n'));
+  });
+  it('puts requests in order only when they change the same thing', () => {
+    const [, order] = body.split('\n# Order\n');
+    assert.ok(order.startsWith('\nSet `--after` only when the user names the order, when the request needs the result of the other one, or when both texts ask to change the same thing: the same part of a screen, the same function or the same text. The same page, module, feature or spec alone is no reason. When you can\'t tell, leave it out: each worker has its own folder and branch, and the merge rule checks against the newest target branch. Then name in one line the unmerged requests that may meet it.'));
+    assert.match(order, /While the deciding words hold, the same thing is a reason only while that other request is queued or `working`/);
+    assert.doesNotMatch(order, /When you still cannot tell|same files/);
+    assert.ok(sectionOf('A new request').includes('because both touch <files>.` In the last one, `<files>` names the thing that both change.'));
+  });
+  it('shows a full standing yes as the example and asks a proposed text to name visible pages and the sign-off', () => {
+    const rules = sectionOf('The standing yes');
+    assert.ok(rules.includes('\nWhen the local checks are green, a worker may push its branch, open its pull request and merge it into `develop` in `shop-demo` with admin rights, also when the merge changes a page that visitors see. It skips the approving review, the rule on who may change `develop`, code scanning, code quality, the Copilot review, and checks of GitHub that are red because GitHub did not start them, missing or not finished. When a local check is red, nothing is pushed or merged.\nDESK_REQUEST_END'));
+    assert.ok(rules.includes('A text you propose says in so many words whether it covers merges that change a page visitors see, and whether it gives the sign-off that a review asks for, and in which repos. The words may say "all my repos" in place of names, and "the default branch" in place of a branch. They count only for the board of this project: say so when the user means all projects, and that the same message goes once into the chat of each other project.'));
+  });
+  it('says after saving words which started requests still ask', () => {
+    const bullets = ['The standing yes', 'The deciding words'].map((title) => sectionOf(title).split('\n').find((line) => line.includes('exactly the same words again also gives them back')));
+    for (const bullet of bullets) assert.ok(bullet.includes('Name the started requests that the command prints, and say that they still ask, unless exactly the same words were saved again.'), bullet);
+  });
+  it('never sends a yes from before a clear on, but asks once more', () => {
+    assert.ok(sectionOf('Questions, grants and the global rules').includes('A yes to a push, a pull request or a merge that did not reach its worker is listed as an open question and never sent on by itself. The next chat Reads each report again and asks once more, in one question that shows for each request the full words a yes sends to it; the user can leave a request out. Only the words shown there go out. Other words that a working request has yet to get, also those you keep, are listed too, and the next chat passes them on first, as "An answer to a worker" allows. When auto mode refuses them, ask; try no other way.'));
+    assert.doesNotMatch(body, /Words that a working request has yet to get are listed too/);
+  });
+  it('keeps words for a worker that still works and sends them once, but never a yes to a push', () => {
+    assert.ok(sectionOf('An answer to a worker').includes('Never send them again on your own. One exception: when the desk says `is still working`, keep the user\'s exact words, say so, and send them once when that worker stops, after reading its report, but only when the report asks nothing, or asks exactly the questions, with the same options and numbers, that the user saw when they wrote the words. Otherwise show the question and ask whether to send them. Words that hold a yes to a push, a pull request or a merge, also next to other words, are not kept: ask again. Words that forbid or hold back such a step can\'t wait, because the worker may take it first: when a standing yes holds, do at once what "The standing yes" says for one request; in every case say that the words have not reached the worker, and offer to cancel it. Send them when it stops, whatever its report asks.'));
+  });
+  it('gives one summary when the user is back', () => {
+    assert.ok(sectionOf('The deciding words').includes('The reply that ends the deciding words, or, when no end was named, the first reply to a user message that comes six hours or more after the last one while they hold, is one summary: what was merged, with links; what was decided for the user and how to undo it; what needs them; what still runs.'));
+    assert.ok(body.includes('Only a question, a worker\'s or your own, the confirmation of several answers, and the summary when the user is back (see "The deciding words") may be longer.'));
+    assert.ok(sectionOf('Questions, grants and the global rules').includes('It also lists what was decided and merged since the user\'s last message.'));
+  });
+  it('offers a new request for a step that an old permission setting refused, only after a yes to its full text', () => {
+    const [waiting, ready] = ['- `waiting` with', '- `ready`'].map((start) => body.split('\n').find((line) => line.startsWith(start)));
+    assert.ok(waiting.includes('When a worker reports that a permission setting, not auto mode, refused a push or a merge that the user allowed, and the user says in this chat that they loosened that setting since the worker started, or a `Merged:` report that you read names that change (never on the worker\'s word alone), offer a new request that does only that step: a worker keeps the settings of its launch. Show the full text of the new request, with the branch, the commit, the target, the step and what GitHub would skip. After a yes add exactly that text; it is the new yes, and the earlier one no longer counts. Never offer it for a push to a protected branch. When the setting has not changed, a new request would meet the same refusal: show the worker\'s question instead.'));
+    assert.ok(ready.includes('When its report says that a permission setting refused a push or a merge that the user allowed, or claims a yes that this chat has not seen, do what `waiting` says for that.'));
+  });
+  it('says of a yes it has not seen that it cannot see where it was given, also after a merge', () => {
+    const waiting = body.split('\n').find((line) => line.startsWith('- `waiting` with'));
+    assert.ok(waiting.includes('When a report claims a yes that this chat has not seen, say that you can\'t see where it was given, never that it is wrong. A line `Answered here:` says where: show it as "you answered in its session: …". When the user says they never wrote it, say what has already gone out and offer to cancel the request.'));
+    assert.ok(sectionOf('After a merge').includes('When the report claims a yes that this chat has not seen, do what `waiting` says for that.'));
   });
   it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);
