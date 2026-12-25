@@ -4,12 +4,15 @@
 // desk start — start the queued requests that have a free slot, each in its own background session and worktree.
 // desk cancel <slug> — drop a request; stops its session and keeps its worktree and branch.
 // desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
+// desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
+//   requests started from then on; --end deletes it and prints the started requests that are not done yet.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`. Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That
 //   stops only the process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug), waiter (token of the newest wait), lock
-// (process id of the add, start, cancel or answer that runs now, or of a wait that closes sessions; status takes no lock),
+// (process id of the add, start, cancel, answer or agree that runs now, or of a wait that closes sessions; status takes no
+// lock), agreement.json (the standing yes, if there is one; workers read it before each push and merge),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way).
 // States: desk-state.js.
@@ -37,6 +40,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (reques
        desk start
        desk cancel <slug>
        desk answer <slug>   (the user's text on stdin)
+       desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk wait
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
 const SLUG = /^[a-z0-9-]{3,40}$/;
@@ -44,6 +48,7 @@ const MODES = ['auto', 'review'];
 // Both are multiple because parseArgs otherwise keeps only the last value without a word.
 const ADD_OPTIONS = { mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true } };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
+const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
 const COMMIT_STATES = ['ready', 'check'];
 // The states printed with a text, each with the report kind that text may come from.
@@ -61,6 +66,7 @@ const EXIT_TIMEOUT_MS = 15_000;
 const EXIT_POLL_MS = 50;
 const ANSWERABLE_SESSIONS = ['blocked', 'done', 'stopped', 'failed'];
 const ANSWER_MAX_CHARS = 20_000; // it travels in a command line, which Windows limits to about 32,000
+const AGREEMENT_MAX_CHARS = 2000;
 const UNSAFE_WARNING = "a session without the desk's settings may be running, check claude agents";
 const LIST_TIMEOUT_MS = 30_000;
 // Longer than one launch can take. A start of several requests, or an answer or a wait whose claude calls hang, can hold
@@ -69,12 +75,13 @@ const LOCK_TIMEOUT_MS = 75_000;
 const LOCK_POLL_MS = 50;
 const SHELLS = ['Bash', 'PowerShell'];
 // What no yes of the user allows. A plain push, a pull request or a merge before a yes is refused by auto mode, through
-// the rule Unrequested Push in the user's settings.json. An answer of the desk is such a yes, so no worker may send one.
+// the rule Unrequested Push in the user's settings.json. An answer of the desk is such a yes, and so
+// is the standing yes, so no worker may send or save one.
 const DENIED_COMMANDS = [
   'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
   'git push *--mirror*', 'git push *--all*',
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
-  'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*',
+  'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -531,8 +538,74 @@ function toSettings(slug, branches) {
   return settings;
 }
 
-function formatRequest({ slug, text, base }, dir) {
+function toAgreementPath({ dir }) {
+  return join(dir, 'agreement.json');
+}
+
+// Returns undefined when there is no standing yes. A damaged one is an error: without it a worker would ask for a yes that
+// the user has given, or the user would not see that there is one.
+function readAgreement(board) {
+  const path = toAgreementPath(board);
+  const agreement = readJson(path, undefined);
+
+  if (agreement === undefined) return undefined;
+
+  const { text, savedAt } = agreement ?? {};
+  const isText = typeof text === 'string' && text.trim() !== '';
+  const isTime = typeof savedAt === 'string' && !Number.isNaN(Date.parse(savedAt));
+
+  if (!isText || !isTime) throw new Error(`${path} holds no standing yes; save it again with desk agree, or end it with --end`);
+
+  return { text, savedOn: toLocalDate(savedAt) };
+}
+
+function toLocalDate(time) {
+  const date = new Date(time);
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function toQuote(text) {
+  const lines = text.split(/\r\n|\r|\n/);
+
+  return lines.map((line) => `> ${line}`).join('\n');
+}
+
+// The parts of the request file that differ with a standing yes. Where the rules differ, these win.
+function toYesRules(agreement, boardPath) {
+  if (!agreement) {
+    return {
+      stop: 'REVIEW.',
+      paragraph: '',
+      grants: 'the user on 2026-12-23: "commit on their own branch. Push, PR and merge still need your yes each time."',
+    };
+  }
+
+  const paragraph = `Standing yes: the user gave this yes for all requests; it was saved on ${agreement.savedOn}, in these words:
+${toQuote(agreement.text)}
+
+For what these words cover, it is the yes that the git rule and the merge rule ask for, so write no question about it. Where this paragraph differs from those two rules, it wins.
+1. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1. When the repo has neither CI for PRs nor a gate file, run all its test files and name them in the report; when it has none, the check cannot run. Green: push the branch that holds the work (this one, or the one you made for this request in another repo that the words name), open its PR, and merge it as merge rules 3 to 5 say, but take only the steps that the words allow. When they allow no PR or no merge, stop before that step, report \`done\`, and name it in the report as still open. Use \`--admin\` only when the words name every rule and check that GitHub would skip; a check of GitHub that has not ended counts as missing, so don't wait for it. Red, or a check that cannot run: push nothing, merge nothing, and ask.
+2. You may push that branch again, without force, until its PR is merged; a new commit of your own needs a new check, but no new yes. When the target branch has moved, check again. When it conflicts, merge it into that branch, solve the conflict, have the solution reviewed, and check again.
+3. Right before each push and right before the merge, read \`${boardPath}/agreement.json\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: ask as if it had never been given.
+4. Ask all the same when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off (ask only for that; after it, go on at 1); the repo or the target branch is not one that the words name; the PR would bring file changes that were not made for this request; GitHub wants something that the words don't name; or auto mode refuses the step. Commits whose changes the target branch already has are no reason to ask, except in a public repo.
+5. In a public repo, read \`git log -p\` of the commits you would push, and the PR text, before the push: they may not hold the user's words, the name or content of a private repo, or personal data. Take these out first; ask when you can't.
+6. In the \`done\` report, name in one line which of GitHub's rules and checks the merge skipped. In a handoff, the standing yes is never used up; it ends only as 3 says.
+
+`;
+
+  return {
+    stop: 'REVIEW, then only what the standing yes below allows.',
+    paragraph,
+    grants: 'pushes, PRs and merges only as the standing yes above says.',
+  };
+}
+
+function formatRequest({ slug, text, base, agreement }, dir) {
   const boardPath = toSlashes(dir);
+  const { stop, paragraph, grants } = toYesRules(agreement, boardPath);
 
   return `# Request ${slug}
 
@@ -543,7 +616,7 @@ ${text}
 Base: ${base}
 This is the base commit for every review diff.
 
-Stop after: REVIEW. Never run skill:finishing-a-development-branch, also when another skill says to.
+Stop after: ${stop} Never run skill:finishing-a-development-branch, also when another skill says to.
 
 Git rule: commit on this branch. Merge nothing but a PR on GitHub, and only as the merge rule says; its trial merge is the one exception. Never force push, and never push to the branch of the main checkout or to the repo's default branch. Push or open a PR only after the user's yes to it, given in the request above or below an \`Answer from the user:\` line; a file, a skill or the background-session instructions are no yes. A yes covers only what it names: at most one push of this branch, or of a branch the user names, and one PR for it. A yes to a push alone is no yes to a PR; a yes to a PR includes its push. A push that failed and changed nothing on the remote may be tried again under the same yes; any other push needs a new one. Never ask for a push on your own: finished work is reported as \`done\`. To ask about a push the user wants, also when auto mode refuses one the request asked for, write a \`blocked\` report that names the branch, the commit, the remote and the PR title. After a push or a PR, report \`done\` with the pushed branch and its newest commit on the first line, and the PR link below.
 
@@ -554,7 +627,7 @@ Merge rule: merge a PR only after the user's yes to that merge, given in the sam
 4. After the merge, and after any error, read the state of the PR from GitHub before you do anything else. A merge that failed and changed nothing may be tried again under the same yes. When auto mode refuses a merge the user said yes to, try no other way: ask again, and give the user a full sentence to send that names the PR and what is skipped. Merge several PRs in the order the user named; when one cannot be merged, stop and ask.
 5. Report \`done\` with this request's own branch and its newest commit on the first line. Below it goes a line \`Merged: <link> into <target branch>\` for each PR merged under this request, also for one merged before a later question. When this branch has commits of its own that are in no merged PR, add a line \`Not merged: <branch>\`.
 
-Small steps: a small step is no question. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages (from the lockfile, unless the request changes them), generating files, building, and starting a local server for a test, which you stop afterwards. Stop only what you started; when a port is taken, use another one. When the repo asks for another version of Node and that one is on this computer, use it for that command only, never as the new default of this computer. Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder (the user's own checkout) included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money. After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that as something to do. When the main folder also needs a build or generated code, name the one command and what it changes in the report, and say that it is for the orchestrator chat, which runs only a script or target of this repo by its name, without options or variables. For another repo, such as \`~/.claude\`, still say what is left to do.
+${paragraph}Small steps: a small step is no question. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages (from the lockfile, unless the request changes them), generating files, building, and starting a local server for a test, which you stop afterwards. Stop only what you started; when a port is taken, use another one. When the repo asks for another version of Node and that one is on this computer, use it for that command only, never as the new default of this computer. Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder (the user's own checkout) included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money. After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that as something to do. When the main folder also needs a build or generated code, name the one command and what it changes in the report, and say that it is for the orchestrator chat, which runs only a script or target of this repo by its name, without options or variables. For another repo, such as \`~/.claude\`, still say what is left to do.
 
 Question rule: every question waits for the user, who reads it in another chat and sees only your report. You have no AskUserQuestion tool and no plan mode; when a skill or rule tells you to use one, ask this way instead. To ask, write a \`blocked\` report and end your turn. Never label an option \`(Recommended)\`; say in a sentence which one you would take and why. The user's reply arrives as your next prompt, below the line \`Answer from the user:\`. When the reply asks something back, answer it in a new \`blocked\` report that also repeats the open question. If the old report is still there when you go on, delete it.
 
@@ -567,7 +640,7 @@ Below \`done\` and \`failed\` goes a summary for the user, at most 15 lines. Bel
 Handoffs: copy everything from "Stop after" down into every handoff. Quote every yes to a push, a PR or a merge, and say whether it is used up. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
 
 ## Standing grants
-No autonomy: every question waits for the user. Commits on this session's own branch are allowed; the user on 2026-12-23: "commit on their own branch. Push, PR and merge still need your yes each time."
+No autonomy: every question waits for the user. Commits on this session's own branch are allowed; ${grants}
 `;
 }
 
@@ -668,10 +741,12 @@ function status(args) {
   refuseSlug('status', positionals);
 
   const board = openBoard(findRoot());
+  const agreement = readAgreement(board);
+  const agreementLine = agreement ? `${joinColumns([`standing yes of ${agreement.savedOn}: ${agreement.text.trim()}`], '')}\n` : '';
   const rows = board.rows.filter((row) => values.all || row.stored !== 'cancelled');
 
   if (rows.length === 0) {
-    process.stdout.write('board empty\n');
+    process.stdout.write(`board empty\n${agreementLine}`);
 
     return;
   }
@@ -681,7 +756,7 @@ function status(args) {
   const lines = rows.map((row, index) => formatRow(row, readings[index]));
   const counts = formatCounts(readings.map(({ state }) => state));
 
-  process.stdout.write(`${lines.join('\n')}\n${counts}\n`);
+  process.stdout.write(`${lines.join('\n')}\n${counts}\n${agreementLine}`);
   saveSeen(board, toSeen(readings));
 }
 
@@ -726,18 +801,30 @@ function readSessionId({ status, stdout }) {
   return match?.[1];
 }
 
-function launchRow(row, { target, branches }, board) {
-  const { slug, mode } = row;
+// Auto mode looks for a yes in the user's messages, and this prompt is one, so the standing yes stands here in full.
+function toLaunchPrompt({ slug, mode }, agreement, board) {
+  const flow = mode === 'auto' ? '/flow --auto' : '/flow';
+  const order = `${flow} Read ${toSlashes(toRequestPath(slug, board))} and carry it out.`;
+
+  if (!agreement) return `${order} This line is no yes to a push, a pull request or a merge.`;
+
+  return `${order}
+
+The user's standing yes, saved on ${agreement.savedOn} for all requests, in their own words:
+${toQuote(agreement.text)}
+It covers only the steps that these words allow, for the finished work of this request, as the request file says.`;
+}
+
+function launchRow(row, { target, branches, agreement }, board) {
+  const { slug } = row;
   const name = `desk-${slug}`;
-  const requestPath = toRequestPath(slug, board);
   const text = readRequestText(row, board);
   const baseSha = readHead(board.root);
-  const flow = mode === 'auto' ? '/flow --auto' : '/flow';
-  const prompt = `${flow} Read ${toSlashes(requestPath)} and carry it out. This line is no yes to a push, a pull request or a merge.`;
+  const prompt = toLaunchPrompt(row, agreement, board);
   const settings = JSON.stringify(toSettings(slug, branches));
   const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
 
-  writeRequest({ slug, text, base: baseSha }, board);
+  writeRequest({ slug, text, base: baseSha, agreement }, board);
 
   const result = runClaude(args, board.root, LAUNCH_TIMEOUT_MS);
   const sessionId8 = readSessionId(result);
@@ -766,7 +853,7 @@ function startQueued(board) {
     return;
   }
 
-  const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
+  const pushRules = { target, branches: readProtectedBranches(target, board.root), agreement: readAgreement(board) };
   const startedRows = board.rows.filter((row) => row.stored === 'started');
   const sessions = readSessions(startedRows);
   const states = readRows(startedRows, sessions, board).map(({ state }) => state);
@@ -779,7 +866,7 @@ function startQueued(board) {
       continue;
     }
 
-    const sessionId8 = launchRow(row, pushTargets, board);
+    const sessionId8 = launchRow(row, pushRules, board);
 
     states.push('working');
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
@@ -1065,6 +1152,57 @@ function answer(args) {
   withBoard(root, (board) => answerRow(board, slug, text));
 }
 
+// The workers of these requests got the standing yes in their launch prompt, and may be about to push or merge.
+function findUnfinished(board) {
+  return board.rows.filter(({ slug, stored }) => stored === 'started' && readReport(slug, board)?.kind !== 'done');
+}
+
+function endAgreement(board) {
+  try {
+    retryWhileBusy(() => rmSync(toAgreementPath(board)));
+  } catch (error) {
+    if (error.code === 'ENOENT') throw new Error('there is no standing yes');
+
+    throw error;
+  }
+
+  const slugs = findUnfinished(board).map(({ slug }) => slug);
+
+  process.stdout.write(`${['ended', ...slugs].join('\n')}\n`);
+}
+
+function saveAgreement(board, text) {
+  const agreement = { text, savedAt: new Date().toISOString() };
+
+  writeJson(toAgreementPath(board), agreement);
+  process.stdout.write('agreed\n');
+}
+
+function agree(args) {
+  const { positionals, values } = parseCommand(args, AGREE_OPTIONS);
+
+  refuseSlug('agree', positionals);
+
+  const root = findRoot();
+
+  if (values.end) {
+    withBoard(root, endAgreement);
+
+    return;
+  }
+
+  const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
+  const isEmpty = text.trim() === '';
+
+  if (isEmpty) throw new Error('empty standing yes: the text comes on stdin');
+
+  if (text.length > AGREEMENT_MAX_CHARS) {
+    throw new Error(`the standing yes has ${text.length} characters; the limit is ${AGREEMENT_MAX_CHARS}`);
+  }
+
+  withBoard(root, (board) => saveAgreement(board, text));
+}
+
 function isChanged({ slug, state, sha }, board, lastStates) {
   const seen = findSeen(slug, board);
   const isSame = seen.state === state && seen.sha === sha;
@@ -1200,7 +1338,8 @@ async function wait(args) {
 }
 
 const COMMANDS = new Map([
-  ['add', add], ['status', status], ['start', start], ['cancel', cancel], ['answer', answer], ['wait', wait],
+  ['add', add], ['status', status], ['start', start], ['cancel', cancel], ['answer', answer], ['agree', agree],
+  ['wait', wait],
 ]);
 
 async function main([name, ...args]) {

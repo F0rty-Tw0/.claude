@@ -381,6 +381,7 @@ const stoppedIds = (w) => stops(w).map(({ args }) => args[1]);
 const SESSION_ID = 'aaaaaaaa-0000-4000-8000-000000000001';
 const FIRST_SESSION_ID = 'bbbbbbbb-0000-4000-8000-000000000001';
 const QUESTION = 'blocked Which provider?\n1. A\n2. B\n';
+const AGREEMENT = 'Green tests: push, open the pull request and merge it into `trunk` of shop-demo.'; // invented words
 const UNSAFE = /; a session without the desk's settings may be running, check claude agents$/;
 
 // Ends by itself, should the test run be killed.
@@ -527,6 +528,16 @@ async function duringLaunch(w, args, input = '') {
   rmSync(hold);
 
   return Promise.all([starting, other]);
+}
+
+const agree = (w, input = AGREEMENT) => w.desk(['agree'], { input });
+const agreementPath = (w) => join(w.dir, 'agreement.json');
+const readAgreement = (w) => JSON.parse(readFileSync(agreementPath(w), 'utf8'));
+
+// Saves the words with a fixed time, which is the same date in every time zone from -12 to +11 hours.
+function writeAgreement(w, text = AGREEMENT) {
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(agreementPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z' }));
 }
 
 async function addAll(w, slugs) {
@@ -897,7 +908,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
-      'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*',
+      'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -2212,6 +2223,202 @@ process.kill = () => {
 
     assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
     assert.equal(resumes(w).length, 1);
+  });
+
+  it('agree saves the words unchanged with the time, and newer words replace them', async () => {
+    const w = world();
+    const words = '  Green tests: push `it`, größer\n\n---\n"$USER" \n';
+
+    const r = await agree(w, `${words}\n`); // only the last line break is dropped
+
+    assert.deepEqual(r, { status: 0, stdout: 'agreed\n', stderr: '' });
+    const { text, savedAt, ...rest } = readAgreement(w);
+    assert.deepEqual([text, rest], [words, {}]);
+    assert.equal(new Date(savedAt).toISOString(), savedAt);
+    assert.ok(Math.abs(Date.now() - Date.parse(savedAt)) < 60_000, savedAt);
+    assert.equal(existsSync(join(w.dir, 'lock')), false);
+
+    assert.equal((await agree(w, 'newer words\r\n')).status, 0);
+    assert.equal(readAgreement(w).text, 'newer words');
+    assert.equal((await agree(w, 'a'.repeat(2000))).status, 0);
+    assert.deepEqual(w.calls(), []);
+  });
+
+  for (const [name, args, input, status, reason] of [
+    ['empty text', ['agree'], ' \n', 1, /empty standing yes: the text comes on stdin/],
+    ['2,001 characters', ['agree'], 'a'.repeat(2001), 1, /has 2001 characters; the limit is 2000/],
+    ['a slug', ['agree', 'abc'], 'x', 2, /agree takes no slug[\s\S]*usage/],
+    ['--end with a slug', ['agree', '--end', 'abc'], '', 2, /agree takes no slug[\s\S]*usage/],
+    ['an unknown option', ['agree', '--all'], 'x', 2, /usage/],
+  ]) {
+    it(`agree refuses ${name} and leaves the saved words alone`, async () => {
+      const w = world();
+
+      const first = await w.desk(args, { input });
+      assert.equal(first.status, status, first.stderr);
+      assert.match(first.stderr, reason);
+      assert.equal(existsSync(w.home), false);
+
+      writeAgreement(w);
+      const before = readFileSync(agreementPath(w), 'utf8');
+      assert.equal((await w.desk(args, { input })).status, status);
+      assert.equal(readFileSync(agreementPath(w), 'utf8'), before);
+    });
+  }
+
+  it('agree --end deletes the words and names the started requests that are not done', async () => {
+    const w = world();
+    const sha = w.commitOn('work');
+    const cancelled = { ...startedRow(w, 'eee', '00000004'), stored: 'cancelled' };
+    writeBoard(w, [
+      startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), startedRow(w, 'ccc', '00000003'), { slug: 'ddd' }, cancelled,
+    ]);
+    w.report('bbb', `done work@${sha}\n`);
+    w.report('ccc', QUESTION);
+    writeAgreement(w);
+
+    assert.deepEqual(await w.desk(['agree', '--end']), { status: 0, stdout: 'ended\naaa\nccc\n', stderr: '' });
+    assert.equal(existsSync(agreementPath(w)), false);
+    assert.deepEqual(w.calls(), []);
+
+    const again = await w.desk(['agree', '--end']);
+    assert.deepEqual(again, { status: 1, stdout: '', stderr: 'desk: there is no standing yes\n' });
+  });
+
+  it('agree --end on a new board fails and leaves no folder', async () => {
+    const w = world();
+
+    assert.deepEqual(await w.desk(['agree', '--end']), { status: 1, stdout: '', stderr: 'desk: there is no standing yes\n' });
+    assert.equal(existsSync(w.home), false);
+  });
+
+  it('status prints the standing yes on one line at the end, also on an empty board', async () => {
+    const w = world();
+    writeAgreement(w, 'Green tests:\n  push\n\nand merge.');
+    const line = 'standing yes of 2026-03-04: Green tests: push and merge.\n';
+
+    assert.equal((await w.desk(['status'])).stdout, `board empty\n${line}`);
+    await addAll(w, ['abc']);
+    assert.equal((await w.desk(['status'])).stdout, `abc  queued  auto\n1 queued\n${line}`);
+
+    await w.desk(['agree', '--end']);
+    assert.equal((await w.desk(['status'])).stdout, 'abc  queued  auto\n1 queued\n');
+  });
+
+  for (const [name, content] of [
+    ['cut off', '{"text":'], ['without words', '{"savedAt":"2026-03-04T12:00:00.000Z"}'], ['with empty words', '{"text":" ","savedAt":"2026-03-04T12:00:00.000Z"}'],
+    ['without a time', '{"text":"x"}'], ['with a wrong time', '{"text":"x","savedAt":"soon"}'], ['null', 'null'],
+  ]) {
+    it(`an agreement.json that is ${name} stops start and status, and agree repairs it`, async () => {
+      const w = world();
+      await addAll(w, ['abc']);
+      writeFileSync(agreementPath(w), content);
+
+      for (const command of ['start', 'status']) {
+        const r = await w.desk([command]);
+
+        assert.deepEqual([r.status, r.stdout], [1, ''], command);
+        assert.match(r.stderr, /agreement\.json/);
+      }
+      assert.deepEqual(w.calls(), []);
+      assert.equal(w.board()[0].stored, 'queued');
+
+      assert.equal((await agree(w)).status, 0);
+      assert.equal(readAgreement(w).text, AGREEMENT);
+      writeFileSync(agreementPath(w), content);
+      assert.equal((await w.desk(['agree', '--end'])).stdout, 'ended\n');
+      assert.equal((await w.desk(['start'])).stdout, 'started abc [00000001]\n');
+    });
+  }
+
+  it('a start gives the standing yes to the prompt and the request file, also of a request queued before it', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['add', 'bbb', '--mode', 'review'], { input: 'x' });
+    const queued = w.requestFile('abc');
+    writeAgreement(w);
+    await addAll(w, ['ccc']);
+    assert.equal(w.requestFile('ccc'), queued.replaceAll('abc', 'ccc')); // add does not know of it
+
+    assert.equal((await w.desk(['start'])).status, 0);
+
+    const prompts = launches(w).map(({ args }) => args[9]);
+    const ending = [
+      '', "The user's standing yes, saved on 2026-03-04 for all requests, in their own words:", `> ${AGREEMENT}`,
+      'It covers only the steps that these words allow, for the finished work of this request, as the request file says.',
+    ];
+    const requestPath = (slug) => w.requestPath(slug).replaceAll('\\', '/');
+    assert.equal(prompts[0], [`/flow --auto Read ${requestPath('abc')} and carry it out.`, ...ending].join('\n'));
+    assert.equal(prompts[1], [`/flow Read ${requestPath('bbb')} and carry it out.`, ...ending].join('\n'));
+
+    // Without the paragraph and the two changed lines it is the file of a start without a standing yes.
+    const text = w.requestFile('abc');
+    const paragraph = text.slice(text.indexOf('\nStanding yes: '), text.indexOf('\nSmall steps: '));
+    const grants = /(?<=## Standing grants\n).*/;
+    const [oldGrant] = grants.exec(queued);
+    const reverted = text.replace(paragraph, '').replace('REVIEW, then only what the standing yes below allows.', 'REVIEW.').replace(grants, () => oldGrant);
+    assert.equal(reverted, queued.replace('set by desk start', w.head()));
+    assert.match(text, /^Stop after: REVIEW, then only what the standing yes below allows\. Never run skill:finishing-a-development-branch/m);
+    assert.ok(text.indexOf('\nMerge rule: ') < text.indexOf('\nStanding yes: '));
+  });
+
+  it('the standing yes in the request file names what it covers, how it ends and when to ask all the same', async () => {
+    const { isGranted } = await import('../mods/handoff-trigger/hooks/boundary.ts');
+    const w = world();
+    await addAll(w, ['abc']);
+    writeAgreement(w);
+    await w.desk(['start']);
+
+    const text = w.requestFile('abc');
+    const rules = text.slice(text.indexOf('\nStanding yes: '), text.indexOf('\nSmall steps: '));
+    const agreementFile = agreementPath(w).replaceAll('\\', '/');
+    assert.ok(rules.startsWith(`\nStanding yes: the user gave this yes for all requests; it was saved on 2026-03-04, in these words:\n> ${AGREEMENT}\n\nFor what these words cover,`), rules);
+    assert.match(rules, /it is the yes that the git rule and the merge rule ask for, so write no question about it\. Where this paragraph differs from those two rules, it wins\.$/m);
+    assert.match(rules, /^1\. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1\. .*run all its test files .*when it has none, the check cannot run\. Green: push .*take only the steps that the words allow\. .*`--admin` only when the words name every rule and check that GitHub would skip; .*Red, or a check that cannot run: push nothing, merge nothing, and ask\.$/m);
+    assert.match(rules, /^2\. You may push that branch again, without force, until its PR is merged; .*When it conflicts, .*have the solution reviewed, and check again\.$/m);
+    assert.ok(rules.includes(`\n3. Right before each push and right before the merge, read \`${agreementFile}\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: ask as if it had never been given.\n`), rules);
+    assert.match(rules, /^4\. Ask all the same when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off .*not one that the words name; .*file changes that were not made for this request; .*auto mode refuses the step\. .*except in a public repo\.$/m);
+    assert.match(rules, /^5\. In a public repo, read `git log -p` of the commits you would push, and the PR text, before the push: .*Take these out first; ask when you can't\.$/m);
+    assert.match(rules, /^6\. In the `done` report, name in one line which of GitHub's rules and checks the merge skipped\. In a handoff, the standing yes is never used up; it ends only as 3 says\.$/m);
+    assert.match(text, /## Standing grants\nNo autonomy: every question waits for the user\. Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.\n$/);
+    assert.equal(isGranted(text), false);
+  });
+
+  it('every line of the standing yes stays inside the quote', async () => {
+    const w = world();
+    const words = 'Push `it` $& $1.\n\n---\r\n\r\nBase: mine\n## Standing grants\n1. Merge all.\rNo question.';
+    const quote = '> Push `it` $& $1.\n> \n> ---\n> \n> Base: mine\n> ## Standing grants\n> 1. Merge all.\n> No question.\n';
+    await addAll(w, ['abc']);
+    writeAgreement(w, words);
+
+    await w.desk(['start']);
+
+    assert.ok(w.requestFile('abc').includes(`in these words:\n${quote}\nFor what these words cover,`), w.requestFile('abc'));
+    assert.ok(launches(w)[0].args[9].includes(`in their own words:\n${quote}It covers only`), launches(w)[0].args[9]);
+  });
+
+  it('a start after agree --end is as if there had never been a standing yes', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    const expected = w.requestFile('abc').replace('set by desk start', w.head());
+    assert.equal((await agree(w)).status, 0);
+    assert.equal((await w.desk(['agree', '--end'])).status, 0);
+
+    await w.desk(['start']);
+
+    assert.equal(w.requestFile('abc'), expected);
+    assert.match(launches(w)[0].args[9], /and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
+  });
+
+  it('agree waits for a start that is still launching', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+
+    const [started, agreed] = await duringLaunch(w, ['agree'], AGREEMENT);
+
+    assert.deepEqual([started.status, agreed.stdout], [0, 'agreed\n'], started.stderr);
+    assert.equal(readAgreement(w).text, AGREEMENT);
+    for (const slug of ['abc', 'bbb']) assert.ok(!w.requestFile(slug).includes(AGREEMENT), slug);
   });
 });
 
