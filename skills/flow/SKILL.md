@@ -63,7 +63,7 @@ Do not advance a stage until its gate holds; if a gate can't be met, stop and re
 | IDEATE   | A spec that passed brainstorming's `cold-reader` agent and critic checks exists (typo, config, bump, format, or bug fix -> skip); interactive mode waits for the user's spec review, `--auto` continues |
 | PLAN     | Plan folder under `.claude/local/plans/` with testable acceptance criteria; interactive mode links the saved plan and waits for the user to review it (approving the idea or scope doesn't approve an unseen plan); `--auto` continues without the pause |
 | EXECUTE  | All plan tasks done; `build` exit 0 and the full project test suite passes (real output); a repo with `.claude/gate.json`: `gate full` green; every task whose **Real use** is not none ran it on the real app, and the orchestrator Read its screenshot or output (skill:run); a failure goes back to EXECUTE |
-| REVIEW   | `code-review` verdict is not BLOCK; findings fixed or dismissed; every acceptance criterion mapped to the proof bundle; a TRUNK verdict stops for human sign-off, even in `--auto` |
+| REVIEW   | `code-review` verdict is not BLOCK; findings fixed or dismissed; every acceptance criterion mapped to the proof bundle; a TRUNK verdict stops for human sign-off, even in `--auto`, unless the user's standing yes, as the desk's request file quotes it, names the sign-off for the repo of the reviewed change and the review has no blocker and no proof gap |
 | FINISH   | Branch merged/PR opened and workspace/worktree cleaned up                  |
 
 Under `flow --stacked`, the EXECUTE, REVIEW and FINISH gates run per slice, as defined in `references/stacked.md`; the Real use check runs per slice too.
