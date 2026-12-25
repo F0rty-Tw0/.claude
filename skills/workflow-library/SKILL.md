@@ -13,7 +13,7 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
   - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`.
   - Returns `{done: [{id, branch, commit, tree}], failed: [{id, stage, reason, log}], stopped: [id], skipped: [{id, because}]}`.
   - Parse the plan's tasks and `Needs:` lines into `args.tasks`.
-  - `gate.cmd` is `~/.claude/scripts/gate task` when the repo has `.claude/gate.json`, else `gate: null`.
+  - `gate.cmd` is `~/.claude/scripts/gate task` when the repo has `.claude/gate.json`, else `gate: null`. `gate: null` also when the session is tied to a worktree and `maxParallel` is above 1; run the gate after the merges.
   - After the run, queue `done[].branch` (last `branch@commit` per branch, needs order) to `merge-batch`.
 - **Watchdog:** right after launch, start `~/.claude/scripts/wf-overrun <dir> --watch 60` with `run_in_background`.
   - `<dir>` comes from the Workflow result, else `ls -d ~/.claude/projects/*/*/subagents/workflows/wf_<runId-prefix>*`.
