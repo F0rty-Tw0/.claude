@@ -156,9 +156,16 @@ function gateText(task, head) {
   return `${cdLines(head.workdir)}\nGate for task ${task.id} at commit ${head.commit} (tree ${head.tree}).\n${launch}\n${ask}`;
 }
 
+// The first step may have made several commits and returns only its last one, so the list starts where the task's branch did.
+function taskLog(task, head) {
+  const others = ['HEAD', ...(task.needs ?? []).map((need) => branches.get(need))];
+
+  return `git log -p --reverse ${head.commit} --not ${others.join(' ')}`;
+}
+
 function reviewText(task, impl, head, gated) {
   const place = isolated
-    ? `Read the branch with \`git show\` and \`git diff\` from the folder you start in; don't change into another folder. The first commit counts too: start with \`git show ${impl.commit}\`. Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named. This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.`
+    ? `Read the branch with \`git show\` and \`git diff\` from the folder you start in; don't change into another folder. \`${taskLog(task, head)}\` shows every commit of this task; the range below can leave earlier ones out. Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named. This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.`
     : cdLines(head.workdir);
   const gateLine = gated ? `Gate: exit ${gated.exit}, log ${gated.log}` : 'Gate: none';
   const scope = `Review task ${task.id}: ${task.title ?? ''} on branch ${head.branch}, commits from ${impl.commit} to ${head.commit} (tree ${head.tree}).`;
@@ -167,9 +174,18 @@ function reviewText(task, impl, head, gated) {
   return `${place}\n${scope}\nBrief:\n${task.brief}\n${gateLine}\n${ask}`;
 }
 
+const fixBranch = (head, round) => `${head.branch}-fix${round}`;
+
+// A dependent merges the returned branch, so a fix that names its start instead would be lost.
+function lostFix(fixed, head, round) {
+  const isNew = fixed.branch === fixBranch(head, round) && fixed.commit !== head.commit;
+
+  return isNew ? null : `fix is not on a new commit of ${fixBranch(head, round)}: ${fixed.branch} at ${fixed.commit}`;
+}
+
 function fixText(task, head, trouble, round) {
   const place = isolated
-    ? `First run \`git switch -c ${head.branch}-fix${round} ${head.commit}\`. When it fails, return BLOCKED.`
+    ? `First run \`git switch -c ${fixBranch(head, round)} ${head.commit}\`. When it fails, return BLOCKED.`
     : cdLines(head.workdir);
   const scope = isolated
     ? `Fix task ${task.id}: ${task.title ?? ''}, from branch ${head.branch} at ${head.commit}. Commit on the new branch.`
@@ -237,9 +253,10 @@ async function runTask(task, at) {
     const fixed = await agent(prompt(task.expectedMin, fixText(task, head, trouble.text, round + 1)), fixOpts);
     if (fixed === null) return stop('fix');
     if (fixed.status !== 'DONE') return failure('fix', `fix returned ${fixed.status}`, null);
-    head = isolated ? fixed : { ...fixed, branch: head.branch, workdir: head.workdir };
-    const unsafeFix = unsafeImpl(head);
-    if (unsafeFix) return failure('fix', unsafeFix, null);
+    const next = isolated ? fixed : { ...fixed, branch: head.branch, workdir: head.workdir };
+    const badFix = unsafeImpl(next) ?? (isolated ? lostFix(next, head, round + 1) : null);
+    if (badFix) return failure('fix', badFix, null);
+    head = next;
   }
 }
 

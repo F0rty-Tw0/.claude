@@ -236,11 +236,14 @@ describe('FEATURE: lane.js', () => {
     assert.match(readFileSync(RULES, 'utf8'), /Reviewers, unless your prompt says to run no gate: with `\.claude\/gate\.json`/);
   });
 
-  it('11. WHEN a parallel lane asks for a review or a commit THEN the review starts at the first commit and the commit is asked for as a hash only', async () => {
-    const { calls } = await runLane(base({ maxParallel: 3 }), { 'review:A': CHANGES });
-    const review = roleText(calls, 'review:A#1');
+  it('11. WHEN a parallel lane asks for a review or a commit THEN the review gets every commit of the task and the commit is asked for as a hash only', async () => {
+    const tasks = [t('A'), t('B', ['A'])];
+    const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
+    const list = (label) => /`(git log [^`]*)`/.exec(roleText(calls, label))?.[1];
 
-    assert.ok(review.includes('The first commit counts too: start with `git show c-A`.'), review);
+    assert.equal(list('review:A'), 'git log -p --reverse c-A --not HEAD');
+    assert.equal(list('review:A#1'), 'git log -p --reverse c2-A --not HEAD');
+    assert.equal(list('review:B'), 'git log -p --reverse c-B --not HEAD b-A-fix1');
     for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
   });
 
@@ -274,6 +277,23 @@ describe('FEATURE: lane.js', () => {
     assert.ok(roleText(calls, 'gate:A#2').startsWith('cd /w/A-fix2\n'), roleText(calls, 'gate:A#2'));
     assert.deepEqual(result.done, [{ id: 'A', branch: 'b-A-fix1-fix2', commit: 'c3-A', tree: 't3-A' }]);
   });
+
+  it('11. WHEN maxParallel is 2 THEN the first step and the fix are isolated', async () => {
+    const { calls } = await runLane(base({ maxParallel: 2 }), { 'review:A': CHANGES });
+
+    for (const label of ['impl:A', 'fix:A#1']) assert.equal(call(calls, label).opts.isolation, 'worktree', label);
+  });
+
+  for (const [name, patch] of [['the old branch', { branch: 'b-A' }], ['the old commit', { commit: 'c-A' }]]) {
+    it(`11. WHEN a parallel fix returns ${name} THEN the task fails at fix and no dependent merges it`, async () => {
+      const tasks = [t('A'), t('B', ['A'])];
+      const answers = { 'review:A': CHANGES, 'fix:A#1': { ...defaults('fix:A#1'), ...patch } };
+      const { result } = await runLane(base({ tasks, maxParallel: 3 }), answers);
+
+      assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'fix']]);
+      assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
+    });
+  }
 
   it('12. WHEN models are not given THEN every role is opus, the gate has effort low, impl/fix use executor and review code-reviewer; models.review overrides', async () => {
     const plain = await runLane(base(), { 'gate:A': red() });
