@@ -58,6 +58,11 @@ describe('tool-friction', () => {
     assert.match(agents, /`command`, `description` and `timeout_ms` \(not `timeout`\)/);
   });
 
+  it('AGENTS.md: Bash commands keep to syntax of both shells and rm to a literal absolute path', () => {
+    const line = read('AGENTS.md').split('\n').find((l) => l.startsWith('- Bash commands in syntax'));
+    for (const s of ['${(f)x}', 'literal absolute path']) assert.ok(line?.includes(s), s);
+  });
+
   it('Task 6.6 settings.json allowlist holds read-only prefixes only', () => {
     // Vacuous while permissions.allow is []: the loop body never runs. It starts guarding on the first rule added.
     const allow = JSON.parse(read('settings.json')).permissions.allow;
