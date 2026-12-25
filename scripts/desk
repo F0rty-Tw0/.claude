@@ -2,6 +2,7 @@
 // desk add <slug> --mode auto|review [--after a,b] — queue a request; its text comes on stdin; --after may be repeated.
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
 // desk start — start the queued requests that have a free slot, each in its own background session and worktree.
+// desk edit <slug> --after a,b | --no-after — change what a queued request waits for; everything else about it stays.
 // desk cancel <slug> — drop a request; stops its session and keeps its worktree and branch.
 // desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
@@ -38,6 +39,7 @@ const { countSlots, deriveState, isFinished, parseReport, toTurnState } = requir
 const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (request text on stdin)
        desk status [--all]
        desk start
+       desk edit <slug> --after a,b | --no-after   (only a queued request)
        desk cancel <slug>
        desk answer <slug>   (the user's text on stdin)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
@@ -47,6 +49,7 @@ const SLUG = /^[a-z0-9-]{3,40}$/;
 const MODES = ['auto', 'review'];
 // Both are multiple because parseArgs otherwise keeps only the last value without a word.
 const ADD_OPTIONS = { mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true } };
+const EDIT_OPTIONS = { after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' } };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
@@ -82,6 +85,7 @@ const DENIED_COMMANDS = [
   'git push *--mirror*', 'git push *--all*',
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
+  '*scripts/desk edit*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -673,13 +677,19 @@ function writeRequest(request, board) {
   replaceFile(toRequestPath(request.slug, board), formatRequest(request, board.dir));
 }
 
+function refuseUnknown(slugs, { rows }) {
+  const known = rows.map((row) => row.slug);
+  const unknown = slugs.filter((slug) => !known.includes(slug));
+
+  if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
+}
+
 function addRow(board, { slug, mode, after }, text) {
-  const slugs = board.rows.map((row) => row.slug);
-  const unknown = after.filter((name) => !slugs.includes(name));
-  const isUsed = slugs.includes(slug);
+  const isUsed = board.rows.some((row) => row.slug === slug);
 
   if (isUsed) throw new Error(`${slug} is already on the board`);
-  if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
+
+  refuseUnknown(after, board);
 
   const addedAt = new Date().toISOString();
   const row = { slug, mode, after, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text };
@@ -699,6 +709,61 @@ function add(args) {
   if (isEmpty) throw new Error('empty request: the text comes on stdin');
 
   withBoard(root, (board) => addRow(board, request, text));
+}
+
+function parseEdit(args) {
+  const { positionals, values } = parseCommand(args, EDIT_OPTIONS);
+  const { after: lists = [], 'no-after': isFreed = false } = values;
+  const [slug, ...otherSlugs] = positionals;
+  const hasAfter = lists.length > 0;
+  const isUsable = slug !== undefined && otherSlugs.length === 0 && hasAfter !== isFreed;
+
+  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after');
+
+  const names = lists.flatMap((list) => list.split(','));
+  const edited = { slug, after: [...new Set(names)] };
+
+  return edited;
+}
+
+// Whether a queued request waits for the other one, directly or through other queued requests.
+function isBehind(slug, other, board, visited = new Set()) {
+  const row = board.rows.find((item) => item.slug === slug);
+  const isOpen = row.stored === 'queued' && !visited.has(slug);
+
+  if (!isOpen) return false;
+  if (row.after.includes(other)) return true;
+
+  visited.add(slug);
+
+  return row.after.some((name) => isBehind(name, other, board, visited));
+}
+
+function editRow(board, { slug, after }) {
+  refuseUnknown([slug], board);
+
+  const { stored } = board.rows.find((row) => row.slug === slug);
+
+  if (stored !== 'queued') throw new Error(`${slug} is ${stored}, not queued`);
+
+  refuseUnknown(after, board);
+
+  if (after.includes(slug)) throw new Error(`${slug} cannot wait for itself`);
+
+  const follower = after.find((name) => isBehind(name, slug, board));
+
+  if (follower) throw new Error(`${follower} already waits for ${slug}`);
+
+  const order = after.join(',') || 'nothing';
+
+  saveRow(board, slug, { after });
+  process.stdout.write(`edited ${slug}: after ${order}\n`);
+}
+
+function edit(args) {
+  const edited = parseEdit(args);
+
+  withBoard(findRoot(), (board) => editRow(board, edited));
 }
 
 function joinColumns(columns, separator) {
@@ -1347,8 +1412,8 @@ async function wait(args) {
 }
 
 const COMMANDS = new Map([
-  ['add', add], ['status', status], ['start', start], ['cancel', cancel], ['answer', answer], ['agree', agree],
-  ['wait', wait],
+  ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['answer', answer],
+  ['agree', agree], ['wait', wait],
 ]);
 
 async function main([name, ...args]) {

@@ -909,6 +909,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
+      '*scripts/desk edit*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -2223,6 +2224,59 @@ process.kill = () => {
 
     assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
     assert.equal(resumes(w).length, 1);
+  });
+
+  const ORDER_ROWS = [{ slug: 'aaa', text: 'x' }, { slug: 'bbb', after: ['aaa'] }, { slug: 'ccc', after: ['bbb'], text: 'x' }];
+
+  it('edit changes what a queued request waits for, and nothing else', async () => {
+    const w = world();
+    writeBoard(w, ORDER_ROWS);
+    const [aaa, bbb, ccc] = w.board();
+
+    const changed = await w.desk(['edit', 'ccc', '--after', 'aaa', '--after', 'bbb,aaa']);
+
+    assert.deepEqual(changed, { status: 0, stdout: 'edited ccc: after aaa,bbb\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: ['aaa', 'bbb'] }]);
+
+    const freed = await w.desk(['edit', 'ccc', '--no-after']);
+
+    assert.deepEqual(freed, { status: 0, stdout: 'edited ccc: after nothing\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [] }]);
+    assert.equal(existsSync(join(w.dir, 'lock')), false);
+    assert.match((await w.desk(['start'])).stdout, /^started ccc /m);
+  });
+
+  for (const [name, args, status, reason] of [
+    ['an unknown request', ['ddd', '--no-after'], 1, /^desk: unknown request: ddd\n$/],
+    ['an unknown request in the list', ['ccc', '--after', 'aaa,ddd,eee'], 1, /^desk: unknown request: ddd, eee\n$/],
+    ['a request that waits for itself', ['ccc', '--after', 'ccc'], 1, /^desk: ccc cannot wait for itself\n$/],
+    ['a loop', ['bbb', '--after', 'ccc'], 1, /^desk: ccc already waits for bbb\n$/],
+    ['a loop over two requests', ['aaa', '--after', 'ccc'], 1, /^desk: ccc already waits for aaa\n$/],
+    ['a started request', ['run', '--no-after'], 1, /^desk: run is started, not queued\n$/],
+    ['a cancelled request', ['old', '--no-after'], 1, /^desk: old is cancelled, not queued\n$/],
+    ['no slug', ['--no-after'], 2, /edit needs one slug[\s\S]*usage/],
+    ['two slugs', ['aaa', 'bbb', '--no-after'], 2, /edit needs one slug[\s\S]*usage/],
+    ['neither option', ['ccc'], 2, /edit needs one slug and either --after or --no-after[\s\S]*usage/],
+    ['both options', ['ccc', '--after', 'aaa', '--no-after'], 2, /edit needs one slug and either --after or --no-after[\s\S]*usage/],
+  ]) {
+    it(`edit refuses ${name}`, async () => {
+      const w = world();
+      writeBoard(w, [...ORDER_ROWS, startedRow(w, 'run', '00000001'), { slug: 'old', stored: 'cancelled' }]);
+      const before = w.board();
+
+      const r = await w.desk(['edit', ...args]);
+
+      assert.deepEqual([r.status, r.stdout], [status, '']);
+      assert.match(r.stderr, reason);
+      assert.deepEqual(w.board(), before);
+    });
+  }
+
+  it('edit lets a request wait for one whose own wait is over', async () => {
+    const w = world();
+    writeBoard(w, [{ slug: 'aaa' }, { slug: 'bbb', after: ['aaa'], stored: 'cancelled' }]);
+
+    assert.equal((await w.desk(['edit', 'aaa', '--after', 'bbb'])).stdout, 'edited aaa: after bbb\n');
   });
 
   it('agree saves the words unchanged with the time, and newer words replace them', async () => {
