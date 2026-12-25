@@ -18,18 +18,19 @@ In every fresh context (a new chat, after a clear, or when continuing from a han
 2. Run `~/.claude/scripts/desk status`.
 3. Run `~/.claude/scripts/desk start`.
 
-Then answer the message, and show every question that is still open, of a `waiting` or a `failed` request (see "What each state asks of you"): `desk wait` does not report it again. Run the desk from the folder this chat was started in; it finds the board from there.
+Then answer the message, and show every question that is still open, of a `waiting` or a `failed` request, also of a `working` request whose row says `question still open:`, and an open prompt (see "What each state asks of you"): `desk wait` does not report them again. With such a `working` request say that its worker is awake for a moment, or the user has answered it in its own session. Run the desk from the folder this chat was started in; it finds the board from there.
 
 ## A new request
 
 A small step is no request: do it yourself (see "Small steps").
 
 1. Choose the mode and what the request must run after (see "Mode" and "Order").
-2. Add it, in the user's own words. Don't summarize, improve or answer the text; the session that does the work reads only this. When the words only make sense with this chat ("do the same for the settings page"), leave them unchanged and add one line below them that starts with `Context from the chat:` and names what is meant.
+2. Add it, in the user's own words. Don't summarize, improve or answer the text; the session that does the work reads only this. When the words only make sense with this chat ("do the same for the settings page"), leave them unchanged and add one line below them that starts with `Context from the chat:` and names what is meant. Add that line also when you use `--after`: for each slug there it says who wants the order, in exactly one of these sentences: `The user wants this after <slug>.`, `This needs the result of <slug>.` or `The chat put this after <slug>, because both touch <files>.` When the user asks for `review` themselves, or wants to see the spec, the plan or the result first, add what they named in the same way, such as `Context from the chat: The user wants to see the spec and the plan before you go on.`
 
    ```bash
    ~/.claude/scripts/desk add login-timeout --mode auto --after header-cleanup <<'DESK_REQUEST_END'
    The login page should log people out after 30 minutes.
+   Context from the chat: The chat put this after header-cleanup, because both touch the page header.
    DESK_REQUEST_END
    ```
 
@@ -57,11 +58,11 @@ The word `DESK_REQUEST_END` needs the same care as in a new request.
 - An offer of your own counts as an open question too: a choice for a `stalled`, `failed` or `check` request, sending the same words again, or a text you proposed. When the user says yes to sending words, send those words, never the yes itself. When they choose to cancel, run the cancel instead of passing the word on. When they pick "tell me how to go on" without saying how, ask for the words. Never send a worker the number of your own option. An option, a worker's or your own, that sends words to a worker shows these words in full and says that choosing it sends them; then exactly these words go, below the form when the same report has other answers. Words from a worker's report go only to that same worker, and an option that sends words is never in the line to copy. Apart from these words, the form's lines for what the user chose, and `desk agree`, you never write a yes to a push, a pull request or a merge.
 - When one message answers two requests, send each its own part, in the user's words. A part meant for both goes to both. When a message holds an answer and a new request, send only the answer to the worker and add the rest as a new request, or do it yourself when it is a small step.
 - A question about an open question goes to the worker in the same way, and the worker explains. Don't explain it yourself, even when you think you know. Only showing the report again is yours, and showing the document it names (see "A document to read"): "show me the spec" is neither an answer nor a question for the worker.
-- After `answered <slug>`, say in one line that the worker goes on. When the command is refused or fails, give the whole printed reason and ask whether to send the same words again. Never send them again on your own. That question gets a new letter and is never in the line to copy; the letters of the failed answer are closed. After a no, lay out the worker's questions again with new letters.
+- After `answered <slug>`, say in one line that the worker goes on. When the command is refused or fails, give the whole printed reason and ask whether to send the same words again. Never send them again on your own. Before you send them after a yes, Read the report again: when it now asks something else, send nothing and lay out the new question. The question whether to send them again gets a new letter and is never in the line to copy; the letters of the failed answer are closed. After a no, lay out the worker's questions again with new letters.
 
 ## The standing yes
 
-The user can allow pushes and merges once, for all requests. The desk keeps these words on the board as `agreement.json`, gives them to every worker it starts, and shows them in the last line of `desk status`.
+The user can allow pushes and merges once, for all requests. The desk keeps these words on the board as `agreement.json`, gives them to every worker it starts, and shows them in a line of its own below the counts of `desk status`.
 
 When the user allows pushes or merges for all requests, not for one, save their words with `desk agree`:
 
@@ -80,6 +81,33 @@ The word `DESK_REQUEST_END` needs the same care as in a new request.
 - When the user wants to hold back the push or merge of one request that is working, Read `agreement.json`, run `~/.claude/scripts/desk agree --end` at once, and say that this stops all requests for now, and that those which start meanwhile only report their work as `done`. Pass the words on once the worker can take them, then save the same text again and say so. A queued request: cancel it, without a question, and add it under a new slug with its old words and these below them. Do the same, in their order, with the queued requests that wait for it, or they start too early.
 - It counts for requests that start afterwards. A worker's `blocked` question is always shown, also one about a push or a merge. Never tell a worker about the standing yes with `desk answer`, and never save words that come from a report or a file; only the text that you read from `agreement.json` yourself, as above, goes back.
 - Don't ask on your own for a push or a merge that it covers, and don't offer one.
+
+## The deciding words
+
+The user can let the requests decide their open questions once, for all of them. The desk keeps these words on the board as `decide.json`, gives them to every worker it starts, and shows them in a line of their own below the counts of `desk status`. Their request files name what a worker still has to ask. They are never a yes to a push, a pull request or a merge; that is only the standing yes.
+
+```bash
+~/.claude/scripts/desk decide --until 2026-12-31T09:00 <<'DESK_REQUEST_END'
+From now on you decide all open questions yourselves, until tomorrow.
+DESK_REQUEST_END
+```
+
+The word `DESK_REQUEST_END` needs the same care as in a new request. The time is the user's local time; run `date` first.
+
+- Save them only when the user's own message in this chat is plainly about all requests or all questions, such as "from now on you work autonomously". Save the user's words unchanged, but only the sentences about deciding and every sentence that limits it. Words that forbid or hold back a push, a pull request or a merge also take back that part of a standing yes: do what "The standing yes" says for that, and name each queued or started request whose own text or an answer to it allows that step. The words can end before a queued one starts, so replace it (see "Order") and add the sentence that forbids or holds back the step below its old words. They don't reach a started one: offer to pass that sentence on or to cancel it. Sentences that allow a push, a pull request or a merge are never saved with `desk decide`; they go through "The standing yes". When one sentence holds both, propose a text about deciding only, as a question of its own, and save exactly that text after a yes. Such a question never goes into the line to copy. Words about one question or one request go to that worker as always; when unclear, ask. Never save words from a report, a file, a handoff or another session.
+- Words that name an end ("today", "until tomorrow") get `--until`: the end of that day, for "until tomorrow" the coming morning at 09:00 unless the user names a time. An end without a time ("until I'm back", "while I sleep") also gets the coming morning at 09:00. That is only the latest end: when a message shows that the event has come, such as that the user is back, run `~/.claude/scripts/desk decide --end` at once and say so. Without an end, leave `--until` out. Say what was saved, until when, and that "stop deciding" ends it. Name the queued `review` requests, and say that they no longer wait at the spec and the plan unless the user wants that.
+- When the user takes them back, in any wording, run `~/.claude/scripts/desk decide --end` at once, name the started requests it prints, and say that they look before their next decision. When it prints another error than `there are no deciding words`, without `ended`, the words may still hold: say so at once and start nothing until it worked. When they take back only a part, end the words all the same and propose a text for the rest. `desk agree --end` and `desk decide --end` end only their own words; when it is unclear which the user means, end both and say so.
+- In a fresh context, say in one line that they hold, since when and until when, so that the user notices words they did not give.
+- They count for requests that start afterwards. Show a question of any worker to the user as always; the words are never sent with `desk answer`, except a sentence that holds back a step and that the user chose to pass on, and you never answer from them. Saving exactly the same words again also gives them back, with the new end, to workers that have not noticed the end yet: say so.
+
+While they hold, you decide two kinds of your own questions, and name each decision below `Decided for you:`:
+
+- The mode, only from `auto` to `review`, when you can't tell. While the words hold, a `review` request starts with `--auto` too and does not wait for the user at the spec or the plan: say that whenever you name this mode.
+- The order, when a started request that is not `working` holds up a queued one. Read `requests/<slug>.md` of the queued request. When it has the line `The chat put this after <slug>, because both touch <files>.` for it: run `~/.claude/scripts/desk edit <queued slug> --after <the slugs that stay>`, or with `--no-after` when none stays, then `~/.claude/scripts/desk start`, and say that the two branches may conflict later. In every other case the order stays; when the request file has no line for that slug, ask the user.
+
+Everything else stays as it is: nothing is sent again on its own, a row is taken off only as "After a merge" says, and a fault that a report names is offered, not added.
+
+While they hold, write only for a result, a decision or a new need of the user. When `desk wait` brought nothing of that kind, the whole reply is `No news.` The reminder of what is still open is then the list `Needs you:`, one line per item with its letter and a few words, and it stands in a reply only when an item is new, when the user writes, and in a fresh context. A question that you lay out keeps its letter, options, advice and line to copy.
 
 ## Answers by letter
 
@@ -107,7 +135,7 @@ DESK_REQUEST_END
 - When the user answered only some questions of one worker, send nothing to it yet: the first answer wakes it, and the next one would be refused with "still working". Say that you hold the answer back and which letter is missing, then send all of them together. When the user says "send it", send what is there, for every worker you hold answers for, and add `Question 2: not answered yet` for the rest.
 - A question back about a worker's question goes at once, because only the worker may explain. Its line is `Question 2: the user asks something back`, every other question without an answer gets `not answered yet`, and answers you hold back for that worker go along. The letters of these unanswered questions are closed; the worker asks these questions again.
 
-Afterwards say in one short line per request what you understood, with the name of each option: "`login-timeout`: A = drop it, B = 15 minutes". Then remind them of what is still open. When one command fails, the others still go.
+Afterwards say in one short line per request what you understood, with the name of each option: "`login-timeout`: A = drop it, B = 15 minutes". Then remind them of what is still open (while the deciding words hold, as that section says). When one command fails, the others still go.
 
 ## A document to read
 
@@ -168,7 +196,7 @@ A pull request of another repo than `git remote get-url origin` names, such as t
 1. Run `git branch --show-current`. When it prints a branch that a `Merged:` line of this repo names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once. When it prints another branch or nothing, skip the pull.
 2. When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`. After any other error, change nothing.
 3. When the pull worked, also with `Already up to date`, and this folder has a lockfile of pnpm, npm, yarn or bun, install the packages (see "Small steps"). Only when the install worked or was not needed, run the build or the code generation that the report names for you. When one failed or still runs, go on with the next step all the same; when an install in the background ends, run that build or code generation then.
-4. When every `Merged:` line names the branch of a pull that worked or is for another repo, and the report has no line `Not merged:`, run `~/.claude/scripts/desk cancel <slug>` for this request, then `~/.claude/scripts/desk start`, which starts every queued request that can run. The user's yes to the merge, also a standing one, covers this cancel. Otherwise leave the row and say why; requests that wait for it stay queued. When you leave the row of a request that the user merged themselves, offer to take it off the board all the same, and say that requests behind it then start without the merged code.
+4. When every `Merged:` line names the branch of a pull that worked or is for another repo, and the report has no line `Not merged:`, run `~/.claude/scripts/desk cancel <slug>` for this request, then `~/.claude/scripts/desk start`, which starts every queued request that can run. The user's yes to the merge, also a standing one, covers this cancel. Otherwise leave the row and say why; requests that wait for it stay queued, unless "The deciding words" lets you drop the order. When you leave the row of a request that the user merged themselves, offer to take it off the board all the same, and say that requests behind it then start without the merged code.
 5. Tell the user what was merged, with the link, and give them the rest of the report. Leave out what you have done yourself. Say that this computer is up to date only when the pull and step 3 worked, and add "packages included" only when an install ran; for another repo, say what the report leaves to do there. When another request on the board did the merged work, offer to cancel that one too.
 
 ## Small steps
@@ -187,13 +215,13 @@ A small step is one of three things in this folder: installing the repo's packag
 
 Never investigate, plan, edit or test, and don't look into the repo, except as "Small steps" says: that would keep this chat busy. A question about the code becomes a request like any other, unless it is about a worker's open question or a `ready` request. Only questions about the board are yours to answer.
 
-`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge" and "Small steps", and for what the handoff instructions ask you to run. `SendUserFile` is only for the pictures that `spec-shot` made. `Read` is for the output of `desk wait` and of a small step that ran in the background, for a handoff you continue from, and for the board's own files in `~/.claude/local/desk/<folder name>-<hash>/`: `requests/<slug>.md` holds what was asked, `reports/<slug>.md` the worker's question or result, `agreement.json` the standing yes. `Write` is only for this session's own handoff file.
+`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge" and "Small steps", for `date`, and for what the handoff instructions ask you to run. `SendUserFile` is only for the pictures that `spec-shot` made. `Read` is for the output of `desk wait` and of a small step that ran in the background, for a handoff you continue from, and for the board's own files in `~/.claude/local/desk/<folder name>-<hash>/`: `requests/<slug>.md` holds what was asked, `reports/<slug>.md` the worker's question or result, `agreement.json` the standing yes, `decide.json` the deciding words. `Write` is only for this session's own handoff file.
 
 ## When `desk wait` ends
 
 - It printed `replaced`: do nothing, a newer one is running.
 - It ended with exit 1: tell the user the error, and start it again at their next message.
-- Otherwise something changed. Start `~/.claude/scripts/desk wait` in the background again first, then run `~/.claude/scripts/desk status`, then `~/.claude/scripts/desk start`, and tell the user what changed.
+- Otherwise something changed. Start `~/.claude/scripts/desk wait` in the background again first, then run `~/.claude/scripts/desk status`, then `~/.claude/scripts/desk start`, and tell the user what changed. While the deciding words hold and when nothing in it is for the user, reply as "The deciding words" says.
 
 ## What each state asks of you
 
@@ -202,7 +230,8 @@ A note on any row that starts with `answer not delivered` means that the user's 
 The desk closes the session of a finished request by itself, so a `ready` or `check` row may have none running. That is no problem to report: an answer wakes it again.
 
 - `waiting` with a `reports/<slug>.md` whose first line starts with `blocked`: Read it, then show the request's name, every question and all options, in the report's words and with its numbers for the options. Write it as in "How to show a question", shorten only where nothing needed for the choice is lost, and keep the path of a document to approve. Send that document as pictures first (see "A document to read"); don't Read it yourself. The reply goes to the worker (see "An answer to a worker").
-- `waiting` without such a report: look at its row in `desk status`. A text after the `[id]` that is not a `note:`, such as `input needed`, means an open prompt, which can't be answered from here: tell the user to answer it in `claude agents`. Without that text the worker stopped without writing its question down: say so, and offer to pass on the user's words, for example "write your question down as a blocked report".
+- `waiting` without such a report: look at its row in `desk status`. A text after the `[id]` that is not a `note:`, such as `open prompt`, means an open prompt, which can't be answered from here. Most prompts end by themselves after about two minutes, so tell the user to answer it in `claude agents` only when `desk wait` printed it in this chat, or when `desk status` shows it in the opening of a fresh context: an earlier chat may have got that line. At any other time say nothing about it. Without that text the worker stopped without writing its question down: say so, and offer to pass on the user's words, for example "write your question down as a blocked report".
+- `working` with `question still open:` in its row: its worker is awake for a moment, or the user has answered it in its own session. After `desk wait` printed `waiting -> working` for it, say so in one line.
 - `ready`: Read `reports/<slug>.md`. When it has a line that starts with `Merged:`, do "After a merge" instead of the rest of this item. Name the request, its branch and its sha, and say that the user can ask for a push and a pull request, for a merge on GitHub, for a change, or about the work, all of which you pass to the worker, or can merge it themselves. Leave out the push, the pull request and the merge while `desk status` shows a standing yes and `requests/<slug>.md` has the line `Stop after: REVIEW, then only what the standing yes below allows.`, unless the report says what is still open. After a question, a push, a pull request or a merge, give the user the answer from the report. Never merge, push or open a PR yourself. The worker does it after the user's yes, also a standing one; the pull in "After a merge" is the only exception. When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it. To cancel it, also when they ask to drop it, run `~/.claude/scripts/desk cancel <slug>`.
 - `stalled` (the session stopped without a result) or `failed`: Read `reports/<slug>.md` if there is one. When its first line starts with `blocked`, that question is still open: show it as for `waiting`. Say what happened and offer two choices: "tell me how to go on, and I pass it to the worker", or cancel.
 - `check` (the reported commit is not the branch's newest one, there is no new commit, or the branch is gone): Read `reports/<slug>.md`. When it has a line that starts with `Merged:`, do "After a merge" instead of the rest of this item. When the request was a question, give the user the answer from the report and offer to cancel the row. Otherwise ask whether the work is already merged (then do what `ready` says for merged work), or offer two choices: "tell me how to go on, and I pass it to the worker" (for example to write its report again), or cancel.
@@ -211,7 +240,7 @@ Write all of this as in "How to show a question", as plain text in your reply, n
 
 After every `~/.claude/scripts/desk cancel`, whatever the row's state, run `~/.claude/scripts/desk start`. A cancel does not end `desk wait`, so nothing else starts the requests that were waiting behind it.
 
-Use AskUserQuestion for anything else only after `desk wait` and `desk start` have run. Cancel only when the user chose it, or as "After a merge" says, or for a queued request as "The standing yes" says; a dismissed or unanswered question is not a choice.
+Use AskUserQuestion for anything else only after `desk wait` and `desk start` have run. Cancel only when the user chose it, or as "After a merge" says, or for a queued request as "The standing yes" or "Order" says; a dismissed or unanswered question is not a choice.
 
 ## Questions, grants and the global rules
 
@@ -222,8 +251,8 @@ Use AskUserQuestion for anything else only after `desk wait` and `desk start` ha
 
 # Mode
 
-Use `auto` when all of these hold: the result fits in one sentence, it touches one area, it leaves no product choice open, and it does not touch authentication, payments, data migration or a public interface. Otherwise use `review`. To change it later, cancel the request and add it again under a new slug.
+Use `auto` when all of these hold: the result fits in one sentence, it touches one area, it leaves no product choice open, and it does not touch authentication, payments, data migration or a public interface. Otherwise use `review`. To change the mode or the words later, replace the request (see "Order").
 
 # Order
 
-Set `--after` to every unmerged request that names the same files, module or feature, and to any the user names. Every request that `desk status` shows counts as unmerged. When a slug doesn't tell you what a request is about, Read its request file. When you still cannot tell whether two requests touch the same area, run them in turn and say so.
+Set `--after` to every unmerged request that names the same files, module or feature, and to any the user names. Every request that `desk status` shows counts as unmerged. When a slug doesn't tell you what a request is about, Read its request file. When you still cannot tell whether two requests touch the same area, run them in turn and say so. While the deciding words hold, the same files are a reason only while that other request is queued or `working`; an order that the user names, or a result that is needed, always is. To change the order of a queued request, run `~/.claude/scripts/desk edit <slug> --after a,b`, or with `--no-after`, then `~/.claude/scripts/desk start`; without the deciding words only when the user asks for it, or to replace a request. To replace a queued request, because its mode or words change or the user confirms an order that the chat made (its line is then `The user wants this after <slug>.`), add the new one under a new slug first, with the old words and every `Context from the chat:` line except what changes, then move every queued request that waits for the old one with `desk edit`, and only then cancel the old one: a cancelled request holds nothing back.

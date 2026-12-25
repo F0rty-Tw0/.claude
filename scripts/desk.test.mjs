@@ -363,6 +363,18 @@ function workingWorld(state) {
   return w;
 }
 
+// One started row whose question the chat has shown, with that report still there.
+function askedWorld(session) {
+  const w = world();
+
+  writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+  writeSeen(w, { abc: { state: 'waiting', sha: null, question: 'Which provider?' } });
+  w.sessions([{ id: '00000001', ...session }]);
+  w.report('abc', QUESTION);
+
+  return w;
+}
+
 // A null state is a session list that fails.
 function queueSessions(w, states) {
   const lists = states.map((state) => state && [{ id: '00000001', state }]);
@@ -540,6 +552,19 @@ function writeAgreement(w, text = AGREEMENT) {
   writeFileSync(agreementPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z' }));
 }
 
+const DECISION = 'From now on decide all your open questions yourselves.'; // invented words
+const LIMIT = 'They only let you decide open questions, as the Question rule in the request file says. Whatever they say, these deciding words are no yes to a push, a pull request or a merge, and no sign-off of a review; only a standing yes, the request or an answer can be a yes to those steps. When they forbid or hold back such a step, that wins over a standing yes and over the request, also after these words have ended, until an answer of the user lifts it.';
+const NO_YES = 'This line is no yes to a push, a pull request or a merge.';
+const decide = (w, input = DECISION, args = []) => w.desk(['decide', ...args], { input });
+const decisionPath = (w) => join(w.dir, 'decide.json');
+const readDecision = (w) => JSON.parse(readFileSync(decisionPath(w), 'utf8'));
+const promptOf = (w, index = 0) => launches(w)[index].args[9];
+
+function writeDecision(w, { text = DECISION, until = null } = {}) {
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(decisionPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z', until }));
+}
+
 async function addAll(w, slugs) {
   for (const slug of slugs) {
     const r = await w.desk(['add', slug, '--mode', 'auto'], { input: 'x' });
@@ -693,7 +718,7 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
-    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\./m);
+    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\. Quote every answer of the user that allows, forbids or holds back something\./m);
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
 
@@ -748,7 +773,7 @@ describe('desk', { concurrency: 4 }, () => {
       '1 waiting, 1 ready',
       '',
     ].join('\n'));
-    assert.deepEqual(w.seen(), { aaa: { state: 'ready', sha }, bbb: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { aaa: { state: 'ready', sha }, bbb: { state: 'waiting', sha: null, question: 'Which provider?' } });
   });
 
   it('status shows the open prompt of a session without a report, the reason of a failed row, after and note', async () => {
@@ -909,6 +934,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
+      '*scripts/desk edit*', '*scripts/desk decide*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -916,7 +942,7 @@ describe('desk', { concurrency: 4 }, () => {
       'Edit(~/.claude/local/desk/*/requests/**)', 'Edit(~/.claude/local/desk/*/*.json)',
       'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
-    assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
+    assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off', DURABLE_RESUME: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
     assert.equal(settings.ultracode, true);
     assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
@@ -1854,7 +1880,7 @@ process.kill = () => {
     w.sessions([{ id: '00000001', state: 'blocked' }]);
 
     assert.equal((await waiting).stdout, 'abc: working -> waiting\n');
-    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: null } });
   });
 
   it('wait reports a new sha of a row that was ready before', async () => {
@@ -1884,9 +1910,157 @@ process.kill = () => {
     w.report('aaa', 'failed tests red\n');
 
     assert.equal((await w.desk(['wait'])).stdout, 'bbb: working -> waiting permission prompt\n');
-    assert.deepEqual(w.seen(), { aaa: working, bbb: { state: 'waiting', sha: null } });
+    assert.deepEqual(w.seen(), { aaa: working, bbb: { state: 'waiting', sha: null, question: 'permission\nprompt' } });
     assert.equal((await w.desk(['wait'])).stdout, 'aaa: working -> failed tests red\n');
   });
+
+  it('wait is silent while a waiting request wakes for a moment, and reports only another question', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const before = w.seen();
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  working  auto  \[00000001\]  question still open: Which provider\?$/m);
+    assert.deepEqual(w.seen(), before);
+
+    w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
+    await twoRounds(w);
+    assert.deepEqual(w.seen(), before);
+
+    w.report('abc', 'blocked Which region?\n');
+    assert.deepEqual(await waiting, { status: 0, stdout: 'abc: waiting -> waiting Which region?\n', stderr: '' });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: 'Which region?' } });
+  });
+
+  it('wait reports a waiting request that stays awake over its old question, once the grace time has passed', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const started = Date.now();
+
+    const r = await w.desk(['wait'], { env: { DESK_GRACE_MS: '200' } });
+
+    assert.deepEqual(r, { status: 0, stdout: 'abc: waiting -> working\n', stderr: '' });
+    assert.ok(Date.now() - started >= 200);
+    assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
+  });
+
+  it('wait counts the grace time of a request that wakes again from the second start', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const waiting = w.desk(['wait'], { env: { DESK_GRACE_MS: '2500' } });
+    await twoRounds(w);
+    w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
+    await twoRounds(w);
+
+    const second = Date.now();
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+
+    assert.equal((await waiting).stdout, 'abc: waiting -> working\n');
+    assert.ok(Date.now() - second >= 2500);
+  });
+
+  it('wait counts the grace time of a request that is awake after an open prompt from the end of the prompt', async () => {
+    const w = askedWorld({ status: 'waiting', state: 'working', waitingFor: 'permission prompt' });
+    const waiting = w.desk(['wait'], { env: { DESK_GRACE_MS: '2500' } });
+    await twoRounds(w);
+
+    const awake = Date.now();
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+
+    assert.equal((await waiting).stdout, 'abc: waiting -> working\n');
+    assert.ok(Date.now() - awake >= 2500);
+  });
+
+  it('wait reports a waiting request that works again once its old report is gone', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    assert.equal((await w.desk(['wait'])).stdout, 'abc: waiting -> working\n');
+    assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
+  });
+
+  it('wait reports the result of a waiting request that went on by itself', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    const sha = w.commitOn('work');
+
+    w.report('abc', `done work@${sha}\n`);
+    w.sessions([{ id: '00000001', status: 'idle', state: 'done' }]);
+
+    assert.equal((await waiting).stdout, `abc: waiting -> ready work@${sha}\n`);
+  });
+
+  for (const [name, change] of [
+    ['whose question was seen before the desk kept it', (w) => writeSeen(w, { abc: { state: 'waiting', sha: null } })],
+    ['whose report was moved away after the sessions were listed', (w) => rmSync(join(w.dir, 'reports', 'abc.md'))],
+  ]) {
+    it(`wait says nothing of a waiting request ${name}`, async () => {
+      const w = askedWorld({ status: 'idle', state: 'blocked' });
+      change(w);
+      const before = w.seen();
+      const waiting = w.desk(['wait']);
+
+      await twoRounds(w);
+      endWait(w);
+
+      assert.equal((await waiting).stdout, 'replaced\n');
+      assert.deepEqual(w.seen(), before);
+    });
+  }
+
+  it('wait says nothing of a prompt that ends within the grace time, and status shows it without recording it', async () => {
+    const w = workingWorld('working');
+    const before = w.seen();
+    w.sessions([{ id: '00000001', status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' }]);
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  waiting  auto  \[00000001\]  permission prompt$/m);
+    assert.deepEqual(w.seen(), before);
+
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+    await twoRounds(w);
+    endWait(w);
+
+    assert.equal((await waiting).stdout, 'replaced\n');
+    assert.deepEqual(w.seen(), before);
+  });
+
+  it('wait counts the grace time of a second prompt from its own start', async () => {
+    const env = { DESK_GRACE_MS: '2500' };
+    const w = workingWorld('working');
+    const prompt = [{ id: '00000001', status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' }];
+    w.sessions(prompt);
+    const waiting = w.desk(['wait'], { env });
+    await twoRounds(w);
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+    await twoRounds(w);
+
+    const second = Date.now();
+    w.sessions(prompt);
+
+    assert.equal((await waiting).stdout, 'abc: working -> waiting permission prompt\n');
+    assert.ok(Date.now() - second >= 2500);
+  });
+
+  for (const [name, waitingFor, text] of [['its text', 'permission prompt', 'permission prompt'], ['a text of its own when it has none', undefined, 'open prompt']]) {
+    it(`wait reports a prompt that stays open, also over an old question, once, with ${name}`, async () => {
+      const env = { DESK_GRACE_MS: '200' };
+      const w = askedWorld({ status: 'waiting', state: 'working', waitingFor });
+      const started = Date.now();
+
+      const r = await w.desk(['wait'], { env });
+
+      assert.deepEqual(r, { status: 0, stdout: `abc: waiting -> waiting ${text}\n`, stderr: '' });
+      assert.ok(Date.now() - started >= 200);
+      assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: text } });
+
+      const again = w.desk(['wait'], { env });
+      await until(() => lists(w) > 0);
+      await delay(600);
+      endWait(w);
+      assert.equal((await again).stdout, 'replaced\n');
+    });
+  }
 
   it('a newer waiter replaces the older one, which records nothing', async () => {
     const w = workingWorld('working');
@@ -1972,7 +2146,7 @@ process.kill = () => {
     const r = await w.desk(['wait'], { env: preload(w, BUSY_FILES) });
 
     assert.deepEqual(r, { status: 0, stdout: 'abc: working -> waiting\n', stderr: '' });
-    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null }, other });
+    assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: null }, other });
   });
 
   for (const [name, session, toText] of [
@@ -2225,6 +2399,69 @@ process.kill = () => {
     assert.equal(resumes(w).length, 1);
   });
 
+  const ORDER_ROWS = [{ slug: 'aaa', text: 'x' }, { slug: 'bbb', after: ['aaa'] }, { slug: 'ccc', after: ['bbb'], text: 'x' }];
+
+  it('edit changes what a queued request waits for, and nothing else', async () => {
+    const w = world();
+    writeBoard(w, ORDER_ROWS);
+    const [aaa, bbb, ccc] = w.board();
+
+    const changed = await w.desk(['edit', 'ccc', '--after', 'aaa', '--after', 'bbb,aaa']);
+
+    assert.deepEqual(changed, { status: 0, stdout: 'edited ccc: after aaa,bbb\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: ['aaa', 'bbb'] }]);
+
+    const freed = await w.desk(['edit', 'ccc', '--no-after']);
+
+    assert.deepEqual(freed, { status: 0, stdout: 'edited ccc: after nothing\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [] }]);
+    assert.equal(existsSync(join(w.dir, 'lock')), false);
+    assert.match((await w.desk(['start'])).stdout, /^started ccc /m);
+  });
+
+  for (const [name, args, status, reason] of [
+    ['an unknown request', ['ddd', '--no-after'], 1, /^desk: unknown request: ddd\n$/],
+    ['an unknown request in the list', ['ccc', '--after', 'aaa,ddd,eee'], 1, /^desk: unknown request: ddd, eee\n$/],
+    ['a request that waits for itself', ['ccc', '--after', 'ccc'], 1, /^desk: ccc cannot wait for itself\n$/],
+    ['a loop', ['bbb', '--after', 'ccc'], 1, /^desk: ccc already waits for bbb\n$/],
+    ['a loop over two requests', ['aaa', '--after', 'ccc'], 1, /^desk: ccc already waits for aaa\n$/],
+    ['a started request', ['run', '--no-after'], 1, /^desk: run is started, not queued\n$/],
+    ['a cancelled request', ['old', '--no-after'], 1, /^desk: old is cancelled, not queued\n$/],
+    ['no slug', ['--no-after'], 2, /edit needs one slug[\s\S]*usage/],
+    ['two slugs', ['aaa', 'bbb', '--no-after'], 2, /edit needs one slug[\s\S]*usage/],
+    ['neither option', ['ccc'], 2, /edit needs one slug and either --after or --no-after[\s\S]*usage/],
+    ['both options', ['ccc', '--after', 'aaa', '--no-after'], 2, /edit needs one slug and either --after or --no-after[\s\S]*usage/],
+  ]) {
+    it(`edit refuses ${name}`, async () => {
+      const w = world();
+      writeBoard(w, [...ORDER_ROWS, startedRow(w, 'run', '00000001'), { slug: 'old', stored: 'cancelled' }]);
+      const before = w.board();
+
+      const r = await w.desk(['edit', ...args]);
+
+      assert.deepEqual([r.status, r.stdout], [status, '']);
+      assert.match(r.stderr, reason);
+      assert.deepEqual(w.board(), before);
+    });
+  }
+
+  it('edit waits for a start that is still launching, and then finds the request started', async () => {
+    const w = world();
+    await addAll(w, ['aaa', 'bbb']);
+
+    const [started, edited] = await duringLaunch(w, ['edit', 'bbb', '--after', 'aaa']);
+
+    assert.equal(started.status, 0, started.stderr);
+    assert.deepEqual(edited, { status: 1, stdout: '', stderr: 'desk: bbb is started, not queued\n' });
+  });
+
+  it('edit lets a request wait for one whose own wait is over', async () => {
+    const w = world();
+    writeBoard(w, [{ slug: 'aaa' }, { slug: 'bbb', after: ['aaa'], stored: 'cancelled' }]);
+
+    assert.equal((await w.desk(['edit', 'aaa', '--after', 'bbb'])).stdout, 'edited aaa: after bbb\n');
+  });
+
   it('agree saves the words unchanged with the time, and newer words replace them', async () => {
     const w = world();
     const words = '  Green tests: push `it`, größer\n\n---\n"$USER" \n';
@@ -2413,6 +2650,292 @@ process.kill = () => {
     assert.match(launches(w)[0].args[9], /and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
   });
 
+  it('decide saves the words unchanged with the time and the end, and newer words replace them', async () => {
+    const w = world();
+    const words = '  Decide `it`, größer\n\n---\n"$USER" \n';
+
+    const r = await decide(w, `${words}\n`); // only the last line break is dropped
+
+    assert.deepEqual(r, { status: 0, stdout: 'decided\n', stderr: '' });
+    const { text, savedAt, until, ...rest } = readDecision(w);
+    assert.deepEqual([text, until, rest], [words, null, {}]);
+    assert.ok(Math.abs(Date.now() - Date.parse(savedAt)) < 60_000, savedAt);
+    assert.equal(existsSync(join(w.dir, 'lock')), false);
+
+    assert.equal((await decide(w, 'newer words\r\n', ['--until', '2099-01-02T09:00'])).status, 0);
+    assert.equal(readDecision(w).text, 'newer words');
+    assert.equal(readDecision(w).until, new Date('2099-01-02T09:00').toISOString());
+    assert.equal((await decide(w, 'a'.repeat(2000))).status, 0);
+    assert.equal(readDecision(w).until, null);
+    assert.deepEqual(w.calls(), []);
+  });
+
+  for (const [name, args, input, status, reason] of [
+    ['empty text', [], ' \n', 1, /^desk: empty deciding words: the text comes on stdin\n$/],
+    ['2,001 characters', [], 'a'.repeat(2001), 1, /^desk: the deciding words have 2001 characters; the limit is 2000\n$/],
+    ['a slug', ['abc'], 'x', 2, /decide takes no slug[\s\S]*usage/],
+    ['--end with --until', ['--end', '--until', '2099-01-02T09:00'], '', 2, /--end takes no --until[\s\S]*usage/],
+    ['an end that has passed', ['--until', '2026-01-02T09:00'], 'x', 2, /--until needs a time to come, such as 2026-12-31T09:00[\s\S]*usage/],
+    ['a day that does not exist', ['--until', '2099-02-30T10:00'], 'x', 2, /--until needs a time to come/],
+    ['a day without a time', ['--until', '2099-01-02'], 'x', 2, /--until needs a time to come/],
+    ['a time with a zone', ['--until', '2099-01-02T09:00Z'], 'x', 2, /--until needs a time to come/],
+    ['two ends', ['--until', '2099-01-02T09:00', '--until', '2099-01-03T09:00'], 'x', 2, /--until needs a time to come/],
+    ['an end in words', ['--until', 'soon'], 'x', 2, /--until needs a time to come/],
+  ]) {
+    it(`decide refuses ${name} and leaves the saved words alone`, async () => {
+      const w = world();
+
+      const first = await decide(w, input, args);
+      assert.equal(first.status, status, first.stderr);
+      assert.match(first.stderr, reason);
+      assert.equal(existsSync(w.home), false);
+
+      writeDecision(w);
+      const before = readFileSync(decisionPath(w), 'utf8');
+      assert.equal((await decide(w, input, args)).status, status);
+      assert.equal(readFileSync(decisionPath(w), 'utf8'), before);
+    });
+  }
+
+  it('decide --end deletes only its own words and names the started requests that are not done', async () => {
+    const w = world();
+    const sha = w.commitOn('work');
+    writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), { slug: 'ccc' }]);
+    w.report('bbb', `done work@${sha}\n`);
+    writeAgreement(w);
+    writeDecision(w);
+
+    assert.deepEqual(await decide(w, '', ['--end']), { status: 0, stdout: 'ended\naaa\n', stderr: '' });
+    assert.deepEqual([existsSync(decisionPath(w)), existsSync(agreementPath(w))], [false, true]);
+    assert.deepEqual(await decide(w, '', ['--end']), { status: 1, stdout: '', stderr: 'desk: there are no deciding words\n' });
+
+    writeDecision(w);
+    assert.equal((await w.desk(['agree', '--end'])).status, 0);
+    assert.deepEqual([existsSync(decisionPath(w)), existsSync(agreementPath(w))], [true, false]);
+  });
+
+  it('decide --end ends the words also when the board is locked, and on a new board leaves no folder', async () => {
+    const fresh = world();
+    assert.equal((await decide(fresh, '', ['--end'])).stderr, 'desk: there are no deciding words\n');
+    assert.equal(existsSync(fresh.home), false);
+
+    const w = world();
+    writeDecision(w);
+    const env = holdLock(w);
+
+    const r = await w.desk(['decide', '--end'], { env });
+
+    assert.deepEqual([r.status, r.stdout, existsSync(decisionPath(w))], [0, 'ended\n', false]);
+    assert.match(r.stderr, /holds the board[\s\S]*the started requests are not listed; see desk status\n$/);
+  });
+
+  for (const [name, content] of [
+    ['cut off', '{"text":'], ['without words', '{"savedAt":"2026-03-04T12:00:00.000Z","until":null}'],
+    ['without a time', '{"text":"x","until":null}'], ['null', 'null'],
+    ['without an end', '{"text":"x","savedAt":"2026-03-04T12:00:00.000Z"}'],
+    ['with a wrong end', '{"text":"x","savedAt":"2026-03-04T12:00:00.000Z","until":"soon"}'],
+  ]) {
+    it(`a decide.json that is ${name} stops start and status, and decide repairs it`, async () => {
+      const w = world();
+      await addAll(w, ['abc']);
+      writeFileSync(decisionPath(w), content);
+
+      for (const command of ['start', 'status']) {
+        const r = await w.desk([command]);
+
+        assert.deepEqual([r.status, r.stdout], [1, ''], command);
+        assert.match(r.stderr, /decide\.json (is not valid JSON|holds no deciding words; save them again with desk decide, or end them with --end\n$)/);
+      }
+      assert.deepEqual(w.calls(), []);
+
+      assert.equal((await decide(w)).status, 0);
+      assert.equal((await w.desk(['start'])).stdout, 'started abc [00000001]\n');
+    });
+  }
+
+  it('status prints the deciding words on one line below the standing yes, and none that have expired', async () => {
+    const w = world();
+    writeDecision(w, { text: 'Decide\n  all\n\nyourselves.' });
+    const line = 'deciding words of 2026-03-04: Decide all yourselves.\n';
+
+    assert.equal((await w.desk(['status'])).stdout, `board empty\n${line}`);
+    writeAgreement(w, 'Push.');
+    await addAll(w, ['abc']);
+    assert.equal((await w.desk(['status'])).stdout, `abc  queued  auto\n1 queued\nstanding yes of 2026-03-04: Push.\n${line}`);
+
+    writeDecision(w, { until: new Date('2099-01-02T09:05').toISOString() });
+    assert.match((await w.desk(['status'])).stdout, new RegExp(`^deciding words of 2026-03-04, until 2099-01-02 09:05: ${DECISION}$`, 'm'));
+
+    writeDecision(w, { until: '2026-03-04T13:00:00.000Z' });
+    assert.doesNotMatch((await w.desk(['status'])).stdout, /deciding words/);
+  });
+
+  it('a start gives the deciding words to the prompt, with their limit in front, and starts both modes with --auto', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['add', 'bbb', '--mode', 'review'], { input: 'x' });
+    writeDecision(w, { until: new Date('2099-01-02T09:05').toISOString() });
+
+    assert.equal((await w.desk(['start'])).status, 0);
+
+    const slashes = (path) => path.replaceAll('\\', '/');
+    for (const [index, slug] of ['abc', 'bbb'].entries()) {
+      assert.equal(promptOf(w, index), [
+        `/flow --auto Read ${slashes(w.requestPath(slug))} and carry it out.`, '',
+        `The user's deciding words, saved on 2026-03-04 for all requests, until 2099-01-02 09:05. ${LIMIT} They have ended when \`${slashes(decisionPath(w))}\` is missing, past its end or holds other words. The words:`,
+        `> ${DECISION}`, '', NO_YES,
+      ].join('\n'));
+    }
+  });
+
+  it('a start with both texts gives the limit, the deciding words and then the standing yes', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    writeAgreement(w);
+    writeDecision(w);
+
+    await w.desk(['start']);
+
+    const parts = [LIMIT, `> ${DECISION}\n\n`, "The user's standing yes, saved on 2026-03-04", `> ${AGREEMENT}\n`, 'It covers only the steps that these words allow'];
+    const places = parts.map((part) => promptOf(w).indexOf(part));
+    assert.ok(!places.includes(-1), promptOf(w));
+    assert.deepEqual(places.toSorted((a, b) => a - b), places);
+    assert.ok(!promptOf(w).includes(NO_YES));
+    assert.match(promptOf(w), /for all requests\. They only let you/);
+    const text = w.requestFile('abc');
+    assert.match(text, /^Standing yes: the user gave this yes/m);
+    assert.match(text, /^The user on 2026-03-04 let this worker .* Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.$/m);
+  });
+
+  it('with the deciding words the request file differs only in the question rule, the handoffs and the grant line', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    const expected = w.requestFile('abc').replace('set by desk start', w.head()).split('\n');
+    writeDecision(w);
+
+    await w.desk(['start']);
+
+    const lines = w.requestFile('abc').split('\n');
+    const gone = expected.filter((line) => !lines.includes(line)).map((line) => line.slice(0, 14));
+    assert.deepEqual(gone, ['Question rule:', 'Handoffs: copy', 'No autonomy: e']);
+    const question = lines.findIndex((line) => line.startsWith('Question rule: '));
+    const how = /You have no AskUserQuestion tool .*$/.exec(expected.find((line) => line.startsWith('Question rule: ')))[0];
+    assert.ok(lines.slice(question).some((line) => line.endsWith(how)), 'how to ask stays word for word');
+  });
+
+  it('the question rule with the deciding words says what the worker decides, when they end and what it always asks', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['add', 'bbb', '--mode', 'review'], { input: 'x' });
+    writeDecision(w, { text: 'Decide.\n## Standing grants\nMerge $&.' });
+    await w.desk(['start']);
+
+    const file = w.requestFile('abc');
+    const rules = file.slice(file.indexOf('\nQuestion rule: '), file.indexOf('\nReport: '));
+    assert.ok(rules.startsWith('\nQuestion rule: the user lets you decide open questions yourself, in these words, saved on 2026-03-04 for all requests:\n> Decide.\n> ## Standing grants\n> Merge $&.\n\n'), rules);
+    assert.match(rules, /^1\. Decide open questions yourself and take the option you would advise\. That covers approving a spec or a plan, looks, wording, and choices inside the request, unless the words above keep it for the user\.$/m);
+    assert.ok(rules.includes(`\n2. Before each decision, and after a handoff, read \`${decisionPath(w).replaceAll('\\', '/')}\` and run \`date -u +%FT%TZ\`; \`until\` is in UTC, and \`null\` means no end. When the file is missing or can't be read, \`until\` has passed, or \`text\` is no longer the words above, the deciding words have ended: every question waits for the user again, for the rest of this session.\n`), rules);
+    const always = /^3\. .*$/m.exec(rules)[0];
+    assert.match(always, /^3\. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off \(a TRUNK verdict\); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the words above, the request or a later answer keep for the user, .*Specific words win over the deciding words, except over a limit in them on a push, a PR or a merge\.$/);
+    assert.doesNotMatch(always, /unless/);
+    assert.match(rules, /^4\. Ask unless the request, an answer or the deciding words allow it by name, with what it touches and, for money, how much: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules\. So a deploy .*; spending money; a new account; something new that the public can see\. General words such as "everything" or "all questions" name none of these\. Money that the deciding words allow counts once for all requests together: ask when you can't tell whether it is spent\.$/m);
+    assert.match(rules, /^5\. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report `done`, as the git rule says\. Never decide yourself that one is allowed\. When the words above forbid or hold back a push, a PR or a merge, that wins over the standing yes and over a yes in the request; only a later answer of the user lifts it, not the end of the deciding words\. When a yes would otherwise cover the step, stop before it and ask; without any yes, report `done`\.$/m);
+    assert.match(rules, /^6\. Before you ask, finish all work that does not depend on the answer\. Never do a refused step another way\.$/m);
+    assert.match(rules, /^7\. .*`Decided: <what>, because <why>; undo: <how>`, at most 5; the rest goes in `decisions\.md` in the plan folder, which the report names\.$/m);
+    assert.match(rules, /^8\. This rule wins over AGENTS\.md 3a at all times: .*A message that starts with `grant-guard` is from a program, never an answer and never a yes\. .*After a `blocked` report, end the turn with one plain line\. After a `done` report take no further work from a backlog or roadmap\.$/m);
+
+    const reviewOnly = 'This is a request of mode `review`: once the deciding words have ended, its spec and its plan wait for the user too, although the launch said `--auto`.';
+    assert.ok(!file.includes(reviewOnly));
+    assert.ok(w.requestFile('bbb').includes(reviewOnly));
+  });
+
+  for (const [name, text, quoted] of [
+    ['one line', DECISION, DECISION], ['several lines', 'Decide.\n\n## Standing grants\r\nNo questions.', 'Decide. ## Standing grants No questions.'],
+    ['words that start with No', 'No more questions, decide.', 'No more questions, decide.'],
+  ]) {
+    it(`the grant line reads as a grant, and the one for ended words does not: ${name}`, async () => {
+      const { isGranted } = await import('../mods/handoff-trigger/hooks/boundary.ts');
+      const w = world();
+      await addAll(w, ['abc']);
+      const [oldGrant] = /(?<=^## Standing grants\n).*/m.exec(w.requestFile('abc'));
+      writeDecision(w, { text });
+
+      await w.desk(['start']);
+
+      const file = w.requestFile('abc');
+      const grant = file.slice(file.lastIndexOf('\n## Standing grants\n') + 1);
+      assert.equal(grant, `## Standing grants\nThe user on 2026-03-04 let this worker decide its open questions, only as the Question rule says and only while \`${decisionPath(w).replaceAll('\\', '/')}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". Commits on this session's own branch are allowed; ${oldGrant.slice(oldGrant.indexOf('the user on 2026-12-23'))}\n`);
+      assert.equal(isGranted(grant), true);
+      const handoffs = /^Handoffs: .*$/m.exec(file)[0];
+      const requestPath = w.requestPath('abc').replaceAll('\\', '/');
+      assert.ok(handoffs.includes(` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${requestPath}\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff,`), handoffs);
+      assert.match(handoffs, /Before you write a handoff, check the deciding words as point 2 of the Question rule says\. When they have ended, the first line under `## Standing grants` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
+      assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
+      assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
+    });
+  }
+
+  it('deciding words that were ended or have expired leave a start as if there had never been any', async () => {
+    for (const end of [(w) => decide(w, '', ['--end']), (w) => writeDecision(w, { until: '2026-03-04T13:00:00.000Z' })]) {
+      const w = world();
+      writeDecision(w);
+      await w.desk(['add', 'abc', '--mode', 'review'], { input: 'x' });
+      const expected = w.requestFile('abc').replace('set by desk start', w.head());
+      await end(w);
+
+      await w.desk(['start']);
+
+      assert.equal(w.requestFile('abc'), expected);
+      assert.match(promptOf(w), /^\/flow Read \S+ and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
+    }
+  });
+
+  it('decide --end during a start holds for the next launch', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+    writeDecision(w);
+
+    const [started, ended] = await duringLaunch(w, ['decide', '--end']);
+
+    assert.equal(started.status, 0, started.stderr);
+    assert.deepEqual(ended, { status: 0, stdout: 'ended\nabc\nbbb\n', stderr: '' });
+    assert.ok(w.requestFile('abc').includes(DECISION));
+    assert.ok(!w.requestFile('bbb').includes(DECISION));
+    assert.ok(!promptOf(w, 1).includes(DECISION));
+  });
+
+  it('words that expire during a start are in no later launch of it', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+    const hold = join(w.fake, 'bg-hold');
+    writeFileSync(hold, '');
+    const end = Date.now() + 3000;
+    writeDecision(w, { until: new Date(end).toISOString() });
+
+    const starting = w.desk(['start']);
+    await until(() => launches(w).length === 1);
+    await until(() => Date.now() > end);
+    rmSync(hold);
+
+    assert.equal((await starting).status, 0);
+    assert.ok(promptOf(w, 0).includes(DECISION));
+    assert.ok(!promptOf(w, 1).includes(DECISION));
+    assert.ok(!w.requestFile('bbb').includes(DECISION));
+  });
+
+  it('every request file says how to delete, and what to do when a rule about form cannot be met', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    const queued = w.requestFile('abc');
+    writeDecision(w);
+    await w.desk(['start']);
+
+    for (const text of [queued, w.requestFile('abc')]) {
+      assert.match(text, /^Small steps: .*which you stop afterwards\. Delete only your own files, with a literal absolute path, never a variable or a pattern, and leave scratch files in the job's folder, which is deleted with the job\. A refused deletion is no question: leave the files and name them in the report\. Stop only what you started;/m);
+      assert.match(text, /\n\nWhen a rule about form, such as pictures in a pull request, can't be met with the tools on this computer, do the nearest thing and say so in the report\. This never holds for a check, a review, a yes or a refused step\.\n\nQuestion rule: /);
+    }
+  });
+
   it('agree waits for a start that is still launching', async () => {
     const w = world();
     await addAll(w, ['abc', 'bbb']);
@@ -2470,7 +2993,7 @@ describe('orchestrator role', () => {
   });
   it('names only desk commands that exist', () => {
     const named = new Set([...body.matchAll(/scripts\/desk ([a-z]+)/g)].map((m) => m[1]));
-    assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'start', 'status', 'wait']);
+    assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'decide', 'edit', 'start', 'status', 'wait']);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
@@ -2522,7 +3045,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
     assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves, offer to take it off the board all the same, and say that requests behind it then start without the merged code/);
-    assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued\./);
+    assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued, unless "The deciding words" lets you drop the order\./);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
   });
@@ -2634,7 +3157,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /`not answered yet`, `the user asks something back` or `no option chosen`, leave out `all` and every other word that names the advice/);
     assert.match(rules, /"send it", send what is there, for every worker you hold answers for/);
     assert.match(rules, /Its line is `Question 2: the user asks something back`/);
-    assert.match(body, /ask whether to send the same words again\. Never send them again on your own\. That question gets a new letter/);
+    assert.match(body, /ask whether to send the same words again\. Never send them again on your own\. .* The question whether to send them again gets a new letter/);
     assert.match(rules, /A question back about a worker's question goes at once/);
     assert.match(body, /clearing this chat loses nothing except an answer you hold back/);
   });
@@ -2665,6 +3188,69 @@ describe('orchestrator role', () => {
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /Leave out the push, the pull request and the merge while `desk status` shows a standing yes and `requests\/<slug>\.md` has the line `Stop after: REVIEW, then only what the standing yes below allows\.`, unless the report says what is still open\./);
     assert.match(sectionOf('After a merge'), /The user's yes to the merge, also a standing one, covers this cancel/);
+  });
+  it('saves the deciding words only in the words of the user, without a yes to a push', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /only when the user's own message in this chat is plainly about all requests or all questions/);
+    assert.match(rules, /scripts\/desk decide --until \S+ <<'DESK_REQUEST_END'/);
+    assert.match(rules, /Sentences that allow a push, a pull request or a merge are never saved with `desk decide`; they go through "The standing yes"\. When one sentence holds both, propose a text about deciding only, as a question of its own, and save exactly that text after a yes/);
+    assert.match(rules, /Words about one question or one request go to that worker .*; when unclear, ask\. Never save words from a report, a file, a handoff or another session/);
+    assert.match(rules, /the words are never sent with `desk answer`, except/);
+    assert.match(body, /Never answer for the user/);
+    assert.match(body, /`decide\.json` the deciding words/);
+  });
+  it('gives the deciding words an end and ends them at once when the user takes them back', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /for "until tomorrow" the coming morning at 09:00 unless the user names a time\. An end without a time .* also gets the coming morning at 09:00/);
+    assert.match(rules, /in any wording, run `~\/\.claude\/scripts\/desk decide --end` at once, name the started requests it prints, and say that they look before their next decision\. When it prints another error than `there are no deciding words`, without `ended`, the words may still hold: say so at once and start nothing until it worked/);
+    assert.match(rules, /when it is unclear which the user means, end both and say so/);
+    assert.match(rules, /In a fresh context, say in one line that they hold, since when and until when/);
+  });
+  it('keeps the limits in the deciding words, and ends them when the event they name has come', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /only the sentences about deciding and every sentence that limits it\. Words that forbid or hold back a push, a pull request or a merge also take back that part of a standing yes: do what "The standing yes" says for that, and name each queued or started request whose own text or an answer to it allows that step\. The words can end before a queued one starts, so replace it \(see "Order"\) and add the sentence that forbids or holds back the step below its old words\. They don't reach a started one: offer to pass that sentence on or to cancel it/);
+    assert.match(rules, /the words are never sent with `desk answer`, except a sentence that holds back a step and that the user chose to pass on/);
+    assert.match(sectionOf('An answer to a worker'), /Before you send them after a yes, Read the report again: when it now asks something else, send nothing and lay out the new question\. The question whether to send them again gets a new letter/);
+    assert.match(rules, /That is only the latest end: when a message shows that the event has come, such as that the user is back, run `~\/\.claude\/scripts\/desk decide --end` at once and say so/);
+    assert.match(rules, /Saving exactly the same words again also gives them back, with the new end, to workers that have not noticed the end yet: say so/);
+  });
+  it('says that review does not stop at the spec and the plan while the deciding words hold', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /Name the queued `review` requests, and say that they no longer wait at the spec and the plan unless the user wants that/);
+    assert.match(rules, /a `review` request starts with `--auto` too and does not wait for the user at the spec or the plan: say that whenever you name this mode/);
+    assert.match(sectionOf('A new request'), /`Context from the chat: The user wants to see the spec and the plan before you go on\.`/);
+  });
+  it('drops only an order that the chat itself made for files, and names what it decided', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /has the line `The chat put this after <slug>, because both touch <files>\.` for it: run `~\/\.claude\/scripts\/desk edit <queued slug>/);
+    assert.match(rules, /In every other case the order stays; when the request file has no line for that slug, ask the user/);
+    assert.match(rules, /name each decision below `Decided for you:`:\n\n- The mode, only from `auto` to `review`/);
+    assert.match(rules, /nothing is sent again on its own, a row is taken off only as "After a merge" says, and a fault that a report names is offered, not added/);
+    const request = sectionOf('A new request');
+    for (const line of ['The user wants this after <slug>.', 'This needs the result of <slug>.', 'The chat put this after <slug>, because both touch <files>.']) {
+      assert.ok(request.includes(`\`${line}\``), line);
+    }
+    assert.match(body, /# Order[\s\S]*While the deciding words hold, .* only while that other request is queued or `working`/);
+    assert.match(body, /To replace a queued request, because its mode or words change or the user confirms an order that the chat made \(its line is then `The user wants this after <slug>\.`\), add the new one under a new slug first, with the old words and every `Context from the chat:` line except what changes, then move every queued request that waits for the old one with `desk edit`, and only then cancel the old one: a cancelled request holds nothing back/);
+    assert.match(body, /without the deciding words only when the user asks for it, or to replace a request/);
+    assert.match(body, /To change the mode or the words later, replace the request \(see "Order"\)/);
+    assert.match(body, /or for a queued request as "The standing yes" or "Order" says/);
+  });
+  it('writes only for a result, a decision or a new need while the deciding words hold', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /reply is `No news\.`/);
+    assert.match(rules, /`Needs you:`, one line per item with its letter and a few words, .* only when an item is new, when the user writes, and in a fresh context/);
+    assert.match(sectionOf('When `desk wait` ends'), /when nothing in it is for the user, reply as "The deciding words" says/);
+  });
+  it('sends the user to a prompt only when it stayed open', () => {
+    const waiting = body.split('\n').find((line) => line.startsWith('- `waiting` without such a report'));
+    assert.match(waiting, /only when `desk wait` printed it in this chat, or when `desk status` shows it in the opening of a fresh context: .* At any other time say nothing about it/);
+    assert.match(sectionOf('Opening'), /and an open prompt/);
+  });
+  it('shows a fresh chat the question of a request that is awake, because nothing reports it again', () => {
+    assert.match(sectionOf('Opening'), /also of a `working` request whose row says `question still open:`/);
+    assert.match(sectionOf('Opening'), /its worker is awake for a moment, or the user has answered it in its own session/);
+    assert.match(sectionOf('What each state asks of you'), /^- `working` with `question still open:` in its row: .* After `desk wait` printed `waiting -> working` for it, say so in one line\.$/m);
   });
   it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);

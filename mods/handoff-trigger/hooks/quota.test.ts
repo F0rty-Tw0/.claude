@@ -32,7 +32,7 @@ type Submit = {
 // autoContinueAtUsageLimit setting, the off file, and a claude-resume stub
 // that records its argv (`when` prints the reset epoch). Records submits and
 // toasts.
-function world($: Engine, on: On) {
+function world($: Engine, on: On, env: Readonly<Record<string, string>> = {}) {
   const clock = mock.clock(on, { now: NOW })
   const seen = {
     toasts: [] as string[],
@@ -46,7 +46,7 @@ function world($: Engine, on: On) {
     armStderr: undefined as string | undefined,
     isRunRejecting: false,
   }
-  mock.env(on, { USERPROFILE: HOME, HOME })
+  mock.env(on, { USERPROFILE: HOME, HOME, ...env })
   on('settings.read', () => ({ value: { autoContinueAtUsageLimit: seen.autoContinue } }) as never)
   on('fs.read', (_$, e) => {
     const text = seen.texts.get(e.path)
@@ -196,6 +196,17 @@ test('ungranted, or with the off file: no durable arm, the in-process resume sti
   seen.rateLimits = [{ kind: 'seven_day', percentUsed: 100, resetsAt: '2026-12-21T18:00:00Z' }]
   await limit('rate_limit', WEEKLY_DATE)
   expect(seen.runs.filter(argv => argv[1] === 'arm')).toEqual([])
+})
+
+test('granted with DURABLE_RESUME=off in the environment: no durable arm, the in-process resume still lands', async ($, on) => {
+  const { clock, seen, grant, full, limit, resumes } = world($, on, { DURABLE_RESUME: 'off' })
+
+  await grant()
+  full()
+  await limit('rate_limit', WEEKLY_DATE)
+  await clock.advance(UNTIL_FIRE)
+  expect(seen.runs).toEqual([])
+  expect(resumes().length).toBe(1)
 })
 
 test('a payment error runs nothing and never resumes', async ($, on) => {

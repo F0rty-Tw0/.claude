@@ -32,7 +32,8 @@ let cancelTimer: (() => void) | undefined
 // Usage windows: at DRAIN_AT the main session is told to drain (start no new
 // fan-out); at the limit, a rate limit with a reset time is resumed in process
 // after the reset, and under a standing grant also by a durable systemd timer
-// (claude-resume) that outlives this process.
+// (claude-resume) that outlives this process. The timer resumes without the
+// session's --settings, so scripts/desk sets DURABLE_RESUME=off for its workers.
 export function quota(on: On): void {
   warned = new Map()
   queued = undefined
@@ -132,12 +133,14 @@ async function resetEpoch($: EngineInterface, text: string): Promise<number | un
   return isEpoch ? epoch : undefined
 }
 
-// Only under a standing grant, and never with the off file: a systemd timer
+// Only under a standing grant, and never with the off file or
+// DURABLE_RESUME=off in the environment: a systemd timer
 // that resumes the session even after this process is gone. True when armed.
 async function armDurable($: EngineInterface, sessionId: string, cwd: string, transcript: string, reset: number, handoffPath: string | undefined): Promise<boolean> {
   // An off file that cannot be checked counts as present.
   const isOff = await $.fs.exists(await expandHome($, OFF_FILE)).catch(() => true)
-  const isAllowed = await isGrantedSession($) && !isOff
+  const isOffHere = await $.env.get('DURABLE_RESUME') === 'off'
+  const isAllowed = await isGrantedSession($) && !isOff && !isOffHere
   if (!isAllowed) return false
 
   const handoff = handoffPath === undefined ? [] : ['--handoff', handoffPath]
