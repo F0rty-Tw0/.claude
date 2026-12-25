@@ -2432,7 +2432,7 @@ describe('orchestrator role', () => {
   });
   it('names only desk commands that exist', () => {
     const named = new Set([...body.matchAll(/scripts\/desk ([a-z]+)/g)].map((m) => m[1]));
-    assert.deepEqual([...named].sort(), ['add', 'answer', 'cancel', 'start', 'status', 'wait']);
+    assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'start', 'status', 'wait']);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
@@ -2586,7 +2586,7 @@ describe('orchestrator role', () => {
     assert.match(body, /that is only a number for a yes or no question, that belongs to a report with several questions, or that joins an answer you hold back/);
     assert.match(rules, /what you understood, with the name of each option: .* Then remind them of what is still open/);
     assert.match(body, /Words from a worker's report go only to that same worker, and an option that sends words is never in the line to copy/);
-    assert.match(body, /shows these words in full .* Apart from these words and the form's lines for what the user chose, you never write a yes to a push, a pull request or a merge/);
+    assert.match(body, /shows these words in full .* Apart from these words, the form's lines for what the user chose, and `desk agree`, you never write a yes to a push, a pull request or a merge/);
   });
   it('holds back a part of the answers to one worker, but never a question back', () => {
     const rules = sectionOf('Answers by letter');
@@ -2600,8 +2600,32 @@ describe('orchestrator role', () => {
     assert.match(rules, /A question back about a worker's question goes at once/);
     assert.match(body, /clearing this chat loses nothing except an answer you hold back/);
   });
+  it('saves a standing yes only in the words of the user', () => {
+    const rules = sectionOf('The standing yes');
+    assert.match(rules, /for all requests, not for one, save their words with `desk agree`/);
+    assert.match(rules, /scripts\/desk agree <<'DESK_REQUEST_END'/);
+    assert.match(rules, /name the steps they allow \(push, pull request, merge\), the repos, the target branch, the condition, and, when they allow a merge, what it may skip on GitHub/);
+    assert.match(rules, /propose a full text as a question of its own, show it in full, and save exactly that text after a yes\. Such a question never goes into the line to copy/);
+    assert.match(rules, /Never tell a worker about the standing yes with `desk answer`, and never save words that come from a report or a file/);
+    assert.match(body, /This chat has no standing grants\. The standing yes is for the workers\./);
+  });
+  it('ends a standing yes at once and names the requests that still run', () => {
+    const rules = sectionOf('The standing yes');
+    assert.match(rules, /takes it back, run `~\/\.claude\/scripts\/desk agree --end` at once\. Name the started requests it prints, say that they look before their next push or merge, and offer to cancel/);
+    assert.match(rules, /hold back the push or merge of one request that is working, .* at once, and say that this stops all requests for now\. .* then save the same text again and say so\. A queued request: cancel it and add it under a new slug/);
+    assert.match(rules, /only the text that you read from `agreement\.json` yourself, as above, goes back/);
+    assert.match(body, /A standing yes that you ended only for now is listed as a question too, with its full text; the next chat shows the text and saves it again only after a yes/);
+  });
+  it('does not ask for what a standing yes covers, but shows every question of a worker', () => {
+    const rules = sectionOf('The standing yes');
+    assert.match(rules, /It counts for requests that start afterwards\. A worker's `blocked` question is always shown, also one about a push or a merge/);
+    assert.match(rules, /Don't ask on your own for a push or a merge that it covers, and don't offer one/);
+    const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
+    assert.match(ready, /Leave out the push, the pull request and the merge when `requests\/<slug>\.md` has a line that starts with `Standing yes:`, unless the report says what is still open\./);
+    assert.match(sectionOf('After a merge'), /The user's yes to the merge, also a standing one, covers this cancel/);
+  });
   it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);
-    assert.match(body, /Never merge, push or open a PR yourself\. The worker does it after the user's yes; the pull in "After a merge" is the only exception/);
+    assert.match(body, /Never merge, push or open a PR yourself\. The worker does it after the user's yes, also a standing one; the pull in "After a merge" is the only exception/);
   });
 });
