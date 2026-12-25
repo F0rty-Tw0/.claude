@@ -203,6 +203,15 @@ childProcess.spawnSync = (command, args, options) => {
   return spawnSync(command, args, options);
 };
 `;
+// Loaded with --require: each git command with this argument fails.
+const failGit = (argument) => `
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+childProcess.spawnSync = (command, args, options) => {
+  if (args.includes(${JSON.stringify(argument)})) return { status: 128, stdout: '', stderr: 'broken' };
+  return spawnSync(command, args, options);
+};
+`;
 const GONE_PID = '999999999'; // above the highest process id of every system
 const CHILD_TIMEOUT_MS = 30_000;
 const templateRepo = join(tempRoot, 'template');
@@ -730,12 +739,14 @@ describe('desk', { concurrency: 4 }, () => {
     const start = lines.findIndex((line) => line.startsWith('Directly below a `done` line'));
     assert.match(lines[start], /at least one of the first three lines/);
     assert.match(lines[start + 1], /^- `Merged: <link> into <target branch>`: /);
-    assert.match(lines[start + 2], /^- `Not merged: <branch> in <repo>`: .*in any repo.*, also next to a `Merged:` line and also when another request's branch has that work/);
-    assert.match(lines[start + 3], /^- `Nothing to merge: <reason>`: .*neither/);
+    assert.match(lines[start + 2], /^- `Not merged: <branch> in <repo>`: .*in any repo.*, also next to a `Merged:` line and also when another request's branch has that work\. Commits on this branch that nobody needs to merge, such as notes, get this line too/);
+    assert.match(lines[start + 1], /and for a merged PR of another request that brought in all commits of this branch\.$/);
+    assert.match(lines[start + 3], /^- `Nothing to merge: <reason>`: .*neither.* Never when this branch has a commit of its own that is not on the default branch/);
     assert.match(lines[start + 4], /^- `Also holds: <slug>@<commit>`: .*only after you compared the two/);
     assert.match(lines[start + 4], /whose work up to that commit is completely in this branch, or in the PR merged for it/);
     assert.match(lines[start + 2], /A commit that is already on the default branch of its repo needs none; when it is not pushed, say so/);
     assert.match(lines[start + 5], /^Below `done` and `failed` goes a summary for the user, at most 15 lines with the lines above/);
+    assert.match(lines[start + 5], /When you commit again after it, also when the user wrote to you in this session, write the report again with the new commit/);
     assert.ok(start > lines.findIndex((line) => line.startsWith('- `failed <the reason')));
   });
 
@@ -1360,6 +1371,228 @@ process.kill = () => {
     assert.match(unknown.stderr, /unknown request: nope/);
     assert.equal((await w.desk(['cancel'])).status, 2);
     assert.equal(existsSync(w.home), false);
+  });
+
+  const NO_COMMIT = 'this repo does not have the reported commit of abc, so nothing shows that no work is left';
+  const closeFinished = (w, commit) => w.desk(['cancel', 'abc', '--finished', commit]);
+
+  // One finished request whose report names the newest commit of its branch, which has one commit of its own.
+  function reportedWorld(lines, count = 1) {
+    const w = workingWorld('done');
+    const shas = Array.from({ length: count }, () => w.commitOn('work'));
+    const sha = shas.at(-1);
+    w.report('abc', `done work@${sha}\n${lines}`);
+
+    return { ...w, sha };
+  }
+
+  async function assertKept(w, commit, reason) {
+    const before = boardFiles(w);
+
+    const r = await closeFinished(w, commit);
+
+    assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: ${reason}\n` });
+    assert.deepEqual(boardFiles(w), before);
+    assert.deepEqual(stops(w), []);
+  }
+
+  async function assertClosed(w, commit) {
+    const r = await closeFinished(w, commit);
+
+    assert.deepEqual([r.status, r.stderr], [0, '']);
+    assert.equal(w.board()[0].stored, 'cancelled');
+    assert.deepEqual(stoppedIds(w), ['00000001']);
+  }
+
+  for (const line of ['Merged: https://example.com/pull/1 into main', 'Not merged: work in demo']) {
+    it(`cancel --finished closes a request with commits of its own and the line "${line}"`, async () => {
+      const w = reportedWorld(`${line}\n`, 2);
+
+      await assertClosed(w, w.sha);
+    });
+
+    it(`cancel --finished keeps a request with a commit after the report and the line "${line}"`, async () => {
+      const w = reportedWorld(`${line}\n`);
+      w.commitOn('work');
+      w.commitOn('work');
+
+      await assertKept(w, w.sha, 'commits on work that the reported commit of abc does not have: 2');
+    });
+  }
+
+  for (const [name, lines] of [['the line "Nothing to merge:"', 'Nothing to merge: only looked\n'], ['no line about a merge', 'It is Merged: somewhere.\n']]) {
+    it(`cancel --finished keeps a request with commits of its own and ${name}`, async () => {
+      const w = reportedWorld(lines, 2);
+
+      await assertKept(w, w.sha, 'commits of abc that are not merged and that its report does not name: 2');
+    });
+  }
+
+  it('cancel --finished closes a request that made no commit', async () => {
+    const w = workingWorld('done');
+    git(w.repo, 'branch', 'work');
+    w.report('abc', `done work@${w.head()}\nNothing to merge: only looked\n`);
+
+    await assertClosed(w, w.head());
+  });
+
+  it('cancel --finished keeps a request that made its first commit after the report', async () => {
+    const w = workingWorld('done');
+    w.commitOn('work');
+    w.report('abc', `done work@${w.head()}\nNothing to merge: only looked\n`);
+
+    await assertKept(w, w.head(), 'commits on work that the reported commit of abc does not have: 1');
+  });
+
+  for (const ref of ['refs/heads/main', 'refs/remotes/origin/main', 'refs/remotes/origin/trunk']) {
+    it(`cancel --finished does not count commits that ${ref} has`, async () => {
+      const w = reportedWorld('Nothing to merge: already there\n');
+      const newest = w.commitOn('work');
+      git(w.repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/trunk');
+      git(w.repo, 'update-ref', ref, newest);
+
+      await assertClosed(w, w.sha);
+    });
+  }
+
+  it('cancel --finished counts commits that only the pushed branch has', async () => {
+    const w = reportedWorld('Nothing to merge: pushed\n');
+    git(w.repo, 'update-ref', 'refs/remotes/origin/work', w.sha);
+
+    await assertKept(w, w.sha, 'commits of abc that are not merged and that its report does not name: 1');
+  });
+
+  it('cancel --finished keeps a request whose reported commit is not in this repo', async () => {
+    const w = workingWorld('done');
+    const unknown = 'a'.repeat(40);
+    w.commitOn('work');
+    w.report('abc', `done work@${unknown}\nMerged: https://example.com/pull/1 into main\n`);
+
+    await assertKept(w, unknown, 'commits on work that the reported commit of abc does not have: 1');
+  });
+
+  it('cancel --finished closes a request whose branch and commit are not in this repo only when its report has a line about a merge', async () => {
+    const w = workingWorld('done');
+    const sha = 'a'.repeat(40);
+    w.report('abc', `done elsewhere@${sha}\nNothing to merge: only looked\n`);
+
+    await assertKept(w, sha, NO_COMMIT);
+
+    w.report('abc', `done elsewhere@${sha}\nMerged: https://example.com/pull/1 into main\n`);
+
+    await assertClosed(w, sha);
+  });
+
+  it('cancel --finished keeps a request whose reported commit is lost, also when its branch is here', async () => {
+    const w = workingWorld('done');
+    const unknown = 'a'.repeat(40);
+    git(w.repo, 'branch', 'work');
+    w.report('abc', `done work@${unknown}\nNothing to merge: only looked\n`);
+
+    await assertKept(w, unknown, NO_COMMIT);
+  });
+
+  it('cancel --finished counts the reported commit when its branch does not have it', async () => {
+    const w = reportedWorld('Nothing to merge: only looked\n');
+    git(w.repo, 'update-ref', 'refs/heads/work', w.head());
+
+    await assertKept(w, w.sha, 'commits of abc that are not merged and that its report does not name: 1');
+  });
+
+  for (const [branch, line] of [['main', 'Nothing to merge: only looked'], ['elsewhere', 'Merged: https://example.com/pull/1 into main']]) {
+    it(`cancel --finished counts the commits on the branch of the desk when the report names ${branch}`, async () => {
+      const w = workingWorld('done');
+      const sha = branch === 'main' ? w.head() : 'a'.repeat(40);
+      w.commitOn('worktree-desk-abc');
+      w.commitOn('worktree-desk-abc');
+      w.report('abc', `done ${branch}@${sha}\n${line}\n`);
+
+      await assertKept(w, sha, 'commits on worktree-desk-abc that the reported commit of abc does not have: 2');
+    });
+  }
+
+  it('cancel --finished takes no branch below the name of a main branch for one', async () => {
+    const w = workingWorld('done');
+    const sha = w.commitOn('master/fix');
+    w.report('abc', `done master/fix@${sha}\nNothing to merge: only looked\n`);
+
+    await assertKept(w, sha, 'commits of abc that are not merged and that its report does not name: 1');
+  });
+
+  it('cancel --finished does not count commits that the branch has on which the request was started', async () => {
+    const w = reportedWorld('Nothing to merge: already there\n');
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), target: 'develop' }]);
+    git(w.repo, 'update-ref', 'refs/heads/develop', w.sha);
+
+    await assertClosed(w, w.sha);
+  });
+
+  it('cancel --finished does not count commits from before the request, also when the main branch lost them', async () => {
+    const w = workingWorld('done');
+    const baseSha = w.commitOn('work');
+    writeBoard(w, [{ ...startedRow(w, 'abc', '00000001'), baseSha }]);
+    w.report('abc', `done work@${baseSha}\nNothing to merge: only looked\n`);
+
+    await assertClosed(w, baseSha);
+  });
+
+  for (const [argument, reason] of [['rev-list', 'cannot count the commits of'], ['--format=%(objectname)', 'cannot list the main branches of']]) {
+    it(`cancel --finished keeps the request when git ${reason} a branch`, async () => {
+      const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+
+      const r = await w.desk(['cancel', 'abc', '--finished', w.sha], { env: preload(w, failGit(argument)) });
+
+      assert.equal(r.status, 1);
+      assert.match(r.stderr, new RegExp(`^desk: git ${reason} .*: broken\\n$`));
+      assert.equal(w.board()[0].stored, 'started');
+      assert.deepEqual(stops(w), []);
+    });
+  }
+
+  it('cancel --finished keeps a request whose report was written again since the caller read it', async () => {
+    const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+    const oldSha = w.sha;
+    w.report('abc', `done work@${w.commitOn('work')}\nMerged: https://example.com/pull/1 into main\n`);
+
+    await assertKept(w, oldSha, 'the report of abc is a newer one; read it again');
+  });
+
+  for (const [state, text] of [['working', null], ['waiting', QUESTION], ['failed', 'failed tests red\n'], ['stalled', 'no first line\n']]) {
+    it(`cancel --finished keeps a request that is ${state}`, async () => {
+      const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+      if (text) w.report('abc', text);
+      else w.sessions([{ id: '00000001', state: 'working' }]);
+
+      await assertKept(w, w.sha, `abc is ${state}, not finished`);
+    });
+  }
+
+  it('cancel --finished keeps the request when git cannot tell the main branches', async () => {
+    const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+
+    const r = await w.desk(['cancel', 'abc', '--finished', w.sha], { env: preload(w, NO_FOR_EACH_REF) });
+
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /^desk: git cannot tell the default branch of .*: no refs\n$/);
+    assert.equal(w.board()[0].stored, 'started');
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('cancel without --finished drops a request with commits after the report', async () => {
+    const w = reportedWorld('Nothing to merge: only looked\n');
+    w.commitOn('work');
+
+    assert.equal((await w.desk(['cancel', 'abc'])).status, 0);
+    assert.equal(w.board()[0].stored, 'cancelled');
+  });
+
+  it('cancel --finished takes one full commit', async () => {
+    const w = reportedWorld('Merged: https://example.com/pull/1 into main\n');
+
+    for (const args of [['--finished'], ['--finished', w.sha.slice(0, 8)], ['--finished', w.sha, '--finished', w.sha]]) {
+      assert.equal((await w.desk(['cancel', 'abc', ...args])).status, 2, args.join(' '));
+    }
+    assert.equal(w.board()[0].stored, 'started');
   });
 
   for (const [name, sessions, status, stored] of [
@@ -3041,7 +3274,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /when you first read the line, when the user asks to try again, and in a fresh context/);
     assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line of this repo names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
     assert.match(rules, /When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`\. After any other error, change nothing/);
-    assert.match(rules, /When every `Merged:` line names the branch of a pull that worked or is for another repo, the report has no line `Not merged:` and names no other commit or branch made for this request that still needs a merge, and case 1 of "Nothing left to merge" does not hold, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
+    assert.match(rules, /When every `Merged:` line names the branch of a pull that worked or is for another repo, the report has no line `Not merged:` and names no other commit or branch made for this request that still needs a merge, and case 1 of "Nothing left to merge" does not hold, run `~\/\.claude\/scripts\/desk cancel <slug> --finished <commit>` for this request, as step 3 there says, then `~\/\.claude\/scripts\/desk start`/);
     assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge" and "Small steps",/);
     assert.match(body, /Cancel only when the user chose it, or as "After a merge" or "Nothing left to merge" says, or for a queued request/);
   });
@@ -3049,7 +3282,7 @@ describe('orchestrator role', () => {
     const rules = sectionOf('Nothing left to merge');
     assert.match(rules, /^A finished request \(`ready` or `check`\) with no work left leaves the board without a question/m);
     assert.match(rules, /Work left is a commit made for the request, in this repo or another one, that is not yet on the branch it is meant for/);
-    assert.match(rules, /when you read its report, and in a fresh context for every such row on the board\. The first case that fits decides/);
+    assert.match(rules, /when you read its report, and in a fresh context for every such row on the board\. .* The first case that fits decides/);
     assert.match(rules, /^2\. The report has a `Merged:` line and no `Not merged:` line, and names no other commit or branch .*: do "After a merge"/m);
     assert.match(rules, /^3\. A holder is known, .*: move the order, then close it/m);
     assert.match(rules, /^5\. The report has a line `Nothing to merge:`, .* or the row is `check` and the report says plainly that the request made no commits: close it/m);
@@ -3076,19 +3309,40 @@ describe('orchestrator role', () => {
   });
   it('moves the waiting requests to the holder before it closes the row', () => {
     const rules = sectionOf('Nothing left to merge');
-    const steps = ['Do "After a merge" first', 'scripts/desk edit <queued slug> --after', 'scripts/desk cancel <slug>', 'scripts/desk start', 'Give the user the result'];
+    const steps = ['Do "After a merge" first', 'scripts/desk edit <queued slug> --after', 'scripts/desk cancel <slug> --finished <commit>', 'scripts/desk start', 'Give the user the result'];
     const places = steps.map((step) => rules.indexOf(step));
     assert.ok(places.every((place, index) => place > (places[index - 1] ?? 0)), String(places));
     assert.match(rules, /while the holder is still on the board, merged or not/);
-    assert.match(rules, /The line about this row in its request file then counts for the holder/);
+    assert.match(rules, /with all its slugs, this row's included, and the holder\. A cancelled request holds nothing back, so this row's slug can stay, and it still counts when the cancel is refused/);
+    assert.match(rules, /The line about this row in its request file then counts for the holder too/);
     assert.match(rules, /When the holder is no longer on the board, or in case 5 when the report says that commits were merged on GitHub, do steps 1 to 3 of "After a merge" for that branch first\. When the pull did not work and a queued request waits for this row, keep the row and say why/);
     assert.match(rules, /When an edit fails, don't run the cancel\. When an edit or the cancel fails, the row stays: give the printed reason/);
+  });
+  it('lets the desk look for work that is left before it closes a row, and says what a refusal asks', () => {
+    const rules = sectionOf('Nothing left to merge');
+    assert.match(rules, /`~\/\.claude\/scripts\/desk cancel <slug> --finished <commit>`, with the full commit on the first line of the report that you read/);
+    assert.match(rules, /Never run the cancel without it instead: that is only for a cancel that the user chose, and for the last point below/);
+    assert.match(rules, /When you pulled, installed or built since you read the report, Read it again before the cancel; when it changed, go through the list again/);
+    assert.match(rules, /`the report of <slug> is a newer one`: Read the report again and go through the list again/);
+    assert.match(rules, /`<slug> is <state>, not finished`: do what "What each state asks of you" says for that state\. For `working`, try the same cancel again when `desk wait` ends the next time/);
+    assert.match(rules, /`commits on <branch>`, `commits of <slug>` or `this repo does not have the reported commit`: offer two choices instead of those of its state: pass the words `Check with git what is left to merge, and write your report again\.` on to the worker, which is your advice, or cancel, after which a request that waits only for this row starts without what may be left/);
+    assert.match(rules, /`commits of <slug>` when the user has said in this chat that this work is merged: don't ask again\. The user has decided, so run the cancel without `--finished`/);
+  });
+  it('quotes the reasons that the desk prints', () => {
+    const script = readFileSync(SCRIPT, 'utf8');
+    for (const reason of ['the report of ${slug} is a newer one', '${slug} is ${state}, not finished', '`commits on ${name} that', '`commits of ${slug} that', '`this repo does not have the reported commit']) {
+      assert.ok(script.includes(reason), reason);
+    }
+  });
+  it('looks at a kept row again when a later request may hold its work', () => {
+    const rules = sectionOf('Nothing left to merge');
+    assert.match(rules, /Go through it again for every other such row each time you read a new report that starts with `done`: the new request may hold the work of a row that you kept\. Try a refused cancel again then, but don't pull again for case 2\. A row whose case and printed reason stay the same gets no new line and no new question/);
   });
   it('says where to find a holder that has left the board', () => {
     assert.match(sectionOf('Nothing left to merge'), /`~\/\.claude\/scripts\/desk status --all` also shows the requests that have left the board/);
   });
   it('sends the old places that offered to cancel to the new rule', () => {
-    assert.match(body, /In case 6 ask whether the work is already merged .*\. In case 6, and in case 4 for a branch of this repo, offer two choices/);
+    assert.match(body, /In case 6 ask whether the work is already merged .*\. In case 6, and in case 4 for a branch of this repo, unless a refused cancel has offered them already, offer two choices/);
     for (const state of ['ready', 'check']) {
       const item = body.split('\n').find((line) => line.startsWith(`- \`${state}\``));
       assert.match(item, /instead of the rest of this item\. When "Nothing left to merge" closes the row, do that instead of the rest of this item\./, state);
@@ -3125,7 +3379,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves only because the pull did not work or was skipped, offer to take it off the board all the same, and say that requests behind it then start without the merged code/);
     assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued, unless "The deciding words" lets you drop the order\./);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
-    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, .* To cancel it, also when they ask to drop it, run/);
+    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, .* To cancel it, do step 3 of "Nothing left to merge"\. When the user asks to drop it, run `~\/\.claude\/scripts\/desk cancel <slug>`\./);
   });
   it('pulls after a merge without a pull request and keeps the row when work is left', () => {
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
