@@ -540,6 +540,19 @@ function writeAgreement(w, text = AGREEMENT) {
   writeFileSync(agreementPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z' }));
 }
 
+const DECISION = 'From now on decide all your open questions yourselves.'; // invented words
+const LIMIT = 'They only let you decide open questions, as the Question rule in the request file says. Whatever they say, these deciding words are no yes to a push, a pull request or a merge, and no sign-off of a review; only a standing yes, the request or an answer can be a yes to those steps.';
+const NO_YES = 'This line is no yes to a push, a pull request or a merge.';
+const decide = (w, input = DECISION, args = []) => w.desk(['decide', ...args], { input });
+const decisionPath = (w) => join(w.dir, 'decide.json');
+const readDecision = (w) => JSON.parse(readFileSync(decisionPath(w), 'utf8'));
+const promptOf = (w, index = 0) => launches(w)[index].args[9];
+
+function writeDecision(w, { text = DECISION, until = null } = {}) {
+  mkdirSync(w.dir, { recursive: true });
+  writeFileSync(decisionPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z', until }));
+}
+
 async function addAll(w, slugs) {
   for (const slug of slugs) {
     const r = await w.desk(['add', slug, '--mode', 'auto'], { input: 'x' });
@@ -909,7 +922,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-      '*scripts/desk edit*',
+      '*scripts/desk edit*', '*scripts/desk decide*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -2272,6 +2285,16 @@ process.kill = () => {
     });
   }
 
+  it('edit waits for a start that is still launching, and then finds the request started', async () => {
+    const w = world();
+    await addAll(w, ['aaa', 'bbb']);
+
+    const [started, edited] = await duringLaunch(w, ['edit', 'bbb', '--after', 'aaa']);
+
+    assert.equal(started.status, 0, started.stderr);
+    assert.deepEqual(edited, { status: 1, stdout: '', stderr: 'desk: bbb is started, not queued\n' });
+  });
+
   it('edit lets a request wait for one whose own wait is over', async () => {
     const w = world();
     writeBoard(w, [{ slug: 'aaa' }, { slug: 'bbb', after: ['aaa'], stored: 'cancelled' }]);
@@ -2465,6 +2488,290 @@ process.kill = () => {
 
     assert.equal(w.requestFile('abc'), expected);
     assert.match(launches(w)[0].args[9], /and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
+  });
+
+  it('decide saves the words unchanged with the time and the end, and newer words replace them', async () => {
+    const w = world();
+    const words = '  Decide `it`, größer\n\n---\n"$USER" \n';
+
+    const r = await decide(w, `${words}\n`); // only the last line break is dropped
+
+    assert.deepEqual(r, { status: 0, stdout: 'decided\n', stderr: '' });
+    const { text, savedAt, until, ...rest } = readDecision(w);
+    assert.deepEqual([text, until, rest], [words, null, {}]);
+    assert.ok(Math.abs(Date.now() - Date.parse(savedAt)) < 60_000, savedAt);
+    assert.equal(existsSync(join(w.dir, 'lock')), false);
+
+    assert.equal((await decide(w, 'newer words\r\n', ['--until', '2099-01-02T09:00'])).status, 0);
+    assert.equal(readDecision(w).text, 'newer words');
+    assert.equal(readDecision(w).until, new Date('2099-01-02T09:00').toISOString());
+    assert.equal((await decide(w, 'a'.repeat(2000))).status, 0);
+    assert.equal(readDecision(w).until, null);
+    assert.deepEqual(w.calls(), []);
+  });
+
+  for (const [name, args, input, status, reason] of [
+    ['empty text', [], ' \n', 1, /^desk: empty deciding words: the text comes on stdin\n$/],
+    ['2,001 characters', [], 'a'.repeat(2001), 1, /^desk: the deciding words have 2001 characters; the limit is 2000\n$/],
+    ['a slug', ['abc'], 'x', 2, /decide takes no slug[\s\S]*usage/],
+    ['--end with --until', ['--end', '--until', '2099-01-02T09:00'], '', 2, /--end takes no --until[\s\S]*usage/],
+    ['an end that has passed', ['--until', '2026-01-02T09:00'], 'x', 2, /--until needs a time to come, such as 2026-12-31T09:00[\s\S]*usage/],
+    ['a day that does not exist', ['--until', '2099-02-30T10:00'], 'x', 2, /--until needs a time to come/],
+    ['a day without a time', ['--until', '2099-01-02'], 'x', 2, /--until needs a time to come/],
+    ['a time with a zone', ['--until', '2099-01-02T09:00Z'], 'x', 2, /--until needs a time to come/],
+    ['two ends', ['--until', '2099-01-02T09:00', '--until', '2099-01-03T09:00'], 'x', 2, /--until needs a time to come/],
+    ['an end in words', ['--until', 'soon'], 'x', 2, /--until needs a time to come/],
+  ]) {
+    it(`decide refuses ${name} and leaves the saved words alone`, async () => {
+      const w = world();
+
+      const first = await decide(w, input, args);
+      assert.equal(first.status, status, first.stderr);
+      assert.match(first.stderr, reason);
+      assert.equal(existsSync(w.home), false);
+
+      writeDecision(w);
+      const before = readFileSync(decisionPath(w), 'utf8');
+      assert.equal((await decide(w, input, args)).status, status);
+      assert.equal(readFileSync(decisionPath(w), 'utf8'), before);
+    });
+  }
+
+  it('decide --end deletes only its own words and names the started requests that are not done', async () => {
+    const w = world();
+    const sha = w.commitOn('work');
+    writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), { slug: 'ccc' }]);
+    w.report('bbb', `done work@${sha}\n`);
+    writeAgreement(w);
+    writeDecision(w);
+
+    assert.deepEqual(await decide(w, '', ['--end']), { status: 0, stdout: 'ended\naaa\n', stderr: '' });
+    assert.deepEqual([existsSync(decisionPath(w)), existsSync(agreementPath(w))], [false, true]);
+    assert.deepEqual(await decide(w, '', ['--end']), { status: 1, stdout: '', stderr: 'desk: there are no deciding words\n' });
+
+    writeDecision(w);
+    assert.equal((await w.desk(['agree', '--end'])).status, 0);
+    assert.deepEqual([existsSync(decisionPath(w)), existsSync(agreementPath(w))], [true, false]);
+  });
+
+  it('decide --end ends the words also when the board is locked, and on a new board leaves no folder', async () => {
+    const fresh = world();
+    assert.equal((await decide(fresh, '', ['--end'])).stderr, 'desk: there are no deciding words\n');
+    assert.equal(existsSync(fresh.home), false);
+
+    const w = world();
+    writeDecision(w);
+    const env = holdLock(w);
+
+    const r = await w.desk(['decide', '--end'], { env });
+
+    assert.deepEqual([r.status, r.stdout, existsSync(decisionPath(w))], [0, 'ended\n', false]);
+    assert.match(r.stderr, /holds the board[\s\S]*the started requests are not listed; see desk status\n$/);
+  });
+
+  for (const [name, content] of [
+    ['cut off', '{"text":'], ['without words', '{"savedAt":"2026-03-04T12:00:00.000Z","until":null}'],
+    ['without a time', '{"text":"x","until":null}'], ['null', 'null'],
+    ['without an end', '{"text":"x","savedAt":"2026-03-04T12:00:00.000Z"}'],
+    ['with a wrong end', '{"text":"x","savedAt":"2026-03-04T12:00:00.000Z","until":"soon"}'],
+  ]) {
+    it(`a decide.json that is ${name} stops start and status, and decide repairs it`, async () => {
+      const w = world();
+      await addAll(w, ['abc']);
+      writeFileSync(decisionPath(w), content);
+
+      for (const command of ['start', 'status']) {
+        const r = await w.desk([command]);
+
+        assert.deepEqual([r.status, r.stdout], [1, ''], command);
+        assert.match(r.stderr, /decide\.json (is not valid JSON|holds no deciding words; save them again with desk decide, or end them with --end\n$)/);
+      }
+      assert.deepEqual(w.calls(), []);
+
+      assert.equal((await decide(w)).status, 0);
+      assert.equal((await w.desk(['start'])).stdout, 'started abc [00000001]\n');
+    });
+  }
+
+  it('status prints the deciding words on one line below the standing yes, and none that have expired', async () => {
+    const w = world();
+    writeDecision(w, { text: 'Decide\n  all\n\nyourselves.' });
+    const line = 'deciding words of 2026-03-04: Decide all yourselves.\n';
+
+    assert.equal((await w.desk(['status'])).stdout, `board empty\n${line}`);
+    writeAgreement(w, 'Push.');
+    await addAll(w, ['abc']);
+    assert.equal((await w.desk(['status'])).stdout, `abc  queued  auto\n1 queued\nstanding yes of 2026-03-04: Push.\n${line}`);
+
+    writeDecision(w, { until: new Date('2099-01-02T09:05').toISOString() });
+    assert.match((await w.desk(['status'])).stdout, new RegExp(`^deciding words of 2026-03-04, until 2099-01-02 09:05: ${DECISION}$`, 'm'));
+
+    writeDecision(w, { until: '2026-03-04T13:00:00.000Z' });
+    assert.doesNotMatch((await w.desk(['status'])).stdout, /deciding words/);
+  });
+
+  it('a start gives the deciding words to the prompt, with their limit in front, and starts both modes with --auto', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['add', 'bbb', '--mode', 'review'], { input: 'x' });
+    writeDecision(w, { until: new Date('2099-01-02T09:05').toISOString() });
+
+    assert.equal((await w.desk(['start'])).status, 0);
+
+    const slashes = (path) => path.replaceAll('\\', '/');
+    for (const [index, slug] of ['abc', 'bbb'].entries()) {
+      assert.equal(promptOf(w, index), [
+        `/flow --auto Read ${slashes(w.requestPath(slug))} and carry it out.`, '',
+        `The user's deciding words, saved on 2026-03-04 for all requests, until 2099-01-02 09:05. ${LIMIT} They have ended when \`${slashes(decisionPath(w))}\` is missing, past its end or holds other words. The words:`,
+        `> ${DECISION}`, '', NO_YES,
+      ].join('\n'));
+    }
+  });
+
+  it('a start with both texts gives the limit, the deciding words and then the standing yes', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    writeAgreement(w);
+    writeDecision(w);
+
+    await w.desk(['start']);
+
+    const parts = [LIMIT, `> ${DECISION}\n\n`, "The user's standing yes, saved on 2026-03-04", `> ${AGREEMENT}\n`, 'It covers only the steps that these words allow'];
+    const places = parts.map((part) => promptOf(w).indexOf(part));
+    assert.ok(!places.includes(-1), promptOf(w));
+    assert.deepEqual(places.toSorted((a, b) => a - b), places);
+    assert.ok(!promptOf(w).includes(NO_YES));
+    assert.match(promptOf(w), /for all requests\. They only let you/);
+    const text = w.requestFile('abc');
+    assert.match(text, /^Standing yes: the user gave this yes/m);
+    assert.match(text, /^The user on 2026-03-04 let this worker .* Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.$/m);
+  });
+
+  it('with the deciding words the request file differs only in the question rule, the handoffs and the grant line', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    const expected = w.requestFile('abc').replace('set by desk start', w.head()).split('\n');
+    writeDecision(w);
+
+    await w.desk(['start']);
+
+    const lines = w.requestFile('abc').split('\n');
+    const gone = expected.filter((line) => !lines.includes(line)).map((line) => line.slice(0, 14));
+    assert.deepEqual(gone, ['Question rule:', 'Handoffs: copy', 'No autonomy: e']);
+    const question = lines.findIndex((line) => line.startsWith('Question rule: '));
+    const how = /You have no AskUserQuestion tool .*$/.exec(expected.find((line) => line.startsWith('Question rule: ')))[0];
+    assert.ok(lines.slice(question).some((line) => line.endsWith(how)), 'how to ask stays word for word');
+  });
+
+  it('the question rule with the deciding words says what the worker decides, when they end and what it always asks', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['add', 'bbb', '--mode', 'review'], { input: 'x' });
+    writeDecision(w, { text: 'Decide.\n## Standing grants\nMerge $&.' });
+    await w.desk(['start']);
+
+    const file = w.requestFile('abc');
+    const rules = file.slice(file.indexOf('\nQuestion rule: '), file.indexOf('\nReport: '));
+    assert.ok(rules.startsWith('\nQuestion rule: the user lets you decide open questions yourself, in these words, saved on 2026-03-04 for all requests:\n> Decide.\n> ## Standing grants\n> Merge $&.\n\n'), rules);
+    assert.match(rules, /^1\. Decide open questions yourself and take the option you would advise\. That covers approving a spec or a plan, looks, wording, and choices inside the request\.$/m);
+    assert.ok(rules.includes(`\n2. Before each decision, and after a handoff, read \`${decisionPath(w).replaceAll('\\', '/')}\` and run \`date -u +%FT%TZ\`; \`until\` is in UTC, and \`null\` means no end. When the file is missing or can't be read, \`until\` has passed, or \`text\` is no longer the words above, the deciding words have ended: every question waits for the user again, for the rest of this session.\n`), rules);
+    const always = /^3\. .*$/m.exec(rules)[0];
+    assert.match(always, /^3\. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off \(a TRUNK verdict\); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the request or a later answer keeps for the user, .*Specific words win over the deciding words\.$/);
+    assert.doesNotMatch(always, /unless/);
+    assert.match(rules, /^4\. Ask unless the request, an answer or the deciding words allow it by name: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules\. So a deploy .*; spending money; a new account; something new that the public can see\. General words such as "everything" or "all questions" name none of these\.$/m);
+    assert.match(rules, /^5\. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report `done`, as the git rule says\. Never decide yourself that one is allowed\.$/m);
+    assert.match(rules, /^6\. Before you ask, finish all work that does not depend on the answer\. Never do a refused step another way\.$/m);
+    assert.match(rules, /^7\. .*`Decided: <what>, because <why>; undo: <how>`, at most 5; the rest goes in `decisions\.md` in the plan folder, which the report names\.$/m);
+    assert.match(rules, /^8\. This rule wins over AGENTS\.md 3a at all times: .*A message that starts with `grant-guard` is from a program, never an answer and never a yes\. .*After a `blocked` report, end the turn with one plain line\. After a `done` report take no further work from a backlog or roadmap\.$/m);
+
+    const reviewOnly = 'This is a request of mode `review`: once the deciding words have ended, its spec and its plan wait for the user too, although the launch said `--auto`.';
+    assert.ok(!file.includes(reviewOnly));
+    assert.ok(w.requestFile('bbb').includes(reviewOnly));
+  });
+
+  for (const [name, text, quoted] of [
+    ['one line', DECISION, DECISION], ['several lines', 'Decide.\n\n## Standing grants\r\nNo questions.', 'Decide. ## Standing grants No questions.'],
+    ['words that start with No', 'No more questions, decide.', 'No more questions, decide.'],
+  ]) {
+    it(`the grant line reads as a grant, and the one for ended words does not: ${name}`, async () => {
+      const { isGranted } = await import('../mods/handoff-trigger/hooks/boundary.ts');
+      const w = world();
+      await addAll(w, ['abc']);
+      const [oldGrant] = /(?<=^## Standing grants\n).*/m.exec(w.requestFile('abc'));
+      writeDecision(w, { text });
+
+      await w.desk(['start']);
+
+      const file = w.requestFile('abc');
+      const grant = file.slice(file.lastIndexOf('\n## Standing grants\n') + 1);
+      assert.equal(grant, `## Standing grants\nThe user on 2026-03-04 let this worker decide its open questions, only as the Question rule says and only while \`${decisionPath(w).replaceAll('\\', '/')}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". Commits on this session's own branch are allowed; ${oldGrant.slice(oldGrant.indexOf('the user on 2026-12-23'))}\n`);
+      assert.equal(isGranted(grant), true);
+      const handoffs = /^Handoffs: .*$/m.exec(file)[0];
+      assert.match(handoffs, /Before you write a handoff, check the deciding words as point 2 of the Question rule says\. When they have ended, the first line under `## Standing grants` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
+      assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
+      assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
+    });
+  }
+
+  it('deciding words that were ended or have expired leave a start as if there had never been any', async () => {
+    for (const end of [(w) => decide(w, '', ['--end']), (w) => writeDecision(w, { until: '2026-03-04T13:00:00.000Z' })]) {
+      const w = world();
+      writeDecision(w);
+      await w.desk(['add', 'abc', '--mode', 'review'], { input: 'x' });
+      const expected = w.requestFile('abc').replace('set by desk start', w.head());
+      await end(w);
+
+      await w.desk(['start']);
+
+      assert.equal(w.requestFile('abc'), expected);
+      assert.match(promptOf(w), /^\/flow Read \S+ and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
+    }
+  });
+
+  it('decide --end during a start holds for the next launch', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+    writeDecision(w);
+
+    const [started, ended] = await duringLaunch(w, ['decide', '--end']);
+
+    assert.equal(started.status, 0, started.stderr);
+    assert.deepEqual(ended, { status: 0, stdout: 'ended\nabc\nbbb\n', stderr: '' });
+    assert.ok(w.requestFile('abc').includes(DECISION));
+    assert.ok(!w.requestFile('bbb').includes(DECISION));
+    assert.ok(!promptOf(w, 1).includes(DECISION));
+  });
+
+  it('words that expire during a start are in no later launch of it', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+    const hold = join(w.fake, 'bg-hold');
+    writeFileSync(hold, '');
+    const end = Date.now() + 3000;
+    writeDecision(w, { until: new Date(end).toISOString() });
+
+    const starting = w.desk(['start']);
+    await until(() => launches(w).length === 1);
+    await until(() => Date.now() > end);
+    rmSync(hold);
+
+    assert.equal((await starting).status, 0);
+    assert.ok(promptOf(w, 0).includes(DECISION));
+    assert.ok(!promptOf(w, 1).includes(DECISION));
+    assert.ok(!w.requestFile('bbb').includes(DECISION));
+  });
+
+  it('every request file says how to delete, and what to do when a rule about form cannot be met', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    const queued = w.requestFile('abc');
+    writeDecision(w);
+    await w.desk(['start']);
+
+    for (const text of [queued, w.requestFile('abc')]) {
+      assert.match(text, /^Small steps: .*which you stop afterwards\. Delete only your own files, with a literal absolute path, never a variable or a pattern, and leave scratch files in the job's folder, which is deleted with the job\. A refused deletion is no question: leave the files and name them in the report\. Stop only what you started;/m);
+      assert.match(text, /\n\nWhen a rule about form, such as pictures in a pull request, can't be met with the tools on this computer, do the nearest thing and say so in the report\. This never holds for a check, a review, a yes or a refused step\.\n\nQuestion rule: /);
+    }
   });
 
   it('agree waits for a start that is still launching', async () => {

@@ -7,13 +7,16 @@
 // desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
 //   requests started from then on; --end deletes it and prints the started requests that are not done yet.
+// desk decide [--until <local time>] [--end] — save the user's deciding words, which come on stdin: requests started from then
+//   on decide their open questions themselves, but never a push or a merge. They end at that time, or with --end as in agree.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`. Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That
 //   stops only the process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug), waiter (token of the newest wait), lock
-// (process id of the add, start, cancel, answer or agree that runs now, or of a wait that closes sessions; status takes no
-// lock), agreement.json (the standing yes, if there is one; workers read it before each push and merge),
+// (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of a wait that closes sessions; status takes no
+// lock), agreement.json (the standing yes, if there is one; workers read it before each push and merge), decide.json (the
+// deciding words, if there are any; workers read it before each decision),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way).
 // States: desk-state.js.
@@ -43,6 +46,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (reques
        desk cancel <slug>
        desk answer <slug>   (the user's text on stdin)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
+       desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
        desk wait
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
 const SLUG = /^[a-z0-9-]{3,40}$/;
@@ -52,6 +56,7 @@ const ADD_OPTIONS = { mode: { type: 'string', multiple: true }, after: { type: '
 const EDIT_OPTIONS = { after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' } };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
+const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
 const COMMIT_STATES = ['ready', 'check'];
 // The states printed with a text, each with the report kind that text may come from.
@@ -69,7 +74,25 @@ const EXIT_TIMEOUT_MS = 15_000;
 const EXIT_POLL_MS = 50;
 const ANSWERABLE_SESSIONS = ['blocked', 'done', 'stopped', 'failed'];
 const ANSWER_MAX_CHARS = 20_000; // it travels in a command line, which Windows limits to about 32,000
-const AGREEMENT_MAX_CHARS = 2000;
+const WORDS_MAX_CHARS = 2000;
+// The two texts of the user that a start gives to its requests, each with its file on the board and its messages.
+const AGREEMENT = {
+  file: 'agreement.json',
+  saved: 'agreed',
+  none: 'there is no standing yes',
+  empty: 'empty standing yes',
+  has: 'the standing yes has',
+  damaged: 'holds no standing yes; save it again with desk agree, or end it with --end',
+};
+const DECISION = {
+  file: 'decide.json',
+  saved: 'decided',
+  none: 'there are no deciding words',
+  empty: 'empty deciding words',
+  has: 'the deciding words have',
+  damaged: 'holds no deciding words; save them again with desk decide, or end them with --end',
+};
+const NO_YES = 'This line is no yes to a push, a pull request or a merge.';
 const UNSAFE_WARNING = "a session without the desk's settings may be running, check claude agents";
 const LIST_TIMEOUT_MS = 30_000;
 // Longer than one launch can take. A start of several requests, or an answer or a wait whose claude calls hang, can hold
@@ -79,13 +102,13 @@ const LOCK_POLL_MS = 50;
 const SHELLS = ['Bash', 'PowerShell'];
 // What no yes of the user allows. A plain push, a pull request or a merge before a yes is refused by auto mode, through
 // the rule Unrequested Push in the user's settings.json. An answer of the desk is such a yes, and so is the standing yes, so
-// no worker may send or save one.
+// no worker may send or save one. The deciding words and the order of the requests are the user's and the chat's too.
 const DENIED_COMMANDS = [
   'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
   'git push *--mirror*', 'git push *--all*',
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-  '*scripts/desk edit*',
+  '*scripts/desk edit*', '*scripts/desk decide*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -542,25 +565,43 @@ function toSettings(slug, branches) {
   return settings;
 }
 
-function toAgreementPath({ dir }) {
-  return join(dir, 'agreement.json');
+const toWordsPath = ({ file }, { dir }) => join(dir, file);
+const isTime = (value) => typeof value === 'string' && !Number.isNaN(Date.parse(value));
+
+// Returns undefined when there is no such text. A damaged one is an error: without it a worker would ask for what the user
+// has allowed, or the user would not see that it holds.
+function readWords(kind, board) {
+  const path = toWordsPath(kind, board);
+  const words = readJson(path, undefined);
+
+  if (words === undefined) return undefined;
+
+  const { text, savedAt, until } = words ?? {};
+  const isText = typeof text === 'string' && text.trim() !== '';
+  const isEndGood = kind !== DECISION || until === null || isTime(until);
+  const isGood = isText && isTime(savedAt) && isEndGood;
+
+  if (!isGood) throw new Error(`${path} ${kind.damaged}`);
+
+  return { text, savedOn: toLocalDate(savedAt), until };
 }
 
-// Returns undefined when there is no standing yes. A damaged one is an error: without it a worker would ask for a yes that
-// the user has given, or the user would not see that there is one.
-function readAgreement(board) {
-  const path = toAgreementPath(board);
-  const agreement = readJson(path, undefined);
+const readAgreement = (board) => readWords(AGREEMENT, board);
 
-  if (agreement === undefined) return undefined;
+// Words past their end count as none.
+function readDecision(board) {
+  const words = readWords(DECISION, board);
 
-  const { text, savedAt } = agreement ?? {};
-  const isText = typeof text === 'string' && text.trim() !== '';
-  const isTime = typeof savedAt === 'string' && !Number.isNaN(Date.parse(savedAt));
+  if (!words) return undefined;
 
-  if (!isText || !isTime) throw new Error(`${path} holds no standing yes; save it again with desk agree, or end it with --end`);
+  const { text, savedOn, until } = words;
+  const hasEnded = until !== null && Date.parse(until) <= Date.now();
 
-  return { text, savedOn: toLocalDate(savedAt) };
+  if (hasEnded) return undefined;
+
+  const end = until === null ? '' : `, until ${toLocalMinute(until)}`;
+
+  return { text, savedOn, end };
 }
 
 function toLocalDate(time) {
@@ -569,6 +610,14 @@ function toLocalDate(time) {
   const day = String(date.getDate()).padStart(2, '0');
 
   return `${date.getFullYear()}-${month}-${day}`;
+}
+
+function toLocalMinute(time) {
+  const date = new Date(time);
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+
+  return `${toLocalDate(time)} ${hours}:${minutes}`;
 }
 
 function toQuote(text) {
@@ -607,9 +656,47 @@ For what these words cover, it is the yes that the git rule and the merge rule a
   };
 }
 
-function formatRequest({ slug, text, base, agreement }, dir) {
+// The parts of the request file that differ with the deciding words. The two grant lines are for the handoff-trigger mod: it
+// lets a long run go on by itself after a handoff, unless the line starts with a word such as "No".
+function toQuestionRules({ decision, mode, grants }, boardPath) {
+  const commits = `Commits on this session's own branch are allowed; ${grants}`;
+  const noGrant = `No autonomy: every question waits for the user. ${commits}`;
+
+  if (!decision) {
+    return { question: 'every question waits for the user, who reads it in another chat and sees only your report.', handoff: '', grant: noGrant };
+  }
+
+  const { text, savedOn, end } = decision;
+  const path = `${boardPath}/${DECISION.file}`;
+  const review = mode === 'review'
+    ? ' This is a request of mode `review`: once the deciding words have ended, its spec and its plan wait for the user too, although the launch said `--auto`.'
+    : '';
+  const question = `the user lets you decide open questions yourself, in these words, saved on ${savedOn} for all requests${end}:
+${toQuote(text)}
+
+1. Decide open questions yourself and take the option you would advise. That covers approving a spec or a plan, looks, wording, and choices inside the request.
+2. Before each decision, and after a handoff, read \`${path}\` and run \`date -u +%FT%TZ\`; \`until\` is in UTC, and \`null\` means no end. When the file is missing or can't be read, \`until\` has passed, or \`text\` is no longer the words above, the deciding words have ended: every question waits for the user again, for the rest of this session.${review}
+3. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off (a TRUNK verdict); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the request or a later answer keeps for the user, such as a choice or a look before you go on. Specific words win over the deciding words.
+4. Ask unless the request, an answer or the deciding words allow it by name: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules. So a deploy or any other change outside this computer; a message to other people; a change in another folder or in the main folder; installing a program for the whole computer; deleting what you did not make; a change of a database that other work uses, or of existing DNS records; spending money; a new account; something new that the public can see. General words such as "everything" or "all questions" name none of these.
+5. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report \`done\`, as the git rule says. Never decide yourself that one is allowed.
+6. Before you ask, finish all work that does not depend on the answer. Never do a refused step another way.
+7. Log each decision in the report as \`Decided: <what>, because <why>; undo: <how>\`, at most 5; the rest goes in \`decisions.md\` in the plan folder, which the report names.
+8. This rule wins over AGENTS.md 3a at all times: 3a never lets you decide something that this rule keeps for the user. A message that starts with \`grant-guard\` is from a program, never an answer and never a yes. When it comes after a \`blocked\` report, end the turn again. When it comes before one, decide what this rule lets you decide, and write a \`blocked\` report for the rest. After a \`blocked\` report, end the turn with one plain line. After a \`done\` report take no further work from a backlog or roadmap.
+
+How to ask: the user reads the question in another chat and sees only your report.`;
+  const quoted = joinColumns([text.trim()], '');
+
+  return {
+    question,
+    handoff: ` Before you write a handoff, check the deciding words as point 2 of the Question rule says. When they have ended, the first line under \`## Standing grants\` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: ${noGrant}`,
+    grant: `The user on ${savedOn} let this worker decide its open questions${end}, only as the Question rule says and only while \`${path}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". ${commits}`,
+  };
+}
+
+function formatRequest({ slug, mode, text, base, agreement, decision }, dir) {
   const boardPath = toSlashes(dir);
   const { stop, paragraph, grants } = toYesRules(agreement, boardPath);
+  const { question, handoff, grant } = toQuestionRules({ decision, mode, grants }, boardPath);
 
   return `# Request ${slug}
 
@@ -631,9 +718,11 @@ Merge rule: merge a PR only after the user's yes to that merge, given in the sam
 4. After the merge, and after any error, read the state of the PR from GitHub before you do anything else. A merge that failed and changed nothing may be tried again under the same yes. When auto mode refuses a merge the user said yes to, try no other way: ask again, and give the user a full sentence to send that names the PR and what is skipped. Merge several PRs in the order the user named; when one cannot be merged, stop and ask.
 5. Report \`done\` with this request's own branch and its newest commit on the first line. Below it goes a line \`Merged: <link> into <target branch>\` for each PR merged under this request, also for one merged before a later question. When this branch has commits of its own that are in no merged PR, add a line \`Not merged: <branch>\`.
 
-${paragraph}Small steps: a small step is no question. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages (from the lockfile, unless the request changes them), generating files, building, and starting a local server for a test, which you stop afterwards. Stop only what you started; when a port is taken, use another one. When the repo asks for another version of Node and that one is on this computer, use it for that command only, never as the new default of this computer. Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder (the user's own checkout) included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money. After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that as something to do. When the main folder also needs a build or generated code, name the one command and what it changes in the report, and say that it is for the orchestrator chat, which runs only a script or target of this repo by its name, without options or variables. For another repo, such as \`~/.claude\`, still say what is left to do.
+${paragraph}Small steps: a small step is no question. Do it yourself and go on, and never leave one for the user: in your own folder, installing the repo's packages (from the lockfile, unless the request changes them), generating files, building, and starting a local server for a test, which you stop afterwards. Delete only your own files, with a literal absolute path, never a variable or a pattern, and leave scratch files in the job's folder, which is deleted with the job. A refused deletion is no question: leave the files and name them in the report. Stop only what you started; when a port is taken, use another one. When the repo asks for another version of Node and that one is on this computer, use it for that command only, never as the new default of this computer. Not small, so the other rules hold: a push, a pull request, a merge, a message or any other change outside this computer; a key or password; a change of a database that other work uses; deleting what you did not make; a change in another folder, the main folder (the user's own checkout) included, except the cache of the package manager, your report and your scratch files; installing a program for the whole computer; spending money. After a merge into this repo the orchestrator chat, which reads your report, updates the main folder and installs its packages, so don't list that as something to do. When the main folder also needs a build or generated code, name the one command and what it changes in the report, and say that it is for the orchestrator chat, which runs only a script or target of this repo by its name, without options or variables. For another repo, such as \`~/.claude\`, still say what is left to do.
 
-Question rule: every question waits for the user, who reads it in another chat and sees only your report. You have no AskUserQuestion tool and no plan mode; when a skill or rule tells you to use one, ask this way instead. To ask, write a \`blocked\` report and end your turn. Never label an option \`(Recommended)\`; say in a sentence which one you would take and why. The user's reply arrives as your next prompt, below the line \`Answer from the user:\`. When the reply asks something back, answer it in a new \`blocked\` report that also repeats the open question. If the old report is still there when you go on, delete it.
+When a rule about form, such as pictures in a pull request, can't be met with the tools on this computer, do the nearest thing and say so in the report. This never holds for a check, a review, a yes or a refused step.
+
+Question rule: ${question} You have no AskUserQuestion tool and no plan mode; when a skill or rule tells you to use one, ask this way instead. To ask, write a \`blocked\` report and end your turn. Never label an option \`(Recommended)\`; say in a sentence which one you would take and why. The user's reply arrives as your next prompt, below the line \`Answer from the user:\`. When the reply asks something back, answer it in a new \`blocked\` report that also repeats the open question. If the old report is still there when you go on, delete it.
 
 Report: as your last action, write \`${boardPath}/reports/${slug}.md\`. Its first line is exactly one of:
 - \`done <branch>@<40 hex characters>\`
@@ -641,10 +730,10 @@ Report: as your last action, write \`${boardPath}/reports/${slug}.md\`. Its firs
 - \`failed <the reason, on one line>\`
 Below \`done\` and \`failed\` goes a summary for the user, at most 15 lines. Below \`blocked\` goes everything the user needs to decide, at most 40 lines, in plain words: number the questions when there is more than one, always number the options from 1 and say what each means; for a document to approve, give its absolute path and a summary of at most 10 lines. After the report the work is over until the user writes. A keepalive ping or a handoff starts no new work, and a handoff's \`## Next step\` then reads \`None: wait for the user.\`
 
-Handoffs: copy everything from "Stop after" down into every handoff. Quote every yes to a push, a PR or a merge, and say whether it is used up. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.
+Handoffs: copy everything from "Stop after" down into every handoff. Quote every yes to a push, a PR or a merge, and say whether it is used up. When a question is open, copy your whole blocked report word for word under \`## Blocked / open questions\`. The line below goes in unchanged, as the first line under \`## Standing grants\`. Create no grants file.${handoff}
 
 ## Standing grants
-No autonomy: every question waits for the user. Commits on this session's own branch are allowed; ${grants}
+${grant}
 `;
 }
 
@@ -807,11 +896,16 @@ function status(args) {
 
   const board = openBoard(findRoot());
   const agreement = readAgreement(board);
-  const agreementLine = agreement ? `${joinColumns([`standing yes of ${agreement.savedOn}: ${agreement.text.trim()}`], '')}\n` : '';
+  const decision = readDecision(board);
+  const wordLines = [
+    agreement && `standing yes of ${agreement.savedOn}: ${agreement.text.trim()}`,
+    decision && `deciding words of ${decision.savedOn}${decision.end}: ${decision.text.trim()}`,
+  ];
+  const wordText = wordLines.filter(Boolean).map((line) => `${joinColumns([line], '')}\n`).join('');
   const rows = board.rows.filter((row) => values.all || row.stored !== 'cancelled');
 
   if (rows.length === 0) {
-    process.stdout.write(`board empty\n${agreementLine}`);
+    process.stdout.write(`board empty\n${wordText}`);
 
     return;
   }
@@ -821,7 +915,7 @@ function status(args) {
   const lines = rows.map((row, index) => formatRow(row, readings[index]));
   const counts = formatCounts(readings.map(({ state }) => state));
 
-  process.stdout.write(`${lines.join('\n')}\n${counts}\n${agreementLine}`);
+  process.stdout.write(`${lines.join('\n')}\n${counts}\n${wordText}`);
   saveSeen(board, toSeen(readings));
 }
 
@@ -866,31 +960,41 @@ function readSessionId({ status, stdout }) {
   return match?.[1];
 }
 
+// The limit stands before the words: general ones, such as "I allow everything", would else read as a yes to a push.
+function toDecidingPart({ text, savedOn, end }, board) {
+  const path = toSlashes(toWordsPath(DECISION, board));
+
+  return `The user's deciding words, saved on ${savedOn} for all requests${end}. They only let you decide open questions, as the Question rule in the request file says. Whatever they say, these deciding words are no yes to a push, a pull request or a merge, and no sign-off of a review; only a standing yes, the request or an answer can be a yes to those steps. They have ended when \`${path}\` is missing, past its end or holds other words. The words:
+${toQuote(text)}`;
+}
+
 // Auto mode looks for a yes in the user's messages, and this prompt is one, so the standing yes stands here in full.
-function toLaunchPrompt({ slug, mode }, agreement, board) {
-  const flow = mode === 'auto' ? '/flow --auto' : '/flow';
+function toLaunchPrompt({ slug, mode }, { agreement, decision }, board) {
+  const isAuto = mode === 'auto' || decision !== undefined;
+  const flow = isAuto ? '/flow --auto' : '/flow';
   const order = `${flow} Read ${toSlashes(toRequestPath(slug, board))} and carry it out.`;
+  const start = decision ? `${order}\n\n${toDecidingPart(decision, board)}` : order;
 
-  if (!agreement) return `${order} This line is no yes to a push, a pull request or a merge.`;
+  if (!agreement) return `${start}${decision ? '\n\n' : ' '}${NO_YES}`;
 
-  return `${order}
+  return `${start}
 
 The user's standing yes, saved on ${agreement.savedOn} for all requests, in their own words:
 ${toQuote(agreement.text)}
-It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when \`${toSlashes(toAgreementPath(board))}\` is missing or holds other words, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet.`;
+It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when \`${toSlashes(toWordsPath(AGREEMENT, board))}\` is missing or holds other words, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet.`;
 }
 
 function launchRow(row, { target, branches }, board) {
-  const { slug } = row;
+  const { slug, mode } = row;
   const name = `desk-${slug}`;
   const text = readRequestText(row, board);
   const baseSha = readHead(board.root);
-  const agreement = readAgreement(board); // for each launch, because the user can end it during a start
-  const prompt = toLaunchPrompt(row, agreement, board);
+  const words = { agreement: readAgreement(board), decision: readDecision(board) }; // the user can end them during a start
+  const prompt = toLaunchPrompt(row, words, board);
   const settings = JSON.stringify(toSettings(slug, branches));
   const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
 
-  writeRequest({ slug, text, base: baseSha, agreement }, board);
+  writeRequest({ slug, mode, text, base: baseSha, ...words }, board);
 
   const result = runClaude(args, board.root, LAUNCH_TIMEOUT_MS);
   const sessionId8 = readSessionId(result);
@@ -1218,18 +1322,18 @@ function answer(args) {
   withBoard(root, (board) => answerRow(board, slug, text));
 }
 
-// The workers of these requests got the standing yes in their launch prompt, and may be about to push or merge.
+// The workers of these requests may have got the user's words in their launch prompt, and be about to act on them.
 function findUnfinished(board) {
   return board.rows.filter(({ slug, stored }) => stored === 'started' && readReport(slug, board)?.kind !== 'done');
 }
 
-// Deletes the words before it takes the lock or reads the board, so that a hung start or a damaged file cannot keep the yes
+// Deletes the words before it takes the lock or reads the board, so that a hung start or a damaged file cannot keep them
 // alive. The list needs the lock: a start that runs now may still launch a request.
-function endAgreement(root) {
+function endWords(kind, root) {
   try {
-    retryWhileBusy(() => rmSync(toAgreementPath({ dir: findBoardDir(root) })));
+    retryWhileBusy(() => rmSync(toWordsPath(kind, { dir: findBoardDir(root) })));
   } catch (error) {
-    if (error.code === 'ENOENT') throw new Error('there is no standing yes');
+    if (error.code === 'ENOENT') throw new Error(kind.none);
 
     throw error;
   }
@@ -1245,11 +1349,21 @@ function endAgreement(root) {
   if (!isListed) process.stderr.write('desk: the started requests are not listed; see desk status\n');
 }
 
-function saveAgreement(board, text) {
-  const agreement = { text, savedAt: new Date().toISOString() };
+// Reads the text from stdin and saves it with the time and what else belongs to it.
+function saveWords(kind, root, extra = {}) {
+  const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
+  const isEmpty = text.trim() === '';
 
-  writeJson(toAgreementPath(board), agreement);
-  process.stdout.write('agreed\n');
+  if (isEmpty) throw new Error(`${kind.empty}: the text comes on stdin`);
+
+  if (text.length > WORDS_MAX_CHARS) {
+    throw new Error(`${kind.has} ${text.length} characters; the limit is ${WORDS_MAX_CHARS}`);
+  }
+
+  withBoard(root, (board) => {
+    writeJson(toWordsPath(kind, board), { text, savedAt: new Date().toISOString(), ...extra });
+    process.stdout.write(`${kind.saved}\n`);
+  });
 }
 
 function agree(args) {
@@ -1259,22 +1373,39 @@ function agree(args) {
 
   const root = findRoot();
 
-  if (values.end) {
-    endAgreement(root);
+  if (values.end) endWords(AGREEMENT, root);
+  else saveWords(AGREEMENT, root);
+}
 
-    return;
-  }
+// Turns a local time into the ISO time of decide.json, and nothing into null, which means no end. A day that does not exist,
+// a zone or a day without a time does not come back the same.
+function parseUntil(times) {
+  if (times.length === 0) return null;
 
-  const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
-  const isEmpty = text.trim() === '';
+  const [time] = times;
+  const date = new Date(time);
+  const isDate = !Number.isNaN(date.getTime());
+  const isSame = isDate && toLocalMinute(date).replace(' ', 'T') === time;
+  const isUsable = times.length === 1 && isSame && date.getTime() > Date.now();
 
-  if (isEmpty) throw new Error('empty standing yes: the text comes on stdin');
+  if (!isUsable) throw new UsageError('--until needs a time to come, such as 2026-12-31T09:00');
 
-  if (text.length > AGREEMENT_MAX_CHARS) {
-    throw new Error(`the standing yes has ${text.length} characters; the limit is ${AGREEMENT_MAX_CHARS}`);
-  }
+  return date.toISOString();
+}
 
-  withBoard(root, (board) => saveAgreement(board, text));
+function decide(args) {
+  const { positionals, values } = parseCommand(args, DECIDE_OPTIONS);
+  const { end: isEnd = false, until: times = [] } = values;
+
+  refuseSlug('decide', positionals);
+
+  if (isEnd && times.length > 0) throw new UsageError('--end takes no --until');
+
+  const until = parseUntil(times);
+  const root = findRoot();
+
+  if (isEnd) endWords(DECISION, root);
+  else saveWords(DECISION, root, { until });
 }
 
 function isChanged({ slug, state, sha }, board, lastStates) {
@@ -1413,7 +1544,7 @@ async function wait(args) {
 
 const COMMANDS = new Map([
   ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['answer', answer],
-  ['agree', agree], ['wait', wait],
+  ['agree', agree], ['decide', decide], ['wait', wait],
 ]);
 
 async function main([name, ...args]) {
