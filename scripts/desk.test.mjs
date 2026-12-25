@@ -713,13 +713,30 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(text, /^2\. .*Name every commit in the PR that was not made for its request, .*one yes then covers the push, the PR and the merge\. When the new PR shows a rule or check that you did not name, ask again/m);
     assert.match(text, /^3\. .*Right before it, compare the PR and the target branch with the commits you tested\. A new commit in the PR: check and ask again\. A moved target branch: check again and keep the yes; .*another branch than the one the yes names, check and ask again\. .*ask instead of merging when the target branch has a merge queue, never approve a PR/m);
     assert.match(text, /^4\. After the merge, and after any error, read the state of the PR from GitHub .* When auto mode refuses a merge the user said yes to, try no other way: ask again/m);
-    assert.match(text, /^5\. Report `done` .*`Merged: <link> into <target branch>` for each PR merged under this request, .* add a line `Not merged: <branch>`\.$/m);
+    assert.match(text, /^5\. Report `done` .*`Merged: <link> into <target branch>` for each PR merged under this request, also for one merged before a later question\.$/m);
     assert.match(text, /^Question rule: every question waits for the user, who reads it in another chat and sees only your report\./m);
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
-    assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
+    assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines with the lines above\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
     assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\. Quote every answer of the user that allows, forbids or holds back something\./m);
     assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
+  });
+  it('the request file tells the session to say in fixed lines what is left to merge', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+
+    const text = w.requestFile('abc');
+    const lines = text.split('\n');
+    const start = lines.findIndex((line) => line.startsWith('Directly below a `done` line'));
+    assert.match(lines[start], /at least one of the first three lines/);
+    assert.match(lines[start + 1], /^- `Merged: <link> into <target branch>`: /);
+    assert.match(lines[start + 2], /^- `Not merged: <branch> in <repo>`: .*in any repo.*, also next to a `Merged:` line and also when another request's branch has that work/);
+    assert.match(lines[start + 3], /^- `Nothing to merge: <reason>`: .*neither/);
+    assert.match(lines[start + 4], /^- `Also holds: <slug>@<commit>`: .*only after you compared the two/);
+    assert.match(lines[start + 4], /whose work up to that commit is completely in this branch, or in the PR merged for it/);
+    assert.match(lines[start + 2], /A commit that is already on the default branch of its repo needs none; when it is not pushed, say so/);
+    assert.match(lines[start + 5], /^Below `done` and `failed` goes a summary for the user, at most 15 lines with the lines above/);
+    assert.ok(start > lines.findIndex((line) => line.startsWith('- `failed <the reason')));
   });
 
   it('the request file tells the session to do small steps itself and to leave the main folder to the chat', async () => {
