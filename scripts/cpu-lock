@@ -7,7 +7,8 @@
 # Memory: CMD runs in a systemd scope of its own, and all of them share one slice with a memory ceiling.
 # Over it, the kernel kills the biggest process in the slice (exit 137 or 143), which need not be in the job
 # that grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
-# A bench outlives its terminal for the same reason, and keeps the lock until CMD exits.
+# A bench outlives its terminal for the same reason, and keeps the lock until CMD exits. So does a gate whose
+# terminal is killed outright (SIGKILL); its build slot is free again by then.
 # Files a job leaves in a tmpfs /tmp still count. No systemd user manager → CMD runs without a ceiling.
 # Every call sets the ceiling again, for the jobs already running too:
 #   CPU_LOCK_MEM_MAX   ceiling for all jobs together (default 60% of RAM; infinity: none, until the next call)
