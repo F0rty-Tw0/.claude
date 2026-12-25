@@ -19,7 +19,7 @@ function defaults(label) {
     impl: { status: 'DONE', branch: `b-${id}`, commit: `c-${id}`, tree: `t-${id}`, workdir: `/w/${id}`, summary: 'ok' },
     gate: { exit: 0, log: `/logs/${id}.log`, tree: `t-${id}` },
     review: { verdict: 'APPROVE', findings: [] },
-    fix: { status: 'DONE', commit: `c2-${id}`, tree: `t2-${id}` },
+    fix: { status: 'DONE', branch: `b-${id}-fix1`, commit: `c2-${id}`, tree: `t2-${id}`, workdir: `/w/${id}-fix1` },
   };
 
   return answers[role];
@@ -60,6 +60,10 @@ const labels = (calls) => calls.map((c) => c.opts.label);
 
 const call = (calls, label) => calls.find((c) => c.opts.label === label);
 
+const roleText = (calls, label) => call(calls, label).prompt.split('\n').slice(2).join('\n');
+
+const CHANGES = { verdict: 'CHANGES', findings: ['x'] };
+
 const red = (log = '/logs/A.log') => ({ exit: 1, log, tree: 't-A' });
 
 describe('FEATURE: lane.js', () => {
@@ -88,12 +92,12 @@ describe('FEATURE: lane.js', () => {
     assert.deepEqual(result.done.map((d) => d.id).sort(), ['T1', 'T2']);
   });
 
-  it('3. WHEN a task is done THEN done carries the impl branch and the last commit and tree', async () => {
+  it('3. WHEN a task is done THEN done carries the last branch, commit and tree', async () => {
     const plain = await runLane(base());
     const fixed = await runLane(base(), { 'review:A': { verdict: 'CHANGES', findings: ['x'] } });
 
     assert.deepEqual(plain.result.done, [{ id: 'A', branch: 'b-A', commit: 'c-A', tree: 't-A' }]);
-    assert.deepEqual(fixed.result.done, [{ id: 'A', branch: 'b-A', commit: 'c2-A', tree: 't2-A' }]);
+    assert.deepEqual(fixed.result.done, [{ id: 'A', branch: 'b-A-fix1', commit: 'c2-A', tree: 't2-A' }]);
   });
 
   it('4. WHEN 5 independent tasks run with maxParallel 2 THEN at most 2 impl agents are open', async () => {
@@ -190,16 +194,113 @@ describe('FEATURE: lane.js', () => {
     assert.ok(narrow.calls.every((c) => !c.prompt.includes('git merge')));
   });
 
-  it('11. WHEN gate, review and fix run THEN their role text starts with cd <impl workdir> and their opts have no isolation', async () => {
-    const { calls } = await runLane(base({ maxParallel: 3 }), { 'gate:A': red() });
-    const later = calls.filter((c) => !c.opts.label.startsWith('impl:'));
+  it('11. WHEN maxParallel is 1 THEN gate, fix and review start with cd <impl workdir>, none is isolated and the fix is not asked for a branch', async () => {
+    const { result, calls } = await runLane(base({ maxParallel: 1 }), { 'gate:A': red() });
+    const later = labels(calls).filter((label) => !label.startsWith('impl:'));
 
-    assert.deepEqual(labels(later), ['gate:A', 'fix:A#1', 'gate:A#1', 'review:A#1']);
-    for (const c of later) {
-      const head = c.prompt.split('\n').slice(2).join('\n');
-      assert.ok(head.startsWith('cd /w/A'), `${c.opts.label}: ${head}`);
-      assert.ok(!('isolation' in c.opts), c.opts.label);
+    assert.deepEqual(later, ['gate:A', 'fix:A#1', 'gate:A#1', 'review:A#1']);
+    for (const label of later) {
+      assert.ok(roleText(calls, label).startsWith('cd /w/A\n'), `${label}: ${roleText(calls, label)}`);
+      assert.ok(!('isolation' in call(calls, label).opts), label);
     }
+    assert.deepEqual(call(calls, 'fix:A#1').opts.schema.required, ['status', 'commit', 'tree']);
+    assert.deepEqual(Object.keys(call(calls, 'fix:A#1').opts.schema.properties), ['status', 'commit', 'tree']);
+    assert.deepEqual(result.done, [{ id: 'A', branch: 'b-A', commit: 'c2-A', tree: 't2-A' }]);
+  });
+
+  it('11. WHEN maxParallel is 3 THEN the gate starts with cd into the last folder, the fix is isolated on a new branch from the last commit and the review stays in its own folder', async () => {
+    const { calls } = await runLane(base({ maxParallel: 3 }), { 'gate:A': red() });
+    const fix = call(calls, 'fix:A#1');
+    const fixRole = roleText(calls, 'fix:A#1');
+    const review = roleText(calls, 'review:A#1');
+
+    assert.ok(roleText(calls, 'gate:A').startsWith('cd /w/A\n'), roleText(calls, 'gate:A'));
+    assert.ok(roleText(calls, 'gate:A#1').startsWith('cd /w/A-fix1\n'), roleText(calls, 'gate:A#1'));
+    assert.equal(fix.opts.isolation, 'worktree');
+    assert.deepEqual(fix.opts.schema.required, ['status', 'branch', 'commit', 'tree', 'workdir']);
+    assert.ok(fixRole.startsWith('First run `git switch -c b-A-fix1 c-A`. When it fails, return BLOCKED.\n'), fixRole);
+    assert.ok(fixRole.includes('Fix task A: title A, from branch b-A at c-A. Commit on the new branch.'), fixRole);
+    assert.match(fixRole, /Return status, branch \(.*workdir \(/);
+    assert.doesNotMatch(fixRole, /^cd /m);
+    assert.ok(!('isolation' in call(calls, 'review:A#1').opts));
+    assert.doesNotMatch(review, /^cd /m);
+    assert.ok(review.includes('`git show`') && review.includes('`git diff`'), review);
+    assert.match(review, /Run no gate or test there/);
+  });
+
+  it('11. WHEN a parallel review has no gate log THEN its prompt and RULES.md both say that it runs no gate', async () => {
+    const { calls } = await runLane(base({ maxParallel: 3, gate: null }));
+    const review = roleText(calls, 'review:A');
+
+    assert.ok(review.includes('This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.'), review);
+    assert.match(readFileSync(RULES, 'utf8'), /Reviewers, unless your prompt says to run no gate: with `\.claude\/gate\.json`/);
+  });
+
+  it('11. WHEN a parallel lane asks for a review or a commit THEN the review gets every commit of the task and the commit is asked for as a hash only', async () => {
+    const tasks = [t('A'), t('B', ['A'])];
+    const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
+    const list = (label) => /`(git log [^`]*)`/.exec(roleText(calls, label))?.[1];
+
+    assert.equal(list('review:A'), 'git log -p --cc --reverse c-A --not HEAD');
+    assert.equal(list('review:A#1'), 'git log -p --cc --reverse c2-A --not HEAD');
+    assert.equal(list('review:B'), 'git log -p --cc --reverse c-B --not HEAD b-A-fix1');
+    for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
+  });
+
+  it('11. WHEN maxParallel is 1 THEN a commit with its subject behind the hash still ends in done', async () => {
+    const impl = { ...defaults('impl:A'), commit: 'c-A add a map' };
+    const { result } = await runLane(base({ maxParallel: 1 }), { 'impl:A': impl });
+
+    assert.deepEqual(result.done.map((d) => d.commit), ['c-A add a map']);
+  });
+
+  it('11. WHEN a parallel fix follows CHANGES THEN the next gate, the next review, done and the merge of a dependent use its branch, commit and folder', async () => {
+    const tasks = [t('A'), t('B', ['A'])];
+    const { result, calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
+    const gate = roleText(calls, 'gate:A#1');
+    const review = roleText(calls, 'review:A#1');
+
+    assert.ok(gate.startsWith('cd /w/A-fix1\n') && gate.includes('at commit c2-A'), gate);
+    assert.ok(review.includes('on branch b-A-fix1, commits from c-A to c2-A'), review);
+    assert.deepEqual(result.done[0], { id: 'A', branch: 'b-A-fix1', commit: 'c2-A', tree: 't2-A' });
+    assert.ok(call(calls, 'impl:B').prompt.includes('git merge --no-edit b-A-fix1\n'), call(calls, 'impl:B').prompt);
+  });
+
+  it('11. WHEN a second parallel fix runs THEN it starts from the first fix', async () => {
+    const second = { status: 'DONE', branch: 'b-A-fix1-fix2', commit: 'c3-A', tree: 't3-A', workdir: '/w/A-fix2' };
+    const answers = { 'review:A': CHANGES, 'review:A#1': CHANGES, 'fix:A#2': second };
+    const { result, calls } = await runLane(base({ maxParallel: 3, maxFixRounds: 2 }), answers);
+    const fix = roleText(calls, 'fix:A#2');
+
+    assert.ok(fix.startsWith('First run `git switch -c b-A-fix1-fix2 c2-A`.'), fix);
+    assert.ok(fix.includes('from branch b-A-fix1 at c2-A'), fix);
+    assert.ok(roleText(calls, 'gate:A#2').startsWith('cd /w/A-fix2\n'), roleText(calls, 'gate:A#2'));
+    assert.deepEqual(result.done, [{ id: 'A', branch: 'b-A-fix1-fix2', commit: 'c3-A', tree: 't3-A' }]);
+  });
+
+  it('11. WHEN maxParallel is 2 THEN the first step and the fix are isolated', async () => {
+    const { calls } = await runLane(base({ maxParallel: 2 }), { 'review:A': CHANGES });
+
+    for (const label of ['impl:A', 'fix:A#1']) assert.equal(call(calls, label).opts.isolation, 'worktree', label);
+  });
+
+  for (const [name, patch] of [['the old branch', { branch: 'b-A' }], ['the old commit', { commit: 'c-A' }]]) {
+    it(`11. WHEN a parallel fix returns ${name} THEN the task fails at fix and no dependent merges it`, async () => {
+      const tasks = [t('A'), t('B', ['A'])];
+      const answers = { 'review:A': CHANGES, 'fix:A#1': { ...defaults('fix:A#1'), ...patch } };
+      const { result } = await runLane(base({ tasks, maxParallel: 3 }), answers);
+
+      assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'fix']]);
+      assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
+    });
+  }
+
+  it('11. WHEN a parallel fix of a red gate finds nothing to change THEN the gate decides again', async () => {
+    const same = { ...defaults('fix:A#1'), commit: 'c-A' };
+    const { result, calls } = await runLane(base({ maxParallel: 3 }), { 'gate:A': red(), 'fix:A#1': same });
+
+    assert.ok(labels(calls).includes('gate:A#1'), labels(calls).join(' '));
+    assert.deepEqual(result.done.map((d) => d.branch), ['b-A-fix1']);
   });
 
   it('12. WHEN models are not given THEN every role is opus, the gate has effort low, impl/fix use executor and review code-reviewer; models.review overrides', async () => {
@@ -258,17 +359,25 @@ describe('FEATURE: lane.js', () => {
     ['branch starting with -', { branch: '--upload-pack=x' }, /unsafe branch/],
     ['relative workdir', { workdir: 'w/A' }, /unsafe workdir/],
     ['workdir with $()', { workdir: '/w/$(id)' }, /unsafe workdir/],
+    ['commit with ;', { commit: 'c;touch /tmp/x' }, /unsafe commit/],
+    ['commit starting with -', { commit: '--orphan' }, /unsafe commit/],
+    ['missing commit', { commit: undefined }, /unsafe commit/],
   ]) {
-    it(`16. WHEN impl returns a ${name} THEN the task fails at impl, its dependents are skipped and no later prompt carries it`, async () => {
-      const tasks = [t('A'), t('B', ['A'])];
-      const impl = { ...defaults('impl:A'), ...patch };
-      const { result, calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'impl:A': impl });
+    for (const [stage, label, answers, before] of [
+      ['impl', 'impl:A', {}, ['impl:A']],
+      ['fix', 'fix:A#1', { 'review:A': CHANGES }, ['impl:A', 'gate:A', 'review:A', 'fix:A#1']],
+    ]) {
+      it(`16. WHEN ${stage} returns a ${name} THEN the task fails at ${stage}, its dependents are skipped and no later prompt carries it`, async () => {
+        const tasks = [t('A'), t('B', ['A'])];
+        const answer = { ...defaults(label), ...patch };
+        const { result, calls } = await runLane(base({ tasks, maxParallel: 3 }), { ...answers, [label]: answer });
 
-      assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'impl']]);
-      assert.match(result.failed[0].reason, reason);
-      assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
-      assert.deepEqual(labels(calls), ['impl:A']);
-    });
+        assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', stage]]);
+        assert.match(result.failed[0].reason, reason);
+        assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
+        assert.deepEqual(labels(calls), before);
+      });
+    }
   }
 
   it('17. WHEN impl returns a Windows absolute workdir THEN the task runs on', async () => {
