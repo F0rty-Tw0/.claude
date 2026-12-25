@@ -241,9 +241,9 @@ describe('FEATURE: lane.js', () => {
     const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
     const list = (label) => /`(git log [^`]*)`/.exec(roleText(calls, label))?.[1];
 
-    assert.equal(list('review:A'), 'git log -p --reverse c-A --not HEAD');
-    assert.equal(list('review:A#1'), 'git log -p --reverse c2-A --not HEAD');
-    assert.equal(list('review:B'), 'git log -p --reverse c-B --not HEAD b-A-fix1');
+    assert.equal(list('review:A'), 'git log -p --cc --reverse c-A --not HEAD');
+    assert.equal(list('review:A#1'), 'git log -p --cc --reverse c2-A --not HEAD');
+    assert.equal(list('review:B'), 'git log -p --cc --reverse c-B --not HEAD b-A-fix1');
     for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
   });
 
@@ -294,6 +294,14 @@ describe('FEATURE: lane.js', () => {
       assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }]);
     });
   }
+
+  it('11. WHEN a parallel fix of a red gate finds nothing to change THEN the gate decides again', async () => {
+    const same = { ...defaults('fix:A#1'), commit: 'c-A' };
+    const { result, calls } = await runLane(base({ maxParallel: 3 }), { 'gate:A': red(), 'fix:A#1': same });
+
+    assert.ok(labels(calls).includes('gate:A#1'), labels(calls).join(' '));
+    assert.deepEqual(result.done.map((d) => d.branch), ['b-A-fix1']);
+  });
 
   it('12. WHEN models are not given THEN every role is opus, the gate has effort low, impl/fix use executor and review code-reviewer; models.review overrides', async () => {
     const plain = await runLane(base(), { 'gate:A': red() });

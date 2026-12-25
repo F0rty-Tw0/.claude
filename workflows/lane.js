@@ -160,7 +160,7 @@ function gateText(task, head) {
 function taskLog(task, head) {
   const others = ['HEAD', ...(task.needs ?? []).map((need) => branches.get(need))];
 
-  return `git log -p --reverse ${head.commit} --not ${others.join(' ')}`;
+  return `git log -p --cc --reverse ${head.commit} --not ${others.join(' ')}`;
 }
 
 function reviewText(task, impl, head, gated) {
@@ -176,9 +176,10 @@ function reviewText(task, impl, head, gated) {
 
 const fixBranch = (head, round) => `${head.branch}-fix${round}`;
 
-// A dependent merges the returned branch, so a fix that names its start instead would be lost.
-function lostFix(fixed, head, round) {
-  const isNew = fixed.branch === fixBranch(head, round) && fixed.commit !== head.commit;
+// A dependent merges the returned branch, so a fix that names its start instead would be lost. A red gate may
+// have failed for a passing reason: then the commit can stay, because the gate runs again.
+function lostFix(fixed, head, round, stage) {
+  const isNew = fixed.branch === fixBranch(head, round) && (stage === 'gate' || fixed.commit !== head.commit);
 
   return isNew ? null : `fix is not on a new commit of ${fixBranch(head, round)}: ${fixed.branch} at ${fixed.commit}`;
 }
@@ -254,7 +255,7 @@ async function runTask(task, at) {
     if (fixed === null) return stop('fix');
     if (fixed.status !== 'DONE') return failure('fix', `fix returned ${fixed.status}`, null);
     const next = isolated ? fixed : { ...fixed, branch: head.branch, workdir: head.workdir };
-    const badFix = unsafeImpl(next) ?? (isolated ? lostFix(next, head, round + 1) : null);
+    const badFix = unsafeImpl(next) ?? (isolated ? lostFix(next, head, round + 1, trouble.stage) : null);
     if (badFix) return failure('fix', badFix, null);
     head = next;
   }
