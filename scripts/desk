@@ -5,7 +5,8 @@
 // desk edit <slug> --after a,b | --no-after — change what a queued request waits for; everything else about it stays.
 // desk cancel <slug> [--finished <commit>] — drop a request; stops its session and keeps its worktree and branch. With the
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
-//   newer one, a branch of the request has commits that the reported one lacks, or the report names no merge for its commits.
+//   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
+//   merge for its commits.
 // desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
 //   requests started from then on; --end deletes it and prints the started requests that are not done yet.
@@ -493,7 +494,7 @@ function readReport(slug, board) {
   return parseReport(text) ?? { kind: 'unusable' };
 }
 
-// Returns undefined when this repo has no such branch.
+// Returns undefined when this repo has no such branch, and also when git cannot read it.
 function readTip(branch) {
   const result = runGit(['show-ref', '--verify', '--hash', `refs/heads/${branch}`]);
 
@@ -1109,6 +1110,25 @@ function readMainCommits(target, root) {
   return [...locals, ...remotes];
 }
 
+function hasCommit(sha, root) {
+  return runGit(['cat-file', '-e', `${sha}^{commit}`], root).status === 0;
+}
+
+// Returns undefined only when git is sure that this repo has no such branch: a damaged one may have commits. Only the exit
+// code 2 of `--exists` says that; git before 2.43 lacks the option, so there a missing branch is refused too.
+function readTipOrRefuse(name, root) {
+  const tip = readTip(name);
+  const isReadable = tip !== undefined && hasCommit(tip, root); // rev-list counts 0 for a commit whose file is empty
+
+  if (isReadable) return tip;
+
+  const isMissing = runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2;
+
+  if (!isMissing) throw new Error(`git cannot read the branch ${name}, so nothing shows that no work is left`);
+
+  return undefined;
+}
+
 // Counts the commits of `tip` that none of the known commits has. A known commit that this repo lacks counts for nothing.
 function countCommits(tip, known, root) {
   const result = runGit(['rev-list', '--count', '--ignore-missing', tip, '--not', ...known], root);
@@ -1135,7 +1155,7 @@ function refuseUnfinished(row, commit, board) {
 
   // A report can name another branch than the one that the desk made for the request.
   for (const name of new Set([branch, `worktree-desk-${slug}`])) {
-    const tip = readTip(name);
+    const tip = readTipOrRefuse(name, root);
     const newer = tip ? countCommits(tip, [sha, ...known], root) : 0;
 
     if (newer > 0) throw new Error(`commits on ${name} that the reported commit of ${slug} does not have: ${newer}`);
@@ -1143,9 +1163,7 @@ function refuseUnfinished(row, commit, board) {
 
   if (isMergeNamed) return;
 
-  const isCommitHere = runGit(['cat-file', '-e', `${sha}^{commit}`], root).status === 0;
-
-  if (!isCommitHere) throw new Error(`this repo does not have the reported commit of ${slug}, so nothing shows that no work is left`);
+  if (!hasCommit(sha, root)) throw new Error(`this repo does not have the reported commit of ${slug}, so nothing shows that no work is left`);
 
   const own = countCommits(sha, known, root);
 
