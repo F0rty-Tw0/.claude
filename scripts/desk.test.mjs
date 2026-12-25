@@ -3041,9 +3041,70 @@ describe('orchestrator role', () => {
     assert.match(rules, /when you first read the line, when the user asks to try again, and in a fresh context/);
     assert.match(rules, /`git branch --show-current`\. When it prints a branch that a `Merged:` line of this repo names after `into`, run `git pull --no-rebase --no-edit origin <branch>` once\. When it prints another branch or nothing, skip the pull/);
     assert.match(rules, /When the pull says `Automatic merge failed` or `Not committing merge`, run `git merge --abort`\. After any other error, change nothing/);
-    assert.match(rules, /When every `Merged:` line names the branch of a pull that worked or is for another repo, and the report has no line `Not merged:`, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
+    assert.match(rules, /When every `Merged:` line names the branch of a pull that worked or is for another repo, the report has no line `Not merged:` and names no other commit or branch made for this request that still needs a merge, and case 1 of "Nothing left to merge" does not hold, run `~\/\.claude\/scripts\/desk cancel <slug>` .* then `~\/\.claude\/scripts\/desk start`/);
     assert.match(body, /`Bash` is for the desk commands, for `spec-shot`, for the commands in "After a merge" and "Small steps",/);
-    assert.match(body, /Cancel only when the user chose it, or as "After a merge" says/);
+    assert.match(body, /Cancel only when the user chose it, or as "After a merge" or "Nothing left to merge" says, or for a queued request/);
+  });
+  it('takes a finished request without work left off the board without a question', () => {
+    const rules = sectionOf('Nothing left to merge');
+    assert.match(rules, /^A finished request \(`ready` or `check`\) with no work left leaves the board without a question/m);
+    assert.match(rules, /Work left is a commit made for the request, in this repo or another one, that is not yet on the branch it is meant for/);
+    assert.match(rules, /when you read its report, and in a fresh context for every such row on the board\. The first case that fits decides/);
+    assert.match(rules, /^2\. The report has a `Merged:` line and no `Not merged:` line, and names no other commit or branch .*: do "After a merge"/m);
+    assert.match(rules, /^3\. A holder is known, .*: move the order, then close it/m);
+    assert.match(rules, /^5\. The report has a line `Nothing to merge:`, .* or the row is `check` and the report says plainly that the request made no commits: close it/m);
+  });
+  it('keeps a finished request with work left, or one the user still wants something from', () => {
+    const rules = sectionOf('Nothing left to merge');
+    assert.match(rules, /^1\. The user wants to keep the row, .* an answer you hold back for it, .* a note that starts with `answer not`, .*: keep it/m);
+    assert.match(rules, /^4\. The report has a `Not merged:` line, or names a commit or branch that still needs a merge: keep it/m);
+    assert.match(rules, /^6\. Anything else: ask/m);
+    assert.match(rules, /A guess is never enough: a matching name, a similar topic, `check` alone, or "nothing changed in the repo" is case 6/);
+    assert.match(rules, /Your own question whether to take the row off does not count/);
+    assert.match(rules, /words that the user wants passed on, .* or a push, a pull request or a merge that the user asked for and the report does not show as done: keep it\. When it has a `Merged:` line, do steps 1 to 3 and 5/);
+    assert.match(rules, /^4\. .* When it has a `Merged:` line too, do "After a merge", which keeps such a row\. For a branch in another repo, say for that branch and repo what `ready` says, also in a `check` row\.$/m);
+    assert.match(rules, /A commit that is already on the default branch of its repo is not left, .* name the missing push/);
+    assert.match(body, /It also lists every request that the user wants to keep on the board/);
+  });
+  it('knows a holder only from a report, and only when it has all the work', () => {
+    const rules = sectionOf('Nothing left to merge');
+    assert.match(rules, /this row's report names no work left on another branch, or in another repo, than the one on its first line/);
+    assert.match(rules, /has the link of the pull request that this row's report gives for its own branch, and this row's report names no later commit; or this row's own report says plainly that the holder has all its work/);
+    assert.match(rules, /`Also holds: <slug>@<commit>` with this row's slug and the commit on the first line of this row's report/);
+    assert.match(rules, /on the board as `ready`, `check`, `working` or `waiting`, or its report has a `Merged:` line and no `Not merged:` line/);
+    assert.match(rules, /When two requests hold each other, close the one that was added first, .* When case 1 keeps the first, it is the holder of the other\. When a holder has a holder itself, close the held row first/);
+  });
+  it('moves the waiting requests to the holder before it closes the row', () => {
+    const rules = sectionOf('Nothing left to merge');
+    const steps = ['Do "After a merge" first', 'scripts/desk edit <queued slug> --after', 'scripts/desk cancel <slug>', 'scripts/desk start', 'Give the user the result'];
+    const places = steps.map((step) => rules.indexOf(step));
+    assert.ok(places.every((place, index) => place > (places[index - 1] ?? 0)), String(places));
+    assert.match(rules, /while the holder is still on the board, merged or not/);
+    assert.match(rules, /The line about this row in its request file then counts for the holder/);
+    assert.match(rules, /When the holder is no longer on the board, or in case 5 when the report says that commits were merged on GitHub, do steps 1 to 3 of "After a merge" for that branch first\. When the pull did not work and a queued request waits for this row, keep the row and say why/);
+    assert.match(rules, /When an edit fails, don't run the cancel\. When an edit or the cancel fails, the row stays: give the printed reason/);
+  });
+  it('says where to find a holder that has left the board', () => {
+    assert.match(sectionOf('Nothing left to merge'), /`~\/\.claude\/scripts\/desk status --all` also shows the requests that have left the board/);
+  });
+  it('sends the old places that offered to cancel to the new rule', () => {
+    assert.match(body, /In case 6 ask whether the work is already merged .*\. In case 6, and in case 4 for a branch of this repo, offer two choices/);
+    for (const state of ['ready', 'check']) {
+      const item = body.split('\n').find((line) => line.startsWith(`- \`${state}\``));
+      assert.match(item, /instead of the rest of this item\. When "Nothing left to merge" closes the row, do that instead of the rest of this item\./, state);
+    }
+    assert.doesNotMatch(body, /offer to cancel (the row|that one too)/);
+    assert.match(sectionOf('After a merge'), /says plainly that a pull request of this request is merged/);
+    assert.match(sectionOf('After a merge'), /Another request whose work this merge brought in: do what "Nothing left to merge" says/);
+  });
+  it('closes a request that the user merged themselves, although its report says that it is not merged', () => {
+    const rules = sectionOf('After a merge');
+    assert.match(rules, /that counts as such a line, and the `Not merged:` line of its report for the branch of that pull request no longer counts, here and in "Nothing left to merge"\./);
+    assert.match(rules, /Unless case 1 there holds, case 3 of "Nothing left to merge" can still close it/);
+  });
+  it('answers about a closed request from its report and makes more work a new request', () => {
+    assert.match(sectionOf('Nothing left to merge'), /`Context from the chat: This goes on from <slug>; its report is <absolute path>, its branch is <branch>\.`/);
+    assert.match(sectionOf('What you never do'), /or a closed request whose report has the answer\. Only questions about the board, and about a closed request whose report has the answer, are yours to answer/);
   });
   it('installs the packages after a pull and does not let a failure hold back the cancel', () => {
     const rules = sectionOf('After a merge');
@@ -3057,14 +3118,20 @@ describe('orchestrator role', () => {
   });
   it('treats a merge by the user like one of a worker and leaves another repo alone', () => {
     const rules = sectionOf('After a merge');
-    assert.match(rules, /When the user says that they merged the pull request of a request themselves, that counts as such a line\. Its branch is the one that the report names as the target of the pull request, else/);
+    assert.match(rules, /When the user says that they merged the pull request of a request themselves, that counts as such a line, .*\. Its branch is the one that the report names as the target of the pull request, else/);
     assert.match(rules, /This does not hold for a request that is `waiting` or `working`: .* Never cancel such a request because of them/);
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
-    assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves, offer to take it off the board all the same, and say that requests behind it then start without the merged code/);
+    assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves only because the pull did not work or was skipped, offer to take it off the board all the same, and say that requests behind it then start without the merged code/);
     assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued, unless "The deciding words" lets you drop the order\./);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
-    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
+    assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, .* To cancel it, also when they ask to drop it, run/);
+  });
+  it('pulls after a merge without a pull request and keeps the row when work is left', () => {
+    const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
+    assert.match(ready, /when it was merged without one, the `Not merged:` line of its report for that branch no longer counts either\. When it was merged on GitHub, do steps 1 to 3 there for the branch it was merged into; when it was merged in this folder, do only step 3, as after a pull that worked; when you can't tell which, ask\./);
+    assert.match(ready, /Then cancel it only when case 1 of "Nothing left to merge" does not hold and the report names no other commit or branch made for this request that still needs a merge\./);
+    assert.match(ready, /When it was merged on GitHub, the pull did not work or was skipped, and a queued request waits for this row, keep the row and say why\./);
   });
   it('does small steps itself and keeps the list closed', () => {
     const rules = sectionOf('Small steps');
@@ -3080,7 +3147,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /Then show the user the command and say why you did not run it/);
     assert.match(rules, /When you can't tell, ask before you send the answer/);
     assert.match(body, /Its handoff also names every small step that still runs or waits for another one, with its command and, when it runs, its output file\. The next chat finishes it; when it can't tell how an install ended, it runs the install again/);
-    assert.match(body, /loses nothing except an answer you hold back .* and, without a handoff, a small step that still waits/);
+    assert.match(body, /loses nothing except an answer you hold back .* and, without a handoff, a small step that still waits and the user's wish to keep a finished request on the board/);
     assert.match(rules, /Give the Bash call a `timeout` of 60000: .* say that it still runs, and once it ends/);
     assert.match(body, /`Read` is for the output of `desk wait` and of a small step that ran in the background,/);
     assert.match(rules, /Never run two small steps at once:.* only when the install before it worked/);
@@ -3242,14 +3309,14 @@ describe('orchestrator role', () => {
     assert.match(rules, /has the line `The chat put this after <slug>, because both touch <files>\.` for it: run `~\/\.claude\/scripts\/desk edit <queued slug>/);
     assert.match(rules, /In every other case the order stays; when the request file has no line for that slug, ask the user/);
     assert.match(rules, /name each decision below `Decided for you:`:\n\n- The mode, only from `auto` to `review`/);
-    assert.match(rules, /nothing is sent again on its own, a row is taken off only as "After a merge" says, and a fault that a report names is offered, not added/);
+    assert.match(rules, /nothing is sent again on its own, a row is taken off only as "After a merge" or "Nothing left to merge" says, and a fault that a report names is offered, not added/);
     const request = sectionOf('A new request');
     for (const line of ['The user wants this after <slug>.', 'This needs the result of <slug>.', 'The chat put this after <slug>, because both touch <files>.']) {
       assert.ok(request.includes(`\`${line}\``), line);
     }
     assert.match(body, /# Order[\s\S]*While the deciding words hold, .* only while that other request is queued or `working`/);
     assert.match(body, /To replace a queued request, because its mode or words change or the user confirms an order that the chat made \(its line is then `The user wants this after <slug>\.`\), add the new one under a new slug first, with the old words and every `Context from the chat:` line except what changes, then move every queued request that waits for the old one with `desk edit`, and only then cancel the old one: a cancelled request holds nothing back/);
-    assert.match(body, /without the deciding words only when the user asks for it, or to replace a request/);
+    assert.match(body, /without the deciding words only when the user asks for it, to replace a request, or as "Nothing left to merge" says/);
     assert.match(body, /To change the mode or the words later, replace the request \(see "Order"\)/);
     assert.match(body, /or for a queued request as "The standing yes" or "Order" says/);
   });
