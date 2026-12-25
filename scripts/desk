@@ -75,8 +75,8 @@ const LOCK_TIMEOUT_MS = 75_000;
 const LOCK_POLL_MS = 50;
 const SHELLS = ['Bash', 'PowerShell'];
 // What no yes of the user allows. A plain push, a pull request or a merge before a yes is refused by auto mode, through
-// the rule Unrequested Push in the user's settings.json. An answer of the desk is such a yes, and so
-// is the standing yes, so no worker may send or save one.
+// the rule Unrequested Push in the user's settings.json. An answer of the desk is such a yes, and so is the standing yes, so
+// no worker may send or save one.
 const DENIED_COMMANDS = [
   'git push *--force*', 'git push -f*', 'git push * -f*', 'git push -uf*', 'git push * -uf*', 'git push * +*',
   'git push *--mirror*', 'git push *--all*',
@@ -587,11 +587,11 @@ function toYesRules(agreement, boardPath) {
 ${toQuote(agreement.text)}
 
 For what these words cover, it is the yes that the git rule and the merge rule ask for, so write no question about it. Where this paragraph differs from those two rules, it wins.
-1. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1. When the repo has neither CI for PRs nor a gate file, run all its test files and name them in the report; when it has none, the check cannot run. Green: push the branch that holds the work (this one, or the one you made for this request in another repo that the words name), open its PR, and merge it as merge rules 3 to 5 say, but take only the steps that the words allow. When they allow no PR or no merge, stop before that step, report \`done\`, and name it in the report as still open. Use \`--admin\` only when the words name every rule and check that GitHub would skip; a check of GitHub that has not ended counts as missing, so don't wait for it. Red, or a check that cannot run: push nothing, merge nothing, and ask.
-2. You may push that branch again, without force, until its PR is merged; a new commit of your own needs a new check, but no new yes. When the target branch has moved, check again. When it conflicts, merge it into that branch, solve the conflict, have the solution reviewed, and check again.
-3. Right before each push and right before the merge, read \`${boardPath}/agreement.json\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: ask as if it had never been given.
-4. Ask all the same when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off (ask only for that; after it, go on at 1); the repo or the target branch is not one that the words name; the PR would bring file changes that were not made for this request; GitHub wants something that the words don't name; or auto mode refuses the step. Commits whose changes the target branch already has are no reason to ask, except in a public repo.
-5. In a public repo, read \`git log -p\` of the commits you would push, and the PR text, before the push: they may not hold the user's words, the name or content of a private repo, or personal data. Take these out first; ask when you can't.
+1. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1. When the repo has neither CI for PRs nor a gate file, run all its test files and name them in the report; when it has none, the check cannot run. Green: push the branch that holds the work (this one, or the one you made for this request in another repo that the words name), open its PR, and merge it as merge rules 3 to 5 say, but take only the steps that the words allow. When they don't allow a PR or a merge at all, stop before that step, report \`done\`, and name it in the report as still open. Before the merge, read the rules and checks of GitHub as merge rule 2 says, and use \`--admin\` only when the words name every rule and check that GitHub would skip; a check of GitHub that has not ended counts as missing, so don't wait for it. Red, or a check that cannot run: push nothing, merge nothing, and ask.
+2. You may push that branch again, without force, until its PR is merged; a new commit of your own needs a new check, but no new yes. When the target branch has moved, check again. When it conflicts, merge the target branch into your branch, solve the conflict, have the solution reviewed, and check again.
+3. Right before each push, before you open the PR and right before the merge, read \`${boardPath}/agreement.json\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: go no step further, and write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says.
+4. Ask all the same, with a question that says that the push, the PR and the merge follow a yes, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off (after it, go on at 1); the repo or the target branch is not one that the words name; the PR would bring file changes that were not made for this request; GitHub wants something that the words don't name; or auto mode refuses the step. Commits whose changes the target branch already has are no reason to ask, except in a public repo.
+5. In a public repo, read \`git log -p -m\` of the commits you would push, the branch name and the PR text before each push: they may not hold the user's words, the name or content of a private repo, or personal data. Take these out of the commits themselves, because a later commit leaves them in the history, and check again; ask when you can't.
 6. In the \`done\` report, name in one line which of GitHub's rules and checks the merge skipped. In a handoff, the standing yes is never used up; it ends only as 3 says.
 
 `;
@@ -812,14 +812,15 @@ function toLaunchPrompt({ slug, mode }, agreement, board) {
 
 The user's standing yes, saved on ${agreement.savedOn} for all requests, in their own words:
 ${toQuote(agreement.text)}
-It covers only the steps that these words allow, for the finished work of this request, as the request file says.`;
+It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when \`${toSlashes(toAgreementPath(board))}\` is missing or holds other words, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet.`;
 }
 
-function launchRow(row, { target, branches, agreement }, board) {
+function launchRow(row, { target, branches }, board) {
   const { slug } = row;
   const name = `desk-${slug}`;
   const text = readRequestText(row, board);
   const baseSha = readHead(board.root);
+  const agreement = readAgreement(board); // for each launch, because the user can end it during a start
   const prompt = toLaunchPrompt(row, agreement, board);
   const settings = JSON.stringify(toSettings(slug, branches));
   const args = ['--bg', '--worktree', name, '--name', name, '--permission-mode', 'auto', '--settings', settings, prompt];
@@ -853,7 +854,7 @@ function startQueued(board) {
     return;
   }
 
-  const pushRules = { target, branches: readProtectedBranches(target, board.root), agreement: readAgreement(board) };
+  const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
   const startedRows = board.rows.filter((row) => row.stored === 'started');
   const sessions = readSessions(startedRows);
   const states = readRows(startedRows, sessions, board).map(({ state }) => state);
@@ -866,7 +867,7 @@ function startQueued(board) {
       continue;
     }
 
-    const sessionId8 = launchRow(row, pushRules, board);
+    const sessionId8 = launchRow(row, pushTargets, board);
 
     states.push('working');
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
@@ -1157,18 +1158,26 @@ function findUnfinished(board) {
   return board.rows.filter(({ slug, stored }) => stored === 'started' && readReport(slug, board)?.kind !== 'done');
 }
 
-function endAgreement(board) {
+// Deletes the words before it takes the lock or reads the board, so that a hung start or a damaged file cannot keep the yes
+// alive. The list needs the lock: a start that runs now may still launch a request.
+function endAgreement(root) {
   try {
-    retryWhileBusy(() => rmSync(toAgreementPath(board)));
+    retryWhileBusy(() => rmSync(toAgreementPath({ dir: findBoardDir(root) })));
   } catch (error) {
     if (error.code === 'ENOENT') throw new Error('there is no standing yes');
 
     throw error;
   }
 
-  const slugs = findUnfinished(board).map(({ slug }) => slug);
+  process.stdout.write('ended\n');
 
-  process.stdout.write(`${['ended', ...slugs].join('\n')}\n`);
+  const isListed = tryStep(() => withBoard(root, (board) => {
+    const lines = findUnfinished(board).map(({ slug }) => `${slug}\n`);
+
+    process.stdout.write(lines.join(''));
+  }));
+
+  if (!isListed) process.stderr.write('desk: the started requests are not listed; see desk status\n');
 }
 
 function saveAgreement(board, text) {
@@ -1186,7 +1195,7 @@ function agree(args) {
   const root = findRoot();
 
   if (values.end) {
-    withBoard(root, endAgreement);
+    endAgreement(root);
 
     return;
   }

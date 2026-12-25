@@ -2301,6 +2301,9 @@ process.kill = () => {
     await addAll(w, ['abc']);
     assert.equal((await w.desk(['status'])).stdout, `abc  queued  auto\n1 queued\n${line}`);
 
+    const env = { TZ: 'Pacific/Kiritimati' }; // 14 hours ahead, so it is the next day there
+    assert.match((await w.desk(['status'], { env })).stdout, /^standing yes of 2026-03-05: /m);
+
     await w.desk(['agree', '--end']);
     assert.equal((await w.desk(['status'])).stdout, 'abc  queued  auto\n1 queued\n');
   });
@@ -2345,7 +2348,7 @@ process.kill = () => {
     const prompts = launches(w).map(({ args }) => args[9]);
     const ending = [
       '', "The user's standing yes, saved on 2026-03-04 for all requests, in their own words:", `> ${AGREEMENT}`,
-      'It covers only the steps that these words allow, for the finished work of this request, as the request file says.',
+      `It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when \`${agreementPath(w).replaceAll('\\', '/')}\` is missing or holds other words, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet.`,
     ];
     const requestPath = (slug) => w.requestPath(slug).replaceAll('\\', '/');
     assert.equal(prompts[0], [`/flow --auto Read ${requestPath('abc')} and carry it out.`, ...ending].join('\n'));
@@ -2374,11 +2377,11 @@ process.kill = () => {
     const agreementFile = agreementPath(w).replaceAll('\\', '/');
     assert.ok(rules.startsWith(`\nStanding yes: the user gave this yes for all requests; it was saved on 2026-03-04, in these words:\n> ${AGREEMENT}\n\nFor what these words cover,`), rules);
     assert.match(rules, /it is the yes that the git rule and the merge rule ask for, so write no question about it\. Where this paragraph differs from those two rules, it wins\.$/m);
-    assert.match(rules, /^1\. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1\. .*run all its test files .*when it has none, the check cannot run\. Green: push .*take only the steps that the words allow\. .*`--admin` only when the words name every rule and check that GitHub would skip; .*Red, or a check that cannot run: push nothing, merge nothing, and ask\.$/m);
-    assert.match(rules, /^2\. You may push that branch again, without force, until its PR is merged; .*When it conflicts, .*have the solution reviewed, and check again\.$/m);
-    assert.ok(rules.includes(`\n3. Right before each push and right before the merge, read \`${agreementFile}\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: ask as if it had never been given.\n`), rules);
-    assert.match(rules, /^4\. Ask all the same when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off .*not one that the words name; .*file changes that were not made for this request; .*auto mode refuses the step\. .*except in a public repo\.$/m);
-    assert.match(rules, /^5\. In a public repo, read `git log -p` of the commits you would push, and the PR text, before the push: .*Take these out first; ask when you can't\.$/m);
+    assert.match(rules, /^1\. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1\. .*run all its test files .*when it has none, the check cannot run\. Green: push .*take only the steps that the words allow\. When they don't allow a PR or a merge at all, stop before that step, .*read the rules and checks of GitHub as merge rule 2 says, and use `--admin` only when the words name every rule and check that GitHub would skip; .*Red, or a check that cannot run: push nothing, merge nothing, and ask\.$/m);
+    assert.match(rules, /^2\. You may push that branch again, without force, until its PR is merged; .*When the target branch has moved, check again\. When it conflicts, merge the target branch into your branch, .*have the solution reviewed, and check again\.$/m);
+    assert.ok(rules.includes(`\n3. Right before each push, before you open the PR and right before the merge, read \`${agreementFile}\`. When it is missing, can't be read, or its \`text\` is no longer the words above, the standing yes has ended: go no step further, and write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says.\n`), rules);
+    assert.match(rules, /^4\. Ask all the same, with a question that says that the push, the PR and the merge follow a yes, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off .*not one that the words name; .*file changes that were not made for this request; GitHub wants something that the words don't name; .*auto mode refuses the step\. .*except in a public repo\.$/m);
+    assert.match(rules, /^5\. In a public repo, read `git log -p -m` of the commits you would push, the branch name and the PR text before each push: .*the name or content of a private repo, or personal data\. Take these out of the commits themselves, .*and check again; ask when you can't\.$/m);
     assert.match(rules, /^6\. In the `done` report, name in one line which of GitHub's rules and checks the merge skipped\. In a handoff, the standing yes is never used up; it ends only as 3 says\.$/m);
     assert.match(text, /## Standing grants\nNo autonomy: every question waits for the user\. Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.\n$/);
     assert.equal(isGranted(text), false);
@@ -2416,10 +2419,45 @@ process.kill = () => {
 
     const [started, agreed] = await duringLaunch(w, ['agree'], AGREEMENT);
 
+    assert.ok(existsSync(join(w.fake, 'finds-lock')));
     assert.deepEqual([started.status, agreed.stdout], [0, 'agreed\n'], started.stderr);
     assert.equal(readAgreement(w).text, AGREEMENT);
     for (const slug of ['abc', 'bbb']) assert.ok(!w.requestFile(slug).includes(AGREEMENT), slug);
   });
+
+  it('agree --end during a start holds for the next launch and names every request that start makes', async () => {
+    const w = world();
+    await addAll(w, ['abc', 'bbb']);
+    writeAgreement(w);
+
+    const [started, ended] = await duringLaunch(w, ['agree', '--end']);
+
+    assert.equal(started.status, 0, started.stderr);
+    assert.deepEqual(ended, { status: 0, stdout: 'ended\nabc\nbbb\n', stderr: '' });
+    assert.ok(w.requestFile('abc').includes(AGREEMENT));
+    assert.ok(!w.requestFile('bbb').includes(AGREEMENT));
+    assert.ok(!launches(w)[1].args[9].includes(AGREEMENT));
+  });
+
+  for (const [name, prepare, reason] of [
+    ['the board is locked', (w) => writeFileSync(join(w.dir, 'lock'), String(process.pid)), /holds the board/],
+    ['board.json is damaged', (w) => writeFileSync(join(w.dir, 'board.json'), '[{'), /board\.json/],
+    ['a report cannot be read', (w) => mkdirSync(join(w.dir, 'reports', 'abc.md'), { recursive: true }), /EISDIR|EPERM|EACCES/],
+  ]) {
+    it(`agree --end ends the standing yes also when ${name}, and says that the list is missing`, async () => {
+      const w = world();
+      writeBoard(w, [startedRow(w, 'abc', '00000001')]);
+      writeAgreement(w);
+      prepare(w);
+
+      const r = await w.desk(['agree', '--end'], { env: { DESK_LOCK_TIMEOUT_MS: '200' } });
+
+      assert.deepEqual([r.status, r.stdout], [0, 'ended\n']);
+      assert.match(r.stderr, reason);
+      assert.match(r.stderr, /the started requests are not listed; see desk status\n$/);
+      assert.equal(existsSync(agreementPath(w)), false);
+    });
+  }
 });
 
 describe('orchestrator role', () => {
@@ -2612,16 +2650,20 @@ describe('orchestrator role', () => {
   it('ends a standing yes at once and names the requests that still run', () => {
     const rules = sectionOf('The standing yes');
     assert.match(rules, /takes it back, run `~\/\.claude\/scripts\/desk agree --end` at once\. Name the started requests it prints, say that they look before their next push or merge, and offer to cancel/);
-    assert.match(rules, /hold back the push or merge of one request that is working, .* at once, and say that this stops all requests for now\. .* then save the same text again and say so\. A queued request: cancel it and add it under a new slug/);
+    assert.match(rules, /When it prints an error without `ended`, the yes may still hold: say so at once/);
+    assert.match(rules, /When they take back only a part, end it all the same and propose a text for the rest/);
+    assert.match(rules, /New words replace the old ones\. .* Saving exactly the same words again also gives them back to workers that still run/);
+    assert.match(rules, /In a fresh context, say in one line that a standing yes holds and since when/);
+    assert.match(rules, /hold back the push or merge of one request that is working, .* at once, and say that this stops all requests for now, and that those which start meanwhile will ask each time\. .* then save the same text again and say so\. A queued request: cancel it, without a question, and add it under a new slug with its old words and these below them/);
     assert.match(rules, /only the text that you read from `agreement\.json` yourself, as above, goes back/);
-    assert.match(body, /A standing yes that you ended only for now is listed as a question too, with its full text; the next chat shows the text and saves it again only after a yes/);
+    assert.match(body, /A standing yes that you ended only for now is listed as a question too, with its full text; the next chat shows the text and saves it again only after a yes\. Words that a working request has yet to get are listed too, and the next chat passes them on first/);
   });
   it('does not ask for what a standing yes covers, but shows every question of a worker', () => {
     const rules = sectionOf('The standing yes');
     assert.match(rules, /It counts for requests that start afterwards\. A worker's `blocked` question is always shown, also one about a push or a merge/);
     assert.match(rules, /Don't ask on your own for a push or a merge that it covers, and don't offer one/);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
-    assert.match(ready, /Leave out the push, the pull request and the merge when `requests\/<slug>\.md` has a line that starts with `Standing yes:`, unless the report says what is still open\./);
+    assert.match(ready, /Leave out the push, the pull request and the merge while `desk status` shows a standing yes and `requests\/<slug>\.md` has the line `Stop after: REVIEW, then only what the standing yes below allows\.`, unless the report says what is still open\./);
     assert.match(sectionOf('After a merge'), /The user's yes to the merge, also a standing one, covers this cancel/);
   });
   it('says what to do with replaced and never merges itself', () => {
