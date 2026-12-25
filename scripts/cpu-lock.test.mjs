@@ -1,18 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 
 const LOCK_SCRIPT = join(import.meta.dirname, 'cpu-lock');
 const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
+// Own slice: the memory cases must not lower the ceiling of real jobs.
+const SLICE = `cpulocktest${process.pid}.slice`;
 // CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
 // Slot env dropped too: a suite run under cpu-lock gate inherits BUILD_SLOT_HELD and would bypass the slots.
 const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, ...outer } = process.env;
 // Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
 // BUILD_MEM_FLOOR_GB=0 is a plan addition to spec 1.1: on a machine under 6 GB free every case would queue and time out.
-const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0' };
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0', CPU_LOCK_SLICE: SLICE };
+const noUserManager = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status !== 0 && 'no systemd user manager';
 const call = (secs, ...args) => spawnSync('timeout', [String(secs), LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 // 1 s for calls that must block; 3 s for calls that must finish, so a slow start under load is no flake.
 const run = (...args) => call(1, ...args);
@@ -43,7 +46,11 @@ async function untilQueued(child) {
 const stampMs = (name) => Number(readFileSync(join(dir, name), 'utf8'));
 
 describe('cpu-lock', () => {
-  after(() => rmSync(dir, { recursive: true, force: true }));
+  after(() => {
+    rmSync(dir, { recursive: true, force: true });
+    spawnSync('systemctl', ['--user', 'stop', SLICE], { stdio: 'ignore' });
+    spawnSync('systemctl', ['--user', 'revert', SLICE], { stdio: 'ignore' });
+  });
 
   it('WHEN a gate command runs THEN a second gate runs alongside and a bench waits, saying so', async () => {
     const gate = spawn(LOCK_SCRIPT, ['gate', 'sleep', '2'], { env });
@@ -135,4 +142,54 @@ describe('cpu-lock', () => {
     assert.ok(stampMs('b.start') >= stampMs('bench.end'), 'the queued gate ran before the bench finished');
     await Promise.all([benchExit, firstExit]);
   }); // red before the change: B never queues (no slots), the queued wait times out
+
+  it('WHEN a gate or a bench runs THEN CMD is in the shared slice, outside the scope of its caller', { skip: noUserManager }, () => {
+    for (const mode of ['gate', 'bench']) assert.match(runOk(mode, 'cat', '/proc/self/cgroup').stdout, new RegExp(`/${SLICE}/`), mode);
+  });
+
+  it('WHEN CMD outgrows the memory ceiling THEN only CMD is killed and its caller goes on', { skip: noUserManager }, () => {
+    const grow = `${LOCK_SCRIPT} gate ${process.execPath} -e 'Buffer.alloc(600 * 1024 * 1024, 1); console.log("survived")'; echo "caller alive, exit $?"`;
+    const r = spawnSync('timeout', ['10', 'bash', '-c', grow], { env: { ...env, CPU_LOCK_MEM_MAX: '300M', CPU_LOCK_SWAP_MAX: '0' }, encoding: 'utf8' });
+    assert.doesNotMatch(r.stdout, /survived/);
+    assert.match(r.stdout, /caller alive, exit 1(37|43)/);
+  });
+
+  it('WHEN no ceiling is given THEN it is 60% of RAM; a later override wins, also after the slice stopped', { skip: noUserManager }, () => {
+    const ceiling = () => Number(spawnSync('systemctl', ['--user', 'show', SLICE, '-p', 'MemoryMax', '--value'], { encoding: 'utf8' }).stdout);
+    const { CPU_LOCK_MEM_MAX, ...plain } = env;
+    spawnSync(LOCK_SCRIPT, ['gate', 'true'], { env: plain });
+    assert.ok(Math.abs(ceiling() / totalmem() - 0.6) < 0.01, `ceiling is ${ceiling()}`);
+    spawnSync('systemctl', ['--user', 'stop', SLICE]);
+    spawnSync(LOCK_SCRIPT, ['gate', 'true'], { env: { ...env, CPU_LOCK_MEM_MAX: '300M' } });
+    assert.equal(ceiling(), 300 * 1024 * 1024);
+  });
+
+  it('WHEN the caller of a bench is stopped THEN the lock stays taken for as long as CMD runs', { skip: noUserManager }, async () => {
+    const terminal = `cpulocktest-terminal-${process.pid}.scope`;
+    const bench = spawn('systemd-run', ['--user', '--scope', '-q', '--collect', `--unit=${terminal}`, LOCK_SCRIPT, 'bench', 'sleep', '2'], { env });
+    const exited = exitOf(bench);
+    await untilBenchWaits();
+    await sleep(200);
+    spawnSync('systemctl', ['--user', 'stop', terminal]);
+    assert.ok(held(), 'CMD outlived its lock');
+    await exited;
+  }); // red on the first version: flock sat in the scope of the terminal, CMD in its own
+
+  it('WHEN CMD holds dollar signs THEN it reaches the shell exactly as typed', () => {
+    const script = 'dir=/safe; echo "${dir}/x $dir ${REF}"; [ "$$" -gt 1 ] && echo pid-ok';
+    for (const mode of ['gate', 'bench']) {
+      const r = spawnSync('timeout', ['3', LOCK_SCRIPT, mode, 'bash', '-c', script], { env: { ...env, REF: '$(echo injected)' }, encoding: 'utf8' });
+      assert.equal(r.stdout, '/safe/x /safe $(echo injected)\npid-ok\n', mode);
+    }
+  }); // red on the first version: systemd-run expanded ${dir} to nothing, so "${dir}/*" became "/*"
+
+  it('WHEN CMD holds a secret THEN the scope description, which systemd logs, does not', { skip: noUserManager }, () => {
+    const r = runOk('gate', 'sh', '-c', ': canary-secret; systemctl --user show -p Description --value "$(sed "s#.*/##" /proc/self/cgroup)"');
+    assert.equal(r.stdout.trim(), 'cpu-lock gate');
+  });
+
+  it('WHEN there is no systemd user manager THEN CMD still runs, with its own exit code', () => {
+    const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'sh', '-c', 'echo ran; exit 3'], { env: { ...env, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/none` }, encoding: 'utf8' });
+    assert.deepEqual([r.status, r.stdout.trim()], [3, 'ran']);
+  });
 });
