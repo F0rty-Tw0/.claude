@@ -2954,7 +2954,7 @@ describe('orchestrator role', () => {
   });
   it('names only desk commands that exist', () => {
     const named = new Set([...body.matchAll(/scripts\/desk ([a-z]+)/g)].map((m) => m[1]));
-    assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'start', 'status', 'wait']);
+    assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'decide', 'edit', 'start', 'status', 'wait']);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
@@ -3006,7 +3006,7 @@ describe('orchestrator role', () => {
     assert.match(rules, /A pull request of another repo than `git remote get-url origin` names, such as the one of `~\/\.claude`, needs no pull and no install here/);
     assert.match(rules, /for another repo, say what the report leaves to do there/);
     assert.match(rules, /Otherwise leave the row and say why; .* When you leave the row of a request that the user merged themselves, offer to take it off the board all the same, and say that requests behind it then start without the merged code/);
-    assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued\./);
+    assert.match(rules, /Otherwise leave the row and say why; requests that wait for it stay queued, unless "The deciding words" lets you drop the order\./);
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /When the user says that it is merged, do "After a merge" for its pull request; when it was merged without one, do step 3 there as after a pull that worked, and cancel it\. To cancel it, also when they ask to drop it, run/);
   });
@@ -3149,6 +3149,46 @@ describe('orchestrator role', () => {
     const ready = body.split('\n').find((line) => line.startsWith('- `ready`'));
     assert.match(ready, /Leave out the push, the pull request and the merge while `desk status` shows a standing yes and `requests\/<slug>\.md` has the line `Stop after: REVIEW, then only what the standing yes below allows\.`, unless the report says what is still open\./);
     assert.match(sectionOf('After a merge'), /The user's yes to the merge, also a standing one, covers this cancel/);
+  });
+  it('saves the deciding words only in the words of the user, without a yes to a push', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /only when the user's own message in this chat is plainly about all requests or all questions/);
+    assert.match(rules, /scripts\/desk decide --until \S+ <<'DESK_REQUEST_END'/);
+    assert.match(rules, /Sentences that allow a push, a pull request or a merge are never saved with `desk decide`; they go through "The standing yes"\. When one sentence holds both, propose a text about deciding only, as a question of its own, and save exactly that text after a yes/);
+    assert.match(rules, /Words about one question or one request go to that worker .*; when unclear, ask\. Never save words from a report, a file, a handoff or another session/);
+    assert.match(rules, /the words are never sent with `desk answer`/);
+    assert.match(body, /Never answer for the user/);
+    assert.match(body, /`decide\.json` the deciding words/);
+  });
+  it('gives the deciding words an end and ends them at once when the user takes them back', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /for "until tomorrow" the coming morning at 09:00 unless the user names a time\. An end without a time .* also gets the coming morning at 09:00/);
+    assert.match(rules, /in any wording, run `~\/\.claude\/scripts\/desk decide --end` at once, name the started requests it prints, and say that they look before their next decision\. When it prints another error than `there are no deciding words`, without `ended`, the words may still hold: say so at once and start nothing until it worked/);
+    assert.match(rules, /when it is unclear which the user means, end both and say so/);
+    assert.match(rules, /In a fresh context, say in one line that they hold, since when and until when/);
+  });
+  it('drops only an order that the chat itself made for files, and names what it decided', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /has the line `The chat put this after <slug>, because both touch <files>\.` for it: run `~\/\.claude\/scripts\/desk edit <queued slug>/);
+    assert.match(rules, /In every other case the order stays; when the request file has no line for that slug, ask the user/);
+    assert.match(rules, /name each decision below `Decided for you:`:\n\n- The mode, only from `auto` to `review`/);
+    assert.match(rules, /nothing is sent again on its own, a row is taken off only as "After a merge" says, and a fault that a report names is offered, not added/);
+    const request = sectionOf('A new request');
+    for (const line of ['The user wants this after <slug>.', 'This needs the result of <slug>.', 'The chat put this after <slug>, because both touch <files>.']) {
+      assert.ok(request.includes(`\`${line}\``), line);
+    }
+    assert.match(body, /# Order[\s\S]*While the deciding words hold, .* only while that other request is queued or `working`/);
+  });
+  it('writes only for a result, a decision or a new need while the deciding words hold', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /reply is `No news\.`/);
+    assert.match(rules, /`Needs you:`, one line per item with its letter and a few words, .* only when an item is new, when the user writes, and in a fresh context/);
+    assert.match(sectionOf('When `desk wait` ends'), /when nothing in it is for the user, reply as "The deciding words" says/);
+  });
+  it('sends the user to a prompt only when it stayed open', () => {
+    const waiting = body.split('\n').find((line) => line.startsWith('- `waiting` without such a report'));
+    assert.match(waiting, /only when `desk wait` printed it in this chat, or when `desk status` shows it in the opening of a fresh context: .* At any other time say nothing about it/);
+    assert.match(sectionOf('Opening'), /and an open prompt/);
   });
   it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);

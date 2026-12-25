@@ -10,18 +10,20 @@
 // desk decide [--until <local time>] [--end] — save the user's deciding words, which come on stdin: requests started from then
 //   on decide their open questions themselves, but never a push or a merge. They end at that time, or with --end as in agree.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
-//   `replaced`. It says nothing of a waiting request that only wakes for a moment, nor of a prompt that ends soon by itself. Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That
-//   stops only the process; an answer wakes the session again.
+//   `replaced`. It says nothing of a waiting request that only wakes for a moment, nor of a prompt that soon ends by itself.
+//   Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That stops only the
+//   process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
-// board.json (rows in queue order), seen.json (the state last shown per slug, and the question of a waiting one), waiter (token of the newest wait), lock
-// (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of a wait that closes sessions; status takes no
-// lock), agreement.json (the standing yes, if there is one; workers read it before each push and merge), decide.json (the
-// deciding words, if there are any; workers read it before each decision),
+// board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one), waiter
+// (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
+// a wait that closes sessions; status takes no lock), agreement.json (the standing yes, if there is one; workers read it
+// before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way).
 // States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
-// (pause between two rounds of wait), DESK_PROMPT_GRACE_MS (how long a prompt is open before wait reports it), DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
+// (pause between two rounds of wait), DESK_PROMPT_GRACE_MS (how long a prompt is open before wait reports it),
+// DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
 // stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
 // Exit 0 done (a cleanup that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
@@ -407,7 +409,7 @@ function dropLock(path) {
   }
 }
 
-// Runs the action on a board that no other add, start, cancel, answer or closing wait can touch meanwhile.
+// Runs the action on a board that no other changing command or closing wait can touch meanwhile.
 function withBoard(root, action) {
   const lockPath = join(findBoardDir(root), 'lock');
 
