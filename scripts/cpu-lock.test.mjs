@@ -188,6 +188,18 @@ describe('cpu-lock', () => {
     assert.equal(r.stdout.trim(), 'cpu-lock gate');
   });
 
+  it('WHEN a call is nested THEN it stays in the scope of its parent', { skip: noUserManager }, () => {
+    const [parent, nested] = runOk('gate', 'sh', '-c', `cat /proc/self/cgroup; ${LOCK_SCRIPT} gate cat /proc/self/cgroup`).stdout.trim().split('\n');
+    assert.match(parent, new RegExp(`/${SLICE}/`));
+    assert.equal(nested, parent);
+  });
+
+  it('WHEN the ceiling cannot be set THEN CMD runs without one and cpu-lock says so', { skip: noUserManager }, () => {
+    const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'echo', 'ran'], { env: { ...env, CPU_LOCK_MEM_MAX: '18GB' }, encoding: 'utf8' });
+    assert.deepEqual([r.status, r.stdout.trim()], [0, 'ran']);
+    assert.match(r.stderr, /running without a memory ceiling/);
+  });
+
   it('WHEN there is no systemd user manager THEN CMD still runs, with its own exit code', () => {
     const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'sh', '-c', 'echo ran; exit 3'], { env: { ...env, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/none` }, encoding: 'utf8' });
     assert.deepEqual([r.status, r.stdout.trim()], [3, 'ran']);

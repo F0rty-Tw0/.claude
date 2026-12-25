@@ -5,8 +5,9 @@
 #          gate mode queues for a build slot first (scripts/build-slot; BUILD_SLOT_OFF=1 skips it).
 # Replaces "perf start?" / "perf done" messages for the wait itself; the lock frees when CMD exits.
 # Memory: CMD runs in a systemd scope of its own, and all of them share one slice with a memory ceiling.
-# Over it, the kernel kills the biggest job in the slice (exit 137 or 143), which need not be the one that
-# grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
+# Over it, the kernel kills the biggest process in the slice (exit 137 or 143), which need not be in the job
+# that grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
+# A bench outlives its terminal for the same reason, and keeps the lock until CMD exits.
 # Files a job leaves in a tmpfs /tmp still count. No systemd user manager → CMD runs without a ceiling.
 # Every call sets the ceiling again, for the jobs already running too:
 #   CPU_LOCK_MEM_MAX   ceiling for all jobs together (default 60% of RAM; infinity: none, until the next call)
@@ -58,6 +59,8 @@ if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version 
   mem_max="${CPU_LOCK_MEM_MAX:-$(awk '/^MemTotal:/ { printf "%dK", $2 * 0.6 }' /proc/meminfo)}"
   if systemctl --user set-property --runtime "$slice" "MemoryMax=$mem_max" "MemorySwapMax=${CPU_LOCK_SWAP_MAX:-2G}" 2>/dev/null; then
     scope=(systemd-run --user --scope --quiet --collect --expand-environment=no --description="cpu-lock $mode" --slice="$slice" --)
+  else
+    echo "cpu-lock: cannot set the limits of $slice, running without a memory ceiling" >&2
   fi
 fi
 export CPU_LOCK_HELD=1
