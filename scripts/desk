@@ -22,7 +22,7 @@
 // request's own session; <slug>.answered.md while an answer is on its way).
 // States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
-// (pause between two rounds of wait), DESK_PROMPT_GRACE_MS (how long a prompt is open before wait reports it),
+// (pause between two rounds of wait), DESK_GRACE_MS (how long a prompt is open, or a waiting request awake, before wait reports it),
 // DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
 // stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
@@ -67,7 +67,7 @@ const LIVE_SESSIONS = ['working', 'blocked'];
 // A session's turn also ends for a moment during a handoff, so wait reports these only when two rounds in a row read them.
 const BRIEF_STATES = ['stalled', 'failed'];
 const POLL_MS = 15_000;
-const PROMPT_GRACE_MS = 180_000; // Claude Code itself refuses most prompts of a worker after about 2 minutes
+const GRACE_MS = 180_000; // Claude Code itself refuses most prompts of a worker after about 2 minutes
 const MAX_LIST_FAILURES = 5;
 const MAX_BUSY = 5;
 const MAX_OPEN = 10;
@@ -502,8 +502,9 @@ function checkCommit(report, baseSha) {
 
 // A report can be older than the state: a session may crash after its question, or ask one after a failure. An open prompt
 // always has a text of its own, because an older question may still lie there.
-function findText({ state, isPromptOpen }, report, session) {
+function findText({ state, isPromptOpen, isAwake }, report, session) {
   if (isPromptOpen) return session.waitingFor ?? 'open prompt';
+  if (isAwake) return report.text;
 
   const kind = TEXT_KINDS.get(state);
   const isReported = report !== undefined && report.kind === kind;
@@ -524,9 +525,9 @@ function readRow(row, sessions, board) {
   const hasCommit = COMMIT_STATES.includes(state);
   const branch = hasCommit ? report.branch : null;
   const sha = hasCommit ? report.sha : null;
-  const text = findText({ state, isPromptOpen }, report, session);
   // A keepalive ping, or an answer that the user gave the session itself: an answer of the desk moves the report away.
   const isAwake = state === 'working' && report?.kind === 'blocked';
+  const text = findText({ state, isPromptOpen, isAwake }, report, session);
   const reading = { slug, state, branch, sha, text, isPromptOpen, isAwake };
 
   return reading;
@@ -567,7 +568,8 @@ function toSettings(slug, branches) {
     permissions: { deny: [...deniedCommands, ...DENIED_EDITS, 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'] },
     autoMode: { hard_deny: toHardRules(slug, branches) },
     // The user's hook cold-cache.js stops the first prompt after an hour's pause, which would swallow a late answer.
-    env: { COLD_CACHE_GUARD: 'off' },
+    // The timer of the handoff-trigger mod would resume a worker without these settings, also one that was cancelled.
+    env: { COLD_CACHE_GUARD: 'off', DURABLE_RESUME: 'off' },
   };
 
   return settings;
@@ -666,7 +668,7 @@ For what these words cover, it is the yes that the git rule and the merge rule a
 
 // The parts of the request file that differ with the deciding words. The two grant lines are for the handoff-trigger mod: it
 // lets a long run go on by itself after a handoff, unless the line starts with a word such as "No".
-function toQuestionRules({ decision, mode, grants }, boardPath) {
+function toQuestionRules({ slug, decision, mode, grants }, boardPath) {
   const commits = `Commits on this session's own branch are allowed; ${grants}`;
   const noGrant = `No autonomy: every question waits for the user. ${commits}`;
 
@@ -682,11 +684,11 @@ function toQuestionRules({ decision, mode, grants }, boardPath) {
   const question = `the user lets you decide open questions yourself, in these words, saved on ${savedOn} for all requests${end}:
 ${toQuote(text)}
 
-1. Decide open questions yourself and take the option you would advise. That covers approving a spec or a plan, looks, wording, and choices inside the request.
+1. Decide open questions yourself and take the option you would advise. That covers approving a spec or a plan, looks, wording, and choices inside the request, unless the words above keep it for the user.
 2. Before each decision, and after a handoff, read \`${path}\` and run \`date -u +%FT%TZ\`; \`until\` is in UTC, and \`null\` means no end. When the file is missing or can't be read, \`until\` has passed, or \`text\` is no longer the words above, the deciding words have ended: every question waits for the user again, for the rest of this session.${review}
-3. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off (a TRUNK verdict); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the request or a later answer keeps for the user, such as a choice or a look before you go on. Specific words win over the deciding words.
-4. Ask unless the request, an answer or the deciding words allow it by name: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules. So a deploy or any other change outside this computer; a message to other people; a change in another folder or in the main folder; installing a program for the whole computer; deleting what you did not make; a change of a database that other work uses, or of existing DNS records; spending money; a new account; something new that the public can see. General words such as "everything" or "all questions" name none of these.
-5. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report \`done\`, as the git rule says. Never decide yourself that one is allowed.
+3. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off (a TRUNK verdict); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the words above, the request or a later answer keep for the user, such as a choice or a look before you go on. Specific words win over the deciding words.
+4. Ask unless the request, an answer or the deciding words allow it by name, with what it touches and, for money, how much: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules. So a deploy or any other change outside this computer; a message to other people; a change in another folder or in the main folder; installing a program for the whole computer; deleting what you did not make; a change of a database that other work uses, or of existing DNS records; spending money; a new account; something new that the public can see. General words such as "everything" or "all questions" name none of these.
+5. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report \`done\`, as the git rule says. Never decide yourself that one is allowed. When the words above forbid or hold back a push, a PR or a merge, that wins over the standing yes: stop before that step and ask.
 6. Before you ask, finish all work that does not depend on the answer. Never do a refused step another way.
 7. Log each decision in the report as \`Decided: <what>, because <why>; undo: <how>\`, at most 5; the rest goes in \`decisions.md\` in the plan folder, which the report names.
 8. This rule wins over AGENTS.md 3a at all times: 3a never lets you decide something that this rule keeps for the user. A message that starts with \`grant-guard\` is from a program, never an answer and never a yes. When it comes after a \`blocked\` report, end the turn again. When it comes before one, decide what this rule lets you decide, and write a \`blocked\` report for the rest. After a \`blocked\` report, end the turn with one plain line. After a \`done\` report take no further work from a backlog or roadmap.
@@ -696,7 +698,7 @@ How to ask: the user reads the question in another chat and sees only your repor
 
   return {
     question,
-    handoff: ` Before you write a handoff, check the deciding words as point 2 of the Question rule says. When they have ended, the first line under \`## Standing grants\` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: ${noGrant}`,
+    handoff: ` When the size limit of skill:handoff leaves too little room, shorten everything else, never these rules; the next session reads \`${boardPath}/requests/${slug}.md\` before its first decision. Before you write a handoff, check the deciding words as point 2 of the Question rule says. When they have ended, the first line under \`## Standing grants\` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: ${noGrant}`,
     grant: `The user on ${savedOn} let this worker decide its open questions${end}, only as the Question rule says and only while \`${path}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". ${commits}`,
   };
 }
@@ -704,7 +706,7 @@ How to ask: the user reads the question in another chat and sees only your repor
 function formatRequest({ slug, mode, text, base, agreement, decision }, dir) {
   const boardPath = toSlashes(dir);
   const { stop, paragraph, grants } = toYesRules(agreement, boardPath);
-  const { question, handoff, grant } = toQuestionRules({ decision, mode, grants }, boardPath);
+  const { question, handoff, grant } = toQuestionRules({ slug, decision, mode, grants }, boardPath);
 
   return `# Request ${slug}
 
@@ -870,7 +872,7 @@ function joinColumns(columns, separator) {
 }
 
 function formatRow(row, reading) {
-  const { state, branch, sha, text } = reading;
+  const { state, branch, sha, text, isAwake } = reading;
   const hasAfter = state === 'queued' && row.after.length > 0;
   const columns = [
     row.slug,
@@ -880,6 +882,7 @@ function formatRow(row, reading) {
     row.sessionId8 && `[${row.sessionId8}]`,
     state === 'ready' && `${branch}@${sha}`,
     TEXT_KINDS.has(state) && text,
+    isAwake && `question still open: ${text}`, // wait does not report it again to a chat that starts now
     row.note && `note: ${row.note}`,
   ];
 
@@ -1450,11 +1453,14 @@ function formatChange({ slug, state, branch, sha, text }, board) {
   return joinColumns(columns, ' ');
 }
 
-// Notes in `openSince` when each open prompt was first seen, and drops those that have ended.
-function notePrompts(readings, openSince) {
-  for (const { slug, isPromptOpen } of readings) {
-    if (!isPromptOpen) openSince.delete(slug);
-    else if (!openSince.has(slug)) openSince.set(slug, Date.now());
+// Notes since when each request has an open prompt or is awake over an old question, and drops those where that has ended.
+function noteBrief(readings, brief) {
+  for (const { slug, state, isPromptOpen, isAwake } of readings) {
+    const isBrief = isPromptOpen || isAwake;
+    const isNoted = brief.get(slug)?.state === state;
+
+    if (!isBrief) brief.delete(slug);
+    else if (!isNoted) brief.set(slug, { state, since: Date.now() });
   }
 }
 
@@ -1512,11 +1518,11 @@ function closeFinished(root, slugs, tried) {
 // Returns the lines to print once something changed or a newer wait took over.
 async function waitForChange(root, waiterPath, token) {
   const pollMs = Number(process.env.DESK_POLL_MS || POLL_MS);
-  const graceMs = Number(process.env.DESK_PROMPT_GRACE_MS || PROMPT_GRACE_MS);
+  const graceMs = Number(process.env.DESK_GRACE_MS || GRACE_MS);
   const isReplaced = () => readText(waiterPath) !== token;
   const tried = new Set();
-  const openSince = new Map();
-  const isShort = ({ slug, isPromptOpen }) => isPromptOpen && Date.now() - openSince.get(slug) < graceMs;
+  const brief = new Map();
+  const isShort = ({ slug }) => brief.has(slug) && Date.now() - brief.get(slug).since < graceMs;
   let lastStates = new Map();
   let failures = 0;
 
@@ -1532,9 +1538,9 @@ async function waitForChange(root, waiterPath, token) {
 
     const readings = readRows(rows, sessions, board);
 
-    notePrompts(readings, openSince);
+    noteBrief(readings, brief);
 
-    const lasting = readings.filter((reading) => !reading.isAwake && !isShort(reading));
+    const lasting = readings.filter((reading) => !isShort(reading));
     const changed = lasting.filter((reading) => isChanged(reading, board, lastStates));
 
     if (changed.length > 0) {

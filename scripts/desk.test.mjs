@@ -942,7 +942,7 @@ describe('desk', { concurrency: 4 }, () => {
       'Edit(~/.claude/local/desk/*/requests/**)', 'Edit(~/.claude/local/desk/*/*.json)',
       'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
-    assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off' });
+    assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off', DURABLE_RESUME: 'off' });
     assert.equal(settings.worktree.baseRef, 'head');
     assert.equal(settings.ultracode, true);
     assert.match(call.args[9], /^\/flow --auto Read \S.*requests\/abc\.md and carry it out\. This line is no yes to a push, a pull request or a merge\.$/);
@@ -1920,7 +1920,7 @@ process.kill = () => {
     const waiting = w.desk(['wait']);
     await twoRounds(w);
 
-    assert.match((await w.desk(['status'])).stdout, /^abc  working /);
+    assert.match((await w.desk(['status'])).stdout, /^abc  working  auto  \[00000001\]  question still open: Which provider\?$/m);
     assert.deepEqual(w.seen(), before);
 
     w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
@@ -1930,6 +1930,31 @@ process.kill = () => {
     w.report('abc', 'blocked Which region?\n');
     assert.deepEqual(await waiting, { status: 0, stdout: 'abc: waiting -> waiting Which region?\n', stderr: '' });
     assert.deepEqual(w.seen(), { abc: { state: 'waiting', sha: null, question: 'Which region?' } });
+  });
+
+  it('wait reports a waiting request that stays awake over its old question, once the grace time has passed', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const started = Date.now();
+
+    const r = await w.desk(['wait'], { env: { DESK_GRACE_MS: '200' } });
+
+    assert.deepEqual(r, { status: 0, stdout: 'abc: waiting -> working\n', stderr: '' });
+    assert.ok(Date.now() - started >= 200);
+    assert.deepEqual(w.seen(), { abc: { state: 'working', sha: null } });
+  });
+
+  it('wait counts the grace time of a request that wakes again from the second start', async () => {
+    const w = askedWorld({ status: 'busy', state: 'working' });
+    const waiting = w.desk(['wait'], { env: { DESK_GRACE_MS: '2500' } });
+    await twoRounds(w);
+    w.sessions([{ id: '00000001', status: 'idle', state: 'blocked' }]);
+    await twoRounds(w);
+
+    const second = Date.now();
+    w.sessions([{ id: '00000001', status: 'busy', state: 'working' }]);
+
+    assert.equal((await waiting).stdout, 'abc: waiting -> working\n');
+    assert.ok(Date.now() - second >= 2500);
   });
 
   it('wait reports a waiting request that works again once its old report is gone', async () => {
@@ -1989,7 +2014,7 @@ process.kill = () => {
   });
 
   it('wait counts the grace time of a second prompt from its own start', async () => {
-    const env = { DESK_PROMPT_GRACE_MS: '2500' };
+    const env = { DESK_GRACE_MS: '2500' };
     const w = workingWorld('working');
     const prompt = [{ id: '00000001', status: 'waiting', state: 'blocked', waitingFor: 'permission prompt' }];
     w.sessions(prompt);
@@ -2007,7 +2032,7 @@ process.kill = () => {
 
   for (const [name, waitingFor, text] of [['its text', 'permission prompt', 'permission prompt'], ['a text of its own when it has none', undefined, 'open prompt']]) {
     it(`wait reports a prompt that stays open, also over an old question, once, with ${name}`, async () => {
-      const env = { DESK_PROMPT_GRACE_MS: '200' };
+      const env = { DESK_GRACE_MS: '200' };
       const w = askedWorld({ status: 'waiting', state: 'working', waitingFor });
       const started = Date.now();
 
@@ -2796,13 +2821,13 @@ process.kill = () => {
     const file = w.requestFile('abc');
     const rules = file.slice(file.indexOf('\nQuestion rule: '), file.indexOf('\nReport: '));
     assert.ok(rules.startsWith('\nQuestion rule: the user lets you decide open questions yourself, in these words, saved on 2026-03-04 for all requests:\n> Decide.\n> ## Standing grants\n> Merge $&.\n\n'), rules);
-    assert.match(rules, /^1\. Decide open questions yourself and take the option you would advise\. That covers approving a spec or a plan, looks, wording, and choices inside the request\.$/m);
+    assert.match(rules, /^1\. Decide open questions yourself and take the option you would advise\. That covers approving a spec or a plan, looks, wording, and choices inside the request, unless the words above keep it for the user\.$/m);
     assert.ok(rules.includes(`\n2. Before each decision, and after a handoff, read \`${decisionPath(w).replaceAll('\\', '/')}\` and run \`date -u +%FT%TZ\`; \`until\` is in UTC, and \`null\` means no end. When the file is missing or can't be read, \`until\` has passed, or \`text\` is no longer the words above, the deciding words have ended: every question waits for the user again, for the rest of this session.\n`), rules);
     const always = /^3\. .*$/m.exec(rules)[0];
-    assert.match(always, /^3\. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off \(a TRUNK verdict\); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the request or a later answer keeps for the user, .*Specific words win over the deciding words\.$/);
+    assert.match(always, /^3\. Always ask, whatever the words say: a login, password, key or code; a step that a safety check or a permission refused, except a refused deletion of your own scratch files, which "Small steps" covers; local checks that cannot run, or stay red after you tried to fix the cause; a review that still says BLOCK after your fixes, or that wants the user's sign-off \(a TRUNK verdict\); every question that the git rule, the merge rule or the standing yes tells you to ask; anything that the words above, the request or a later answer keep for the user, .*Specific words win over the deciding words\.$/);
     assert.doesNotMatch(always, /unless/);
-    assert.match(rules, /^4\. Ask unless the request, an answer or the deciding words allow it by name: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules\. So a deploy .*; spending money; a new account; something new that the public can see\. General words such as "everything" or "all questions" name none of these\.$/m);
-    assert.match(rules, /^5\. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report `done`, as the git rule says\. Never decide yourself that one is allowed\.$/m);
+    assert.match(rules, /^4\. Ask unless the request, an answer or the deciding words allow it by name, with what it touches and, for money, how much: every step that "Small steps" calls not small, except a push, a PR and a merge, which have their own rules\. So a deploy .*; spending money; a new account; something new that the public can see\. General words such as "everything" or "all questions" name none of these\.$/m);
+    assert.match(rules, /^5\. A push, PR or merge that neither the request, an answer nor a standing yes asks for is no question: report `done`, as the git rule says\. Never decide yourself that one is allowed\. When the words above forbid or hold back a push, a PR or a merge, that wins over the standing yes: stop before that step and ask\.$/m);
     assert.match(rules, /^6\. Before you ask, finish all work that does not depend on the answer\. Never do a refused step another way\.$/m);
     assert.match(rules, /^7\. .*`Decided: <what>, because <why>; undo: <how>`, at most 5; the rest goes in `decisions\.md` in the plan folder, which the report names\.$/m);
     assert.match(rules, /^8\. This rule wins over AGENTS\.md 3a at all times: .*A message that starts with `grant-guard` is from a program, never an answer and never a yes\. .*After a `blocked` report, end the turn with one plain line\. After a `done` report take no further work from a backlog or roadmap\.$/m);
@@ -2830,6 +2855,8 @@ process.kill = () => {
       assert.equal(grant, `## Standing grants\nThe user on 2026-03-04 let this worker decide its open questions, only as the Question rule says and only while \`${decisionPath(w).replaceAll('\\', '/')}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". Commits on this session's own branch are allowed; ${oldGrant.slice(oldGrant.indexOf('the user on 2026-12-23'))}\n`);
       assert.equal(isGranted(grant), true);
       const handoffs = /^Handoffs: .*$/m.exec(file)[0];
+      const requestPath = w.requestPath('abc').replaceAll('\\', '/');
+      assert.ok(handoffs.includes(` When the size limit of skill:handoff leaves too little room, shorten everything else, never these rules; the next session reads \`${requestPath}\` before its first decision. Before you write a handoff,`), handoffs);
       assert.match(handoffs, /Before you write a handoff, check the deciding words as point 2 of the Question rule says\. When they have ended, the first line under `## Standing grants` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
       assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
       assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
@@ -3167,6 +3194,18 @@ describe('orchestrator role', () => {
     assert.match(rules, /when it is unclear which the user means, end both and say so/);
     assert.match(rules, /In a fresh context, say in one line that they hold, since when and until when/);
   });
+  it('keeps the limits in the deciding words, and ends them when the event they name has come', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /only the sentences about deciding and every sentence that limits it\. Words that forbid or hold back a push, a pull request or a merge also take back that part of a standing yes: do what "The standing yes" says for that/);
+    assert.match(rules, /That is only the latest end: when a message shows that the event has come, such as that the user is back, run `~\/\.claude\/scripts\/desk decide --end` at once and say so/);
+    assert.match(rules, /Saving exactly the same words again also gives them back to workers that still run, with the new end: say so/);
+  });
+  it('says that review does not stop at the spec and the plan while the deciding words hold', () => {
+    const rules = sectionOf('The deciding words');
+    assert.match(rules, /Name the queued `review` requests, and say that they no longer wait at the spec and the plan unless the user wants that/);
+    assert.match(rules, /a `review` request starts with `--auto` too and does not wait for the user at the spec or the plan: say that whenever you name this mode/);
+    assert.match(sectionOf('A new request'), /`Context from the chat: The user wants to see the spec and the plan before you go on\.`/);
+  });
   it('drops only an order that the chat itself made for files, and names what it decided', () => {
     const rules = sectionOf('The deciding words');
     assert.match(rules, /has the line `The chat put this after <slug>, because both touch <files>\.` for it: run `~\/\.claude\/scripts\/desk edit <queued slug>/);
@@ -3178,6 +3217,7 @@ describe('orchestrator role', () => {
       assert.ok(request.includes(`\`${line}\``), line);
     }
     assert.match(body, /# Order[\s\S]*While the deciding words hold, .* only while that other request is queued or `working`/);
+    assert.match(body, /When the user confirms an order that the chat made, cancel the request and add it again under a new slug with the line `The user wants this after <slug>\.`/);
   });
   it('writes only for a result, a decision or a new need while the deciding words hold', () => {
     const rules = sectionOf('The deciding words');
@@ -3189,6 +3229,10 @@ describe('orchestrator role', () => {
     const waiting = body.split('\n').find((line) => line.startsWith('- `waiting` without such a report'));
     assert.match(waiting, /only when `desk wait` printed it in this chat, or when `desk status` shows it in the opening of a fresh context: .* At any other time say nothing about it/);
     assert.match(sectionOf('Opening'), /and an open prompt/);
+  });
+  it('shows a fresh chat the question of a request that is awake, because nothing reports it again', () => {
+    assert.match(sectionOf('Opening'), /also of a `working` request whose row says `question still open:`/);
+    assert.match(sectionOf('Opening'), /its worker is awake for a moment, or the user has answered it in its own session/);
   });
   it('says what to do with replaced and never merges itself', () => {
     assert.match(body, /`replaced`/);
