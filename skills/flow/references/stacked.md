@@ -178,7 +178,7 @@ At most 3 stacked slices in one chain (stacking.md Topology: maximum depth is 3)
 
 ## Finish
 
-Worktrees stay until their PR merges. After a merge (a user request, as today), remove that slice's worktree:
+Worktrees stay until their PR merges. After a merge (a user request, as today), remove that slice's worktree, then delete its branch locally and on origin (AGENTS.md, Git and PRs, "After a merge"):
 
 ```bash
 git -C <main root> worktree remove <path>

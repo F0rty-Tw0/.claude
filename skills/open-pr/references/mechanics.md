@@ -104,7 +104,7 @@ gh pr diff <child> --name-only                  # same check on GitHub
 
 A plain `git merge origin/<default>` is enough when the child never touched the parent's files. It conflicts when the child edited a file the parent added, or appended next to the parent's line in a shared file. Use the 3-step sequence in those cases.
 
-Remote branch delete, if GitHub didn't auto-delete: `git push origin --delete <stack>/1-<name>`. 🔴 Ask the user first, every time.
+Remote branch delete, if GitHub didn't auto-delete: `git push origin --delete <stack>/1-<name>`. No need to ask once the PR is merged and every child is restacked and retargeted (AGENTS.md, Git and PRs, "After a merge").
 
 ### Last-resort fallback: rebase (🔴 force-push)
 
