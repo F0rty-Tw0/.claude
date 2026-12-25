@@ -1538,7 +1538,7 @@ process.kill = () => {
     }
   }
 
-  for (const [branch, parent] of [['fix/abc', 'fix'], ['fix/a/bc', 'fix/a']]) {
+  for (const [branch, parent] of [['fix/abc', 'fix'], ['fix/a/bc', 'fix/a'], ['fix/a/bc', 'fix']]) {
     it(`cancel --finished closes a request whose branch ${branch} is gone when there is a branch ${parent}`, async () => {
       const w = workingWorld('done');
       const sha = w.commitOn(branch);
@@ -1557,10 +1557,10 @@ process.kill = () => {
       rmSync(refPath(w, 'fix'), { recursive: true, force: true });
       writeFileSync(refPath(w, 'fix'), `${w.head()}\n`);
     }],
-    ['the file of fix/abc is empty next to a packed fix', (w) => {
-      writeFileSync(refPath(w, 'fix/abc'), '');
+    ...[['is empty', ''], ['points to no branch', 'ref: refs/heads/nowhere\n']].map(([state, content]) => [`the file of fix/abc ${state} next to a packed fix`, (w) => {
+      writeFileSync(refPath(w, 'fix/abc'), content);
       writeFileSync(join(w.repo, '.git', 'packed-refs'), `${w.head()} refs/heads/fix\n`);
-    }],
+    }]),
   ]) {
     it(`cancel --finished keeps a request with a late commit when ${name}`, async () => {
       const w = workingWorld('done');

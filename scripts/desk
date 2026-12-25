@@ -1135,7 +1135,8 @@ function readTipOrRefuse(name, root) {
 
   if (isReadable) return tip;
 
-  const isMissing = runGit(['show-ref', '--exists', `refs/heads/${name}`], root).status === 2 || isGoneBelowBranch(name, root);
+  const { status } = runGit(['show-ref', '--exists', `refs/heads/${name}`], root);
+  const isMissing = status === 2 || (status === 1 && isGoneBelowBranch(name, root));
 
   if (!isMissing) throw new Error(`git cannot read the branch ${name}, so nothing shows that no work is left`);
 
