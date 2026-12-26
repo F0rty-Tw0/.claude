@@ -100,9 +100,11 @@ make_slice() {
 }
 
 # Wraps the array `run`. OOMPolicy=continue: the default stops all of CMD as soon as one child dies on the cap.
+# --description: the default is the whole command line, which systemd writes to the journal, secrets included.
 # The unit needs a name: systemd-run names a scope after its pid, which a nested systemd-run (cargo, its runner) keeps.
 wrap_run() {
   run=(systemd-run --user --scope --quiet --collect --expand-environment=no -p OOMPolicy=continue
+    --description="build-slot $size"
     --unit="${slice%.slice}-cmd" --slice="$slice" -- "${run[@]}")
 }
 

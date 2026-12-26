@@ -16,6 +16,7 @@
 #   BUILD_SLOT_MEMINFO  meminfo file (default /proc/meminfo; missing → no RAM check)
 #   BUILD_SLOT_OFF=1    bypass: run CMD at nice 19 without a slot
 #   BUILD_SLOT_HELD=1   set for CMD, so a nested build-slot runs at once instead of queueing behind its parent
+#   BUILD_SLOT_CAPPED=1 set for a CMD with a cap, so cpu-lock leaves it in its slice
 set -euo pipefail
 
 bench=
@@ -130,7 +131,7 @@ export CARGO_BUILD_JOBS=$BUILD_JOBS NEXTEST_TEST_THREADS=$BUILD_JOBS BUILD_SLOT_
 grp=$$
 [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || set -m
 run=(nice -n 19 "$@")
-if [ -n "$slice" ]; then wrap_run; fi
+if [ -n "$slice" ]; then wrap_run; export BUILD_SLOT_CAPPED=1; fi
 # {sfd}>&-: CMD must not inherit the slot, or a background child it leaves would hold the slot after CMD exits.
 "${run[@]}" {sfd}>&- &
 pid=$!

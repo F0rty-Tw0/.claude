@@ -11,10 +11,11 @@ const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
 const SLICE = `cpulocktest${process.pid}.slice`;
 // CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
 // Slot env dropped too: a suite run under cpu-lock gate inherits BUILD_SLOT_HELD and would bypass the slots.
-const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, ...outer } = process.env;
+const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, ...outer } = process.env;
 // Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
+// BUILD_CAPS=off: with caps on, the floor is replaced by a check of the real free RAM.
 // BUILD_MEM_FLOOR_GB=0 is a plan addition to spec 1.1: on a machine under 6 GB free every case would queue and time out.
-const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0', CPU_LOCK_SLICE: SLICE };
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0', BUILD_CAPS: 'off', CPU_LOCK_SLICE: SLICE };
 const noUserManager = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status !== 0 && 'no systemd user manager';
 const call = (secs, ...args) => spawnSync('timeout', [String(secs), LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 // 1 s for calls that must block; 3 s for calls that must finish, so a slow start under load is no flake.
@@ -43,6 +44,9 @@ async function untilQueued(child) {
   for (let tries = 0; tries < 150 && !/build-slot: queued/.test(stderr); tries++) await sleep(20);
   assert.match(stderr, /build-slot: queued/, 'the gate never queued for a build slot');
 }
+const hasUserSystemd = spawnSync('systemctl', ['--user', 'show', '--value', '-p', 'ControlGroup', '--', '-.slice']).status === 0;
+// Prints the cap of the slice that CMD runs in.
+const READ_CAP = 'cat "/sys/fs/cgroup$(sed "s|^0::\\(.*\\.slice\\)/.*|\\1|" /proc/self/cgroup)/memory.max"';
 const stampMs = (name) => Number(readFileSync(join(dir, name), 'utf8'));
 
 describe('cpu-lock', () => {
@@ -143,7 +147,7 @@ describe('cpu-lock', () => {
     await Promise.all([benchExit, firstExit]);
   }); // red before the change: B never queues (no slots), the queued wait times out
 
-  it('WHEN a gate or a bench runs THEN CMD is in the shared slice, outside the scope of its caller', { skip: noUserManager }, () => {
+  it('WHEN a gate or a bench runs without a cap of its own THEN CMD is in the shared slice, outside the scope of its caller', { skip: noUserManager }, () => {
     for (const mode of ['gate', 'bench']) assert.match(runOk(mode, 'cat', '/proc/self/cgroup').stdout, new RegExp(`/${SLICE}/`), mode);
   });
 
@@ -203,5 +207,29 @@ describe('cpu-lock', () => {
   it('WHEN there is no systemd user manager THEN CMD still runs, with its own exit code', () => {
     const r = spawnSync('timeout', ['3', LOCK_SCRIPT, 'gate', 'sh', '-c', 'echo ran; exit 3'], { env: { ...env, XDG_RUNTIME_DIR: dir, DBUS_SESSION_BUS_ADDRESS: `unix:path=${dir}/none` }, encoding: 'utf8' });
     assert.deepEqual([r.status, r.stdout.trim()], [3, 'ran']);
+  });
+
+  it('WHEN a gate or a bench has a cap of its own THEN it stays in that slice, unnamed in the journal, and the ceiling is set all the same', { skip: noUserManager }, () => {
+    const { BUILD_CAPS: off, ...cappedEnv } = env;
+    const seen = ': canary-secret; cat /proc/self/cgroup; systemctl --user show -p Description --value "$(sed "s#.*/##" /proc/self/cgroup)"';
+    for (const mode of ['gate', 'bench']) {
+      spawnSync('systemctl', ['--user', 'stop', SLICE]);
+      const r = spawnSync('timeout', ['5', LOCK_SCRIPT, mode, 'sh', '-c', seen], { env: { ...cappedEnv, BUILD_CAP_MB: '100', CPU_LOCK_MEM_MAX: '300M' }, encoding: 'utf8' });
+      const [cgroup, description] = r.stdout.trim().split('\n');
+      assert.match(cgroup, /\/build-run\d+x\d+\.slice\/[^/]+$/, mode);
+      assert.match(description, /^build-slot (normal|big)$/, mode);
+      const ceiling = spawnSync('systemctl', ['--user', 'show', SLICE, '-p', 'MemoryMax', '--value'], { encoding: 'utf8' }).stdout.trim();
+      assert.equal(ceiling, String(300 * 1024 * 1024), mode);
+    }
+  }); // red on a plain merge of the two: the scope of cpu-lock took a gate out of its cap
+
+  it('WHEN a bench runs THEN it has the big cap, and keeps the niceness and job settings of the caller', { skip: !hasUserSystemd }, () => {
+    const { BUILD_CAPS: off, ...cappedEnv } = env;
+    const seen = `${READ_CAP}; echo "$(nice) [$BUILD_JOBS$CARGO_BUILD_JOBS$NEXTEST_TEST_THREADS$BUILD_SLOT_HELD]"`;
+    const plain = spawnSync('nice', { encoding: 'utf8' }).stdout.trim();
+    const inherited = [env.BUILD_JOBS, env.CARGO_BUILD_JOBS, env.NEXTEST_TEST_THREADS].join('');
+    const bench = spawnSync('timeout', ['3', LOCK_SCRIPT, 'bench', 'bash', '-c', seen], { env: cappedEnv, encoding: 'utf8' });
+    assert.equal(bench.stderr, '');
+    assert.equal(bench.stdout, `${11 * 1024 ** 3}\n${plain} [${inherited}]\n`);
   });
 });
