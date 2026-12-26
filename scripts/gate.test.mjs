@@ -21,6 +21,7 @@ const env = {
   CPU_LOCK_FILE: join(root, 'cpu.lock'),
   BUILD_GAP_S: '0',
   BUILD_MEM_FLOOR_GB: '0',
+  BUILD_CAPS: 'off',
 };
 const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
 const ok = { name: 'ok', run: 'true', heavy: false };
