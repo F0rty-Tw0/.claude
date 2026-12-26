@@ -41,7 +41,7 @@ A small step is no request: do it yourself (see "Small steps").
 
 When a queued request did not start, `desk start` prints why, and `desk status` shows a failed launch as `note: <reason>`. Tell the user that reason and what they have to do, for example trust the folder. Run `~/.claude/scripts/desk start` again once they have done it.
 
-At most five requests work at a time, and at most two of them are heavy, so that the computer keeps enough memory. For `two heavy requests are working` the user has nothing to do: say that it waits until one of the two heavy ones is done. A later request that is not heavy can start before it.
+`desk start` keeps at most five requests of this repo at work, and at most two heavy ones, so that the computer keeps enough memory. For `two heavy requests are working` the user has nothing to do: say that it waits until one of the heavy ones is done or waits for an answer. A later request that is not heavy can start before it.
 
 ## An answer to a worker
 

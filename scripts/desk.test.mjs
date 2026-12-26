@@ -1178,6 +1178,14 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal((await w.desk(['start'])).stdout, 'started h3x [00000004]\n');
   });
 
+  it('starts two heavy requests after a light one of the same run', async () => {
+    const w = world();
+    await addAll(w, ['l1x']);
+    await addAll(w, ['h1x', 'h2x'], ['--heavy']);
+
+    assert.equal((await w.desk(['start'])).stdout, 'started l1x [00000001]\nstarted h1x [00000002]\nstarted h2x [00000003]\n');
+  });
+
   it('counts a row without the field as heavy', async () => {
     const w = world();
     writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), { slug: 'old', text: 'x' }, { slug: 'new', text: 'x', heavy: false }]);
@@ -3526,7 +3534,7 @@ describe('orchestrator role', () => {
     const rules = sectionOf('A new request');
     assert.match(rules, /^   ~\/\.claude\/scripts\/desk add .* --heavy .*<<'DESK_REQUEST_END'$/m);
     assert.match(rules, /Set `--heavy` when the request will build, test or bench a compiled project .* or run a full suite\. .* In doubt, set it\./);
-    assert.match(rules, /`two heavy requests are working`.*it waits until one of the two heavy ones is done/);
+    assert.match(rules, /`two heavy requests are working`.*it waits until one of the heavy ones is done or waits for an answer/);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
