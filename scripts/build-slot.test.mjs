@@ -554,6 +554,11 @@ describe('build-slot caps', { skip: !manager }, () => {
     for (const mode of [[], ['--bench']]) assert.equal(call(env, 3, ...mode, 'sh', '-c', leave).stdout, 'systemctl\n', String(mode));
   }); // red before the change: a headless Chrome moved to app.slice, where no cap counts it
 
+  it('22b. WHEN the caller has no session bus, as inside another capped run, THEN the run still gets its cap', () => {
+    const { env } = capped({ DBUS_SESSION_BUS_ADDRESS: 'disabled:' });
+    for (const mode of [[], ['--bench']]) assert.equal(call(env, 3, ...mode, cargo, 'test').stdout.trim(), String(100 * 1024 ** 2), String(mode));
+  });
+
   it('23. WHEN --bench runs THEN it takes the big cap and no slot, says when it hits it, and leaves no slice', () => {
     const { dir, env } = capped();
     const { BUILD_CAP_MB: none, ...realCap } = env;
