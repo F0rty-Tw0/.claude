@@ -92,7 +92,8 @@ name_slice() { slice="build-run$$x$(now_ms).slice"; }
 
 make_slice() {
   local manager=(org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager)
-  if busctl --user call "${manager[@]}" StartTransientUnit 'ssa(sv)a(sa(sv))' "$slice" fail \
+  # env -u: inside another run the bus address is off (wrap_run); without one busctl takes the bus of the user.
+  if env -u DBUS_SESSION_BUS_ADDRESS busctl --user call "${manager[@]}" StartTransientUnit 'ssa(sv)a(sa(sv))' "$slice" fail \
     2 MemoryMax t $((cap * 1048576)) MemorySwapMax t 0 0 >/dev/null; then return 0; fi
   echo "build-slot: could not make a memory cap, running without one" >&2
   slice=
@@ -102,10 +103,12 @@ make_slice() {
 # Wraps the array `run`. OOMPolicy=continue: the default stops all of CMD as soon as one child dies on the cap.
 # --description: the default is the whole command line, which systemd writes to the journal, secrets included.
 # The unit needs a name: systemd-run names a scope after its pid, which a nested systemd-run (cargo, its runner) keeps.
+# No session bus for CMD: over it Chrome moves itself to a scope of its own, out of the cap. systemctl and systemd-run
+# do without it; a CMD that needs the bus (the keyring, so `gh`) sets DBUS_SESSION_BUS_ADDRESS itself.
 wrap_run() {
   run=(systemd-run --user --scope --quiet --collect --expand-environment=no -p OOMPolicy=continue
     --description="build-slot $size"
-    --unit="${slice%.slice}-cmd" --slice="$slice" -- "${run[@]}")
+    --unit="${slice%.slice}-cmd" --slice="$slice" -- env DBUS_SESSION_BUS_ADDRESS=disabled: "${run[@]}")
 }
 
 # growth_mb CAP SLICE — how far a run can still grow. Page cache is no use: MemAvailable already counts it as free.

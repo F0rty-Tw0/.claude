@@ -66,6 +66,8 @@ if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version 
     [ -n "${BUILD_SLOT_CAPPED:-}" ] || echo "cpu-lock: cannot set the limits of $slice, running without a memory ceiling" >&2
   elif [ -z "${BUILD_SLOT_CAPPED:-}" ]; then
     scope=(systemd-run --user --scope --quiet --collect --expand-environment=no --description="cpu-lock $mode" --slice="$slice" --)
+    # No session bus for CMD: see wrap_run in run-cap.sh. A bench gets there through build-slot, which needs the bus itself.
+    if [ "$mode" = gate ]; then scope+=(env DBUS_SESSION_BUS_ADDRESS=disabled:); fi
   fi
 fi
 export CPU_LOCK_HELD=1

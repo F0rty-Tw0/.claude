@@ -153,6 +153,10 @@ describe('cpu-lock', () => {
     assert.match(leftover.stdout, new RegExp(`/${SLICE}/`), 'inherited BUILD_SLOT_CAPPED');
   });
 
+  it('WHEN a gate runs in the shared slice THEN CMD has no session bus, over which Chrome would leave the slice', { skip: noUserManager }, () => {
+    assert.equal(runOk('gate', 'sh', '-c', 'echo "$DBUS_SESSION_BUS_ADDRESS"').stdout, 'disabled:\n');
+  });
+
   it('WHEN CMD outgrows the memory ceiling THEN only CMD is killed and its caller goes on', { skip: noUserManager }, () => {
     const grow = `${LOCK_SCRIPT} gate ${process.execPath} -e 'Buffer.alloc(600 * 1024 * 1024, 1); console.log("survived")'; echo "caller alive, exit $?"`;
     const r = spawnSync('timeout', ['10', 'bash', '-c', grow], { env: { ...env, CPU_LOCK_MEM_MAX: '300M', CPU_LOCK_SWAP_MAX: '0' }, encoding: 'utf8' });

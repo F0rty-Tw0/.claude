@@ -547,6 +547,12 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(bench.stdout, 'typed');
   });
 
+  it('22a. WHEN CMD asks the session bus for a scope of its own, as Chrome does, THEN it cannot leave its cap', () => {
+    const { env } = capped();
+    const leave = 'busctl --user status >/dev/null 2>&1 && echo bus; systemctl --user show -p Version >/dev/null && echo systemctl';
+    for (const mode of [[], ['--bench']]) assert.equal(call(env, 3, ...mode, 'sh', '-c', leave).stdout, 'systemctl\n', String(mode));
+  }); // red before the change: a headless Chrome moved to app.slice, where no cap counts it
+
   it('23. WHEN --bench runs THEN it takes the big cap and no slot, says when it hits it, and leaves no slice', () => {
     const { dir, env } = capped();
     const { BUILD_CAP_MB: none, ...realCap } = env;
