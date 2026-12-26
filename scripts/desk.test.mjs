@@ -635,6 +635,24 @@ function readOwnScope() {
 const ownScope = readOwnScope();
 const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
 const NO_USER_SYSTEMD = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status === 0 ? false : 'no systemd user manager';
+const NO_PROC = existsSync('/proc/self/cwd') ? false : 'no /proc';
+
+// A process with the command line of an Nx daemon that works in `folder`.
+async function spawnNxDaemon(w, folder) {
+  const server = join(w.fake, 'node_modules/nx/dist/src/daemon/server');
+
+  mkdirSync(server, { recursive: true });
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(server, 'start.js'), "console.log('up'); setTimeout(() => {}, 60_000);");
+
+  const child = spawn(process.execPath, [join(server, 'start.js')], { cwd: folder, stdio: ['ignore', 'pipe', 'ignore'] });
+
+  children.add(child);
+  child.on('close', () => children.delete(child));
+  await once(child.stdout, 'data');
+
+  return child;
+}
 
 describe('desk', { concurrency: 4 }, () => {
   it('add writes the brief unchanged and a queued row, status prints it', async () => {
@@ -1514,6 +1532,22 @@ process.kill = () => {
     assert.equal(again.status, 1);
     assert.match(again.stderr, /already cancelled/);
     assert.equal(stops(w).length, 1);
+  });
+
+  it('cancel stops the Nx daemon of the worktree and no other process', { skip: NO_PROC }, async () => {
+    const w = world();
+    const folder = join(w.repo, '.claude/worktrees/desk-abc');
+    await addAll(w, ['abc']);
+    await w.desk(['start']); // before the folder exists: the desk starts nothing in a taken one
+    const [own, neighbour] = [await spawnNxDaemon(w, folder), await spawnNxDaemon(w, `${folder}-two`)];
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { cwd: folder, stdio: 'ignore' });
+    children.add(other);
+
+    assert.equal((await w.desk(['cancel', 'abc'])).status, 0);
+    await until(() => own.signalCode !== null);
+
+    assert.equal(own.signalCode, 'SIGTERM');
+    assert.deepEqual([neighbour.signalCode, other.signalCode], [null, null]);
   });
 
   it('cancel refuses an unknown request, and no slug is a usage error', async () => {
@@ -2641,6 +2675,17 @@ process.kill = () => {
       assert.equal(existsSync(join(w.dir, 'lock')), false);
     });
   }
+
+  it('wait stops the Nx daemon of the request it closes', { skip: NO_PROC }, async () => {
+    const w = await finishedWorld();
+    const daemon = await spawnNxDaemon(w, join(w.repo, '.claude/worktrees/desk-abc'));
+    const waiting = w.desk(['wait']);
+    await until(() => daemon.signalCode !== null);
+    endWait(w);
+
+    assert.equal((await waiting).status, 0);
+    assert.equal(daemon.signalCode, 'SIGTERM');
+  });
 
   for (const [name, session, text] of [
     ['with a background command', { status: 'busy' }],
