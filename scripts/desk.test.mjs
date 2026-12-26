@@ -592,9 +592,11 @@ async function addAll(w, slugs, options = []) {
 }
 
 // Ends by itself, like spawnIdle. Its command line reads like the one of the Claude daemon when `words` say so.
-async function spawnDaemon(words) {
+// `wrapper` is a command that runs it in its own place, with the same process id.
+async function spawnDaemon(words, wrapper = []) {
   const code = "console.log('up'); setTimeout(() => {}, 60_000)";
-  const child = spawn(process.execPath, ['-e', code, ...words], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const [command, ...args] = [...wrapper, process.execPath, '-e', code, ...words];
+  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] });
 
   children.add(child);
   child.on('close', () => children.delete(child));
@@ -632,6 +634,25 @@ function readOwnScope() {
 
 const ownScope = readOwnScope();
 const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
+const NO_USER_SYSTEMD = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status === 0 ? false : 'no systemd user manager';
+const NO_PROC = existsSync('/proc/self/cwd') ? false : 'no /proc';
+
+// A process with the command line of an Nx daemon that works in `folder`.
+async function spawnNxDaemon(w, folder) {
+  const server = join(w.fake, 'node_modules/nx/dist/src/daemon/server');
+
+  mkdirSync(server, { recursive: true });
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(server, 'start.js'), "console.log('up'); setTimeout(() => {}, 60_000);");
+
+  const child = spawn(process.execPath, [join(server, 'start.js')], { cwd: folder, stdio: ['ignore', 'pipe', 'ignore'] });
+
+  children.add(child);
+  child.on('close', () => children.delete(child));
+  await once(child.stdout, 'data');
+
+  return child;
+}
 
 describe('desk', { concurrency: 4 }, () => {
   it('add writes the brief unchanged and a queued row, status prints it', async () => {
@@ -1204,7 +1225,7 @@ describe('desk', { concurrency: 4 }, () => {
   });
 
   it('asks oomd to spare the scope of the daemon', { skip: NO_SCOPE }, async () => {
-    const call = ['--user', 'set-property', '--runtime', ownScope, 'ManagedOOMPreference=avoid'];
+    const call = ['--user', 'set-property', '--runtime', ownScope, 'ManagedOOMPreference=avoid', 'MemoryLow=0'];
     const daemon = await spawnDaemon(['daemon', 'run']);
     const rosterText = JSON.stringify({ supervisorPid: daemon.pid });
     const w = world();
@@ -1221,6 +1242,22 @@ describe('desk', { concurrency: 4 }, () => {
     assert.deepEqual(answered, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
     assert.deepEqual(systemctlCalls(asked), [call]);
   });
+
+  it('puts the mark that oomd reads on the running scope of the daemon', { skip: NO_USER_SYSTEMD }, async () => {
+    const unit = `desktest-${process.pid}.scope`;
+    const daemon = await spawnDaemon(['daemon', 'run'], ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=${unit}`]);
+    const w = world();
+    const roster = join(w.fake, 'roster.json');
+    writeFileSync(roster, JSON.stringify({ supervisorPid: daemon.pid }));
+    const cgroup = readFileSync(`/proc/${daemon.pid}/cgroup`, 'utf8').trim().split('::')[1];
+    const readMarks = () => spawnSync('python3', ['-c', 'import os, sys; print(os.listxattr(sys.argv[1]))', `/sys/fs/cgroup${cgroup}`], { encoding: 'utf8' }).stdout.trim();
+    await addAll(w, ['aaa']);
+
+    assert.ok(cgroup.endsWith(unit), cgroup);
+    assert.equal(readMarks(), '[]');
+    assert.equal((await w.desk(['start'], { env: { DESK_ROSTER: roster } })).status, 0);
+    assert.equal(readMarks(), "['user.oomd_avoid']");
+  }); // red before the change: systemd stored the preference and wrote no mark
 
   it('starts as usual with a stale or broken roster', async () => {
     const other = await spawnDaemon(['something', 'else']);
@@ -1495,6 +1532,22 @@ process.kill = () => {
     assert.equal(again.status, 1);
     assert.match(again.stderr, /already cancelled/);
     assert.equal(stops(w).length, 1);
+  });
+
+  it('cancel stops the Nx daemon of the worktree and no other process', { skip: NO_PROC }, async () => {
+    const w = world();
+    const folder = join(w.repo, '.claude/worktrees/desk-abc');
+    await addAll(w, ['abc']);
+    await w.desk(['start']); // before the folder exists: the desk starts nothing in a taken one
+    const [own, neighbour] = [await spawnNxDaemon(w, folder), await spawnNxDaemon(w, `${folder}-two`)];
+    const other = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { cwd: folder, stdio: 'ignore' });
+    children.add(other);
+
+    assert.equal((await w.desk(['cancel', 'abc'])).status, 0);
+    await until(() => own.signalCode !== null);
+
+    assert.equal(own.signalCode, 'SIGTERM');
+    assert.deepEqual([neighbour.signalCode, other.signalCode], [null, null]);
   });
 
   it('cancel refuses an unknown request, and no slug is a usage error', async () => {
@@ -2622,6 +2675,17 @@ process.kill = () => {
       assert.equal(existsSync(join(w.dir, 'lock')), false);
     });
   }
+
+  it('wait stops the Nx daemon of the request it closes', { skip: NO_PROC }, async () => {
+    const w = await finishedWorld();
+    const daemon = await spawnNxDaemon(w, join(w.repo, '.claude/worktrees/desk-abc'));
+    const waiting = w.desk(['wait']);
+    await until(() => daemon.signalCode !== null);
+    endWait(w);
+
+    assert.equal((await waiting).status, 0);
+    assert.equal(daemon.signalCode, 'SIGTERM');
+  });
 
   for (const [name, session, text] of [
     ['with a background command', { status: 'busy' }],

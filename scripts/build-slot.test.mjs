@@ -12,7 +12,8 @@ const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/4 avail_gb=64 cwd=\S+
 // Inherited slot/lock state would mark every call as nested (cpu-guard wraps `node --test` in cpu-lock gate).
 const {
   CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
-  BUILD_CAPS, BUILD_CAP_MB, BUILD_BUDGET_GB, BUILD_RESERVE_GB, RUN_SIZE, ...outer
+  BUILD_CAPS, BUILD_CAP_MB, BUILD_BUDGET_GB, BUILD_RESERVE_GB, RUN_SIZE,
+  DBUS_SESSION_BUS_ADDRESS, ...outer // off inside a capped run; without it busctl takes the bus of the user
 } = process.env;
 const root = mkdtempSync(join(tmpdir(), 'build-slot-'));
 const live = [];
@@ -471,7 +472,7 @@ describe('build-slot caps', { skip: !manager }, () => {
   it('18a. WHEN an empty slice belongs to a live process THEN another run leaves it alone', () => {
     const name = `build-run${process.pid}x1.slice`;
     const target = ['org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager'];
-    spawnSync('busctl', ['--user', 'call', ...target, 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '0', '0']);
+    spawnSync('busctl', ['--user', 'call', ...target, 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '0', '0'], { env: outer });
     call(capped().env, 3, 'true');
     const kept = sliceExists(name);
     stopUnits(name);
@@ -545,6 +546,17 @@ describe('build-slot caps', { skip: !manager }, () => {
 
     const bench = spawnSync(SCRIPT, ['--bench', 'cat'], { env, input: 'typed', encoding: 'utf8' });
     assert.equal(bench.stdout, 'typed');
+  });
+
+  it('22a. WHEN CMD asks the session bus for a scope of its own, as Chrome does, THEN it cannot leave its cap', () => {
+    const { env } = capped();
+    const leave = 'busctl --user status >/dev/null 2>&1 && echo bus; systemctl --user show -p Version >/dev/null && echo systemctl';
+    for (const mode of [[], ['--bench']]) assert.equal(call(env, 3, ...mode, 'sh', '-c', leave).stdout, 'systemctl\n', String(mode));
+  }); // red before the change: a headless Chrome moved to app.slice, where no cap counts it
+
+  it('22b. WHEN the caller has no session bus, as inside another capped run, THEN the run still gets its cap', () => {
+    const { env } = capped({ DBUS_SESSION_BUS_ADDRESS: 'disabled:' });
+    for (const mode of [[], ['--bench']]) assert.equal(call(env, 3, ...mode, cargo, 'test').stdout.trim(), String(100 * 1024 ** 2), String(mode));
   });
 
   it('23. WHEN --bench runs THEN it takes the big cap and no slot, says when it hits it, and leaves no slice', () => {

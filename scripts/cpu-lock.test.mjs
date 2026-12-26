@@ -11,7 +11,8 @@ const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
 const SLICE = `cpulocktest${process.pid}.slice`;
 // CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
 // Slot env dropped too: a suite run under cpu-lock gate inherits BUILD_SLOT_HELD and would bypass the slots.
-const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, ...outer } = process.env;
+const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, DBUS_SESSION_BUS_ADDRESS, ...outer } = process.env;
+// DBUS_SESSION_BUS_ADDRESS dropped too: it is off inside a capped run, and a test here checks that cpu-lock turns it off.
 // Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
 // BUILD_CAPS=off: with caps on, the floor is replaced by a check of the real free RAM.
 // BUILD_MEM_FLOOR_GB=0 is a plan addition to spec 1.1: on a machine under 6 GB free every case would queue and time out.
@@ -151,6 +152,10 @@ describe('cpu-lock', () => {
     for (const mode of ['gate', 'bench']) assert.match(runOk(mode, 'cat', '/proc/self/cgroup').stdout, new RegExp(`/${SLICE}/`), mode);
     const leftover = spawnSync(LOCK_SCRIPT, ['bench', 'cat', '/proc/self/cgroup'], { env: { ...env, BUILD_SLOT_CAPPED: '1' }, encoding: 'utf8' });
     assert.match(leftover.stdout, new RegExp(`/${SLICE}/`), 'inherited BUILD_SLOT_CAPPED');
+  });
+
+  it('WHEN a gate or a bench runs in the shared slice THEN CMD has no session bus, over which Chrome would leave the slice', { skip: noUserManager }, () => {
+    for (const mode of ['gate', 'bench']) assert.equal(runOk(mode, 'sh', '-c', 'echo "$DBUS_SESSION_BUS_ADDRESS"').stdout, 'disabled:\n', mode);
   });
 
   it('WHEN CMD outgrows the memory ceiling THEN only CMD is killed and its caller goes on', { skip: noUserManager }, () => {

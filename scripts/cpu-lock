@@ -10,6 +10,7 @@
 # that grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
 # A bench outlives its terminal for the same reason, and keeps the lock until CMD exits. So does a gate whose
 # terminal is killed outright (SIGKILL); its build slot is free again by then.
+# CMD has no session bus, so no keyring: run `gh`, and git over HTTPS when its login comes from `gh`, in a call of their own.
 # Files a job leaves in a tmpfs /tmp still count. No systemd user manager → CMD runs without a ceiling.
 # Every call sets the ceiling again, for the jobs already running too:
 #   CPU_LOCK_MEM_MAX   ceiling for all jobs together (default 60% of RAM; infinity: none, until the next call)
@@ -65,7 +66,9 @@ if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version 
   if ! systemctl --user set-property --runtime "$slice" "MemoryMax=$mem_max" "MemorySwapMax=${CPU_LOCK_SWAP_MAX:-2G}" 2>/dev/null; then
     [ -n "${BUILD_SLOT_CAPPED:-}" ] || echo "cpu-lock: cannot set the limits of $slice, running without a memory ceiling" >&2
   elif [ -z "${BUILD_SLOT_CAPPED:-}" ]; then
-    scope=(systemd-run --user --scope --quiet --collect --expand-environment=no --description="cpu-lock $mode" --slice="$slice" --)
+    # No session bus for CMD: see wrap_run in run-cap.sh.
+    scope=(systemd-run --user --scope --quiet --collect --expand-environment=no --description="cpu-lock $mode" --slice="$slice" --
+      env DBUS_SESSION_BUS_ADDRESS=disabled:)
   fi
 fi
 export CPU_LOCK_HELD=1
