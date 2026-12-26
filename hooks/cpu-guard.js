@@ -21,7 +21,7 @@
 // # Heavy cargo and the heavy JS commands are left to ~/.claude/hooks/cpu-guard.js,
 // # which wraps them in cpu-lock and adds `rtk` back inside the wrap. Two hooks
 // # rewriting one command: rtk's won.
-// exclude_commands = ['^.*\bcargo\s+(build|test|clippy|nextest|run|bench)\b', '^(?:\w+=\S*\s+)*(?:(?:pnpm|npx|yarn)\s+(?:exec\s+)?)?(?:vitest|playwright\s+test|tsc)\b', '^(?:\w+=\S*\s+)*pnpm\s+(?:run\s+build|exec\s+turbo)\b']
+// exclude_commands = ['^.*\bcargo\s+(build|check|test|clippy|doc|nextest|run|bench)\b', '^(?:\w+=\S*\s+)*(?:(?:pnpm|npx|yarn)\s+(?:exec\s+)?)?(?:vitest|playwright\s+test|tsc)\b', '^(?:\w+=\S*\s+)*pnpm\s+(?:run\s+build|exec\s+turbo)\b']
 // # rtk tests each pattern against one segment of a compound at a time, and a
 // # pattern not starting with `^` is a literal prefix, not a regex. So `^` is the
 // # command-position anchor here, and a mention (`git log --grep tsc`) keeps rtk
@@ -57,7 +57,7 @@ const RUNNER = String.raw`(?:(?:pnpm|npx)\s+(?:exec\s+)?)?`;
 // After xargs too: it appends files this pattern cannot see.
 const FEW_TEST_FILES = String.raw`(?:[ \t]+--test-[^\s;&|]+)*(?:[ \t]+[^\s;&|<>()$*?{}[\x60'"-][^\s;&|<>()$*?{}[\x60'"]*\.[cm]?[jt]s){1,5}[ \t]*(?=$|[;&|\n)]|\d?>)`;
 const HEAVY = [
-  String.raw`cargo\s+(?:build|test|clippy|nextest|run|bench)\b|(?:(?:ba)?sh\s+)?\S*\b(?:cargo|gates)\.sh\b`,
+  String.raw`cargo\s+(?:build|check|test|clippy|doc|nextest|run|bench)\b|(?:(?:ba)?sh\s+)?\S*\b(?:cargo|gates)\.sh\b`,
   String.raw`(?:pnpm|npm|yarn)\s+(?:-r\s+|--filter\s+\S+\s+)*test\b`,
   String.raw`(?:pnpm|npx)\s+(?:turbo|nx)\s`,
   // Not a dev server or a watch: it never exits, so it would hold a build slot and the lock for good.
@@ -73,7 +73,7 @@ const WATCH = /\s--watch\b|\s-w\b|\swatch\b|:watch\b|\bpnpm\s+dev\b/;
 
 // rtk's own form of each heavy command, as `rtk rewrite` printed it on rtk 1.0.1.
 const RTK_FORMS = [
-  [String.raw`cargo\s+(build|test|clippy)\b`, 'rtk cargo $1'],
+  [String.raw`cargo\s+(build|check|test|clippy)\b`, 'rtk cargo $1'],
   [String.raw`${RUNNER}vitest(?:\s+run)?\b`, 'rtk vitest'],
   [String.raw`${RUNNER}tsc\b`, 'rtk tsc'],
   [String.raw`${RUNNER}playwright\s+test\b`, 'rtk playwright test'],

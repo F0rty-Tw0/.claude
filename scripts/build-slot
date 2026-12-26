@@ -1,83 +1,57 @@
 #!/usr/bin/env bash
-# build-slot CMD... — admit a heavy build (cargo, nextest, a full gate) only when the machine has room for it.
-# Waits until a slot is free, MemAvailable is at or above a floor, and the last admit was a gap ago; then runs
-# CMD at nice 19 with a job cap and exits with CMD's code. The slot frees when CMD exits.
-#   BUILD_SLOTS         slot count (default: first line of $BUILD_SLOT_DIR/slots, re-read on every poll; else 4)
+# build-slot [--bench] CMD... — admit a heavy build (cargo, nextest, a full gate) only when the machine has room for it,
+# and give it a hard memory cap (run-cap.sh). Waits until the caps of all runs fit the budget, MemAvailable covers this
+# cap plus what running runs can still grow plus a reserve, and the last admit was a gap ago; then runs CMD at nice 19
+# with a job cap and exits with CMD's code. The slot and its reservation free when CMD exits.
+# --bench: only the big cap; no slot, no wait, and the environment and niceness of the caller.
+#   RUN_SIZE            normal (7 GB) or big (11 GB); default: a rule on the words of CMD
+#   BUILD_CAP_MB        cap of this run, instead of the one of its size
+#   BUILD_BUDGET_GB     sum of the caps of all runs (default 18)
+#   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
+#   BUILD_CAPS=off      no caps, as without a user systemd: slot count (4) and BUILD_MEM_FLOOR_GB (6) decide
+#   BUILD_SLOTS         most runs at once (default: first line of $BUILD_SLOT_DIR/slots, re-read on every poll)
 #   BUILD_JOBS          jobs per build, exported to CMD as CARGO_BUILD_JOBS and NEXTEST_TEST_THREADS (default 4)
-#   BUILD_MEM_FLOOR_GB  admit only while MemAvailable >= this many GiB (default 6)
 #   BUILD_GAP_S         seconds between admits while any slot is busy (default 5)
 #   BUILD_SLOT_DIR      state: slots, slot.<i>.lock, admit.lock, last-admit, admit.log (default ~/.cache/build-slot)
 #   BUILD_SLOT_MEMINFO  meminfo file (default /proc/meminfo; missing → no RAM check)
 #   BUILD_SLOT_OFF=1    bypass: run CMD at nice 19 without a slot
 #   BUILD_SLOT_HELD=1   set for CMD, so a nested build-slot runs at once instead of queueing behind its parent
+#   BUILD_SLOT_CAPPED=1 set for a CMD with a cap, so cpu-lock leaves it in its slice
 set -euo pipefail
 
-[ "$#" -gt 0 ] || { echo "usage: build-slot CMD..." >&2; exit 2; }
+bench=
+if [ "${1:-}" = --bench ]; then bench=1; shift; fi
+[ "$#" -gt 0 ] || { echo "usage: build-slot [--bench] CMD..." >&2; exit 2; }
 
 positive_or() { if [[ $1 =~ ^[1-9][0-9]*$ ]]; then echo "$1"; else echo "$2"; fi; }
-whole_or() { if [[ $1 =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
+whole_or() { if [[ $1 =~ ^[0-9]+$ ]]; then echo $((10#$1)); else echo "$2"; fi; }
+plainly() { if [ -n "$bench" ]; then exec "$@"; else exec nice -n 19 "$@"; fi; }
 
-BUILD_JOBS=$(positive_or "${BUILD_JOBS:-}" 4)
-export BUILD_JOBS
-if [ "${BUILD_SLOT_OFF:-}" = 1 ] || [ "${BUILD_SLOT_HELD:-}" = 1 ]; then exec nice -n 19 "$@"; fi
+if [ -z "$bench" ]; then
+  BUILD_JOBS=$(positive_or "${BUILD_JOBS:-}" 4)
+  export BUILD_JOBS
+fi
+if [ "${BUILD_SLOT_OFF:-}" = 1 ] || [ "${BUILD_SLOT_HELD:-}" = 1 ]; then plainly "$@"; fi
+unset BUILD_SLOT_CAPPED
 # No flock (stock macOS, Git Bash): run CMD unslotted rather than fail every wrapped build.
-command -v flock >/dev/null || { echo "build-slot: flock not found, running without a slot" >&2; exec nice -n 19 "$@"; }
+command -v flock >/dev/null || { echo "build-slot: flock not found, running without a slot" >&2; plainly "$@"; }
 
 dir="${BUILD_SLOT_DIR:-$HOME/.cache/build-slot}"
 meminfo="${BUILD_SLOT_MEMINFO:-/proc/meminfo}"
 floor=$(whole_or "${BUILD_MEM_FLOOR_GB:-}" 6)
+budget_gb=$(positive_or "${BUILD_BUDGET_GB:-}" 18)
+reserve_gb=$(whole_or "${BUILD_RESERVE_GB:-}" 3)
 gap_ms=$(($(whole_or "${BUILD_GAP_S:-}" 5) * 1000))
-mkdir -p "$dir"
-
-# Milliseconds, not whole seconds: a seconds clock lets a 2 s gap pass after 1.01 s.
-now_ms() { local us=${EPOCHREALTIME//[!0-9]/}; echo $((us / 1000)); }
+# shellcheck source=scripts/run-cap.sh
+. "$(dirname "$0")/run-cap.sh"
+caps=off
+if caps_ready; then caps=on; fi
 
 slot_count() {
   local value=${BUILD_SLOTS:-}
   if [ -z "$value" ] && [ -r "$dir/slots" ]; then read -r value < "$dir/slots" || true; fi
-  positive_or "$value" 4
-}
-
-# Counts every held slot file, not only 1..N, so shrinking N below a busy high slot still waits.
-busy_count() {
-  local file busy=0
-  for file in "$dir"/slot.*.lock; do
-    [ -e "$file" ] || continue
-    flock -n "$file" true || busy=$((busy + 1))
-  done
-  echo "$busy"
-}
-
-avail_gb() {
-  local key kb rest
-  if [ -r "$meminfo" ]; then
-    while read -r key kb rest; do
-      if [ "$key" = MemAvailable: ]; then echo $((kb / 1048576)); return; fi
-    done < "$meminfo"
-  fi
-  echo na
-}
-
-last_admit() {
-  local last=
-  if [ -r "$dir/last-admit" ]; then read -r last < "$dir/last-admit" || true; fi
-  whole_or "$last" 0
-}
-
-admissible() {
-  [ "$busy" -lt "$slots" ] || return 1
-  [ "$avail" = na ] || [ "$avail" -ge "$floor" ] || return 1
-  [ "$busy" -eq 0 ] || [ $(($(now_ms) - $(last_admit))) -ge "$gap_ms" ]
-}
-
-take_slot() {
-  local i
-  for ((i = 1; i <= slots; i++)); do
-    exec {sfd}>"$dir/slot.$i.lock"
-    if flock -n "$sfd"; then slot=$i; return 0; fi
-    exec {sfd}>&-
-  done
-  return 1
+  # With caps the budget is the limit; 64 only bounds the search for a free slot file.
+  if [ "$caps" = on ]; then positive_or "$value" 64; else positive_or "$value" 4; fi
 }
 
 job=
@@ -95,9 +69,11 @@ on_signal() {
     for ((tick = 0; tick < 50; tick++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     if [ "$grp" = "$pid" ] || kill -0 "$pid" 2>/dev/null; then kill -KILL -- -"$grp" 2>/dev/null || true; fi
     wait "$pid" || rc=$?
+    drop_own_slice
     exit "$rc"
   fi
   [ -z "$job" ] || kill "$job" 2>/dev/null || true
+  drop_own_slice
   exit $((128 + $1))
 }
 trap 'on_signal 1' HUP
@@ -112,21 +88,30 @@ in_background() {
   job=
 }
 
+if [ -n "$bench" ]; then run_bench "$@"; fi
+
+read_cap "$(run_size "$@")"
+mkdir -p "$dir"
 started=$(now_ms)
 exec {afd}>"$dir/admit.lock"
 in_background flock "$afd"
 said=
 while :; do
   slots=$(slot_count)
-  busy=$(busy_count)
-  avail=$(avail_gb)
-  if admissible && take_slot; then break; fi
-  if [ "$busy" -ge "$slots" ]; then why="busy $busy/$slots"
-  elif [ "$avail" != na ] && [ "$avail" -lt "$floor" ]; then why="avail ${avail}G < ${floor}G"
-  else why="start gap or slot lock, busy $busy/$slots"; fi
-  [ -n "$said" ] || { echo "build-slot: queued ($why)" >&2; said=1; }
+  read_runs
+  read_memory
+  check_room
+  if [ -z "$why" ] && take_slot; then
+    [ "$caps" = on ] || break
+    if reserve; then break; fi
+    caps=off
+    exec {sfd}>&-
+    continue
+  fi
+  [ -n "$said" ] || { echo "build-slot: queued (${why:-start gap or slot lock, busy $busy/$slots})" >&2; said=1; }
   in_background sleep 1
 done
+[ -z "$alone" ] || echo "build-slot: this machine has less memory than the cap plus $reserve_gb GB, starting anyway" >&2
 
 admitted=$(now_ms)
 echo "$admitted" > "$dir/last-admit"
@@ -135,19 +120,26 @@ if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt $((5 * 1024 * 1024)) ]; then mv -f
 cmd="$*"
 cmd=${cmd//$'\n'/ }
 cwd=${PWD##*/}
+if [ "$avail" != na ]; then avail=$((avail / 1024)); fi
 printf '%s admit slot=%s wait_s=%s busy=%s/%s avail_gb=%s cwd=%s cmd=%s\n' "$(date -Is)" "$slot" \
   $(((admitted - started) / 1000)) "$busy" "$slots" "$avail" "${cwd:-/}" "${cmd:0:60}" >> "$log"
 exec {afd}>&-
+if [ "$caps" = on ]; then sweep_slices; fi
 
 export CARGO_BUILD_JOBS=$BUILD_JOBS NEXTEST_TEST_THREADS=$BUILD_JOBS BUILD_SLOT_HELD=1
 # Own process group, so a trapped signal stops CMD and everything it spawned. Not when build-slot already leads
 # its group (gate's detached step): the caller's group KILL must reach CMD too.
 grp=$$
 [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] || set -m
+run=(nice -n 19 "$@")
+if [ -n "$slice" ]; then wrap_run; export BUILD_SLOT_CAPPED=1; fi
 # {sfd}>&-: CMD must not inherit the slot, or a background child it leaves would hold the slot after CMD exits.
-nice -n 19 "$@" {sfd}>&- &
+"${run[@]}" {sfd}>&- &
 pid=$!
 if [ -o monitor ]; then grp=$pid; fi
 rc=0
 wait "$pid" || rc=$?
+trap '' HUP INT TERM
+exec {sfd}>&-
+finish_run
 exit "$rc"

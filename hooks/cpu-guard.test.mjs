@@ -27,7 +27,7 @@ const cliCommand = (command, bin) => {
 
   return stdout ? JSON.parse(stdout).hookSpecificOutput.updatedInput.command : null;
 };
-const HEAVY_EXAMPLES = ['cargo test -p a', 'pnpm turbo run test', 'pnpm -r test', 'pnpm --filter x test', 'npm test', 'pnpm nx test x', 'node --test hooks/*.test.mjs'];
+const HEAVY_EXAMPLES = ['cargo test -p a', 'cargo check', 'cargo doc', 'pnpm turbo run test', 'pnpm -r test', 'pnpm --filter x test', 'npm test', 'pnpm nx test x', 'node --test hooks/*.test.mjs'];
 const JS_EXAMPLES = ['pnpm vitest run', 'pnpm tsc --noEmit', 'npx playwright test', 'pnpm exec turbo run test', 'pnpm run build'];
 
 describe('cpu-guard', () => {
@@ -232,6 +232,17 @@ describe('cpu-guard', () => {
     it('24. WHEN gate or merge-batch is launched alone THEN it passes through unwrapped', () => {
       for (const cmd of ['~/.claude/scripts/gate task', '~/.claude/scripts/gate full --status x.json', '~/.claude/scripts/merge-batch a@1']) assert.deepEqual(decide(cmd, ctx), {}, cmd);
     }); // pin (Shared conventions): green before and after; kills adding gate/merge-batch to HEAVY
+  });
+
+  it('25. WHEN cargo check or cargo doc runs THEN it is wrapped in the gate lock', () => {
+    // rtk has its own form of `cargo check` and none of `cargo doc` (`rtk rewrite`, rtk 1.0.1)
+    assert.equal(decide('cargo check', ctx).command, `${WRAP}'rtk cargo check'`);
+    assert.equal(decide('cd x && cargo doc --no-deps', ctx).command, `${WRAP}'cd x && cargo doc --no-deps'`);
+  });
+
+  it('26. WHEN RUN_SIZE=big stands before a heavy command THEN the wrapped -c text still starts with it', () => {
+    assert.equal(decide('RUN_SIZE=big cargo test --workspace', ctx).command, `${WRAP}'RUN_SIZE=big rtk cargo test --workspace'`);
+    assert.equal(decide('RUN_SIZE=big pnpm test', ctx).command, `${WRAP}'RUN_SIZE=big pnpm test'`);
   });
 
   it('WHEN node --test names one to five files THEN it runs without the lock', () => {
