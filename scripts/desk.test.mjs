@@ -282,6 +282,7 @@ function world() {
   const fake = join(base, 'fake');
   const claude = join(fake, 'claude.cjs');
   const callsFile = join(fake, 'calls.jsonl');
+  const noRoster = join(home, 'no-roster.json'); // else every start would call the real systemctl
   const dir = boardDir(home, repo);
   const readBoardFile = (name) => readFileSync(join(dir, name), 'utf8');
   const sessions = (rows) => writeFileSync(join(fake, 'sessions.json'), JSON.stringify(rows));
@@ -291,7 +292,7 @@ function world() {
   sessions([]);
 
   async function desk(args, { input = '', cwd = repo, env = {} } = {}) {
-    const fullEnv = { ...process.env, DESK_HOME: home, DESK_CLAUDE: claude, DESK_POLL_MS: '50', ...env };
+    const fullEnv = { ...process.env, DESK_HOME: home, DESK_CLAUDE: claude, DESK_POLL_MS: '50', DESK_ROSTER: noRoster, ...env };
     const child = spawn(process.execPath, [SCRIPT, ...args], { cwd, env: fullEnv, timeout: CHILD_TIMEOUT_MS });
     const closed = once(child, 'close');
 
@@ -531,7 +532,7 @@ async function assertUndone(w, reason, { during, ...options } = {}) {
 function startedRows(w, count) {
   const ids = Array.from({ length: count }, (_, index) => String(index + 1).padStart(8, '0'));
 
-  return ids.map((id) => startedRow(w, `row-${id}`, id));
+  return ids.map((id) => ({ ...startedRow(w, `row-${id}`, id), heavy: false }));
 }
 
 function preload(w, code) {
@@ -582,13 +583,55 @@ function writeDecision(w, { text = DECISION, until = null } = {}) {
   writeFileSync(decisionPath(w), JSON.stringify({ text, savedAt: '2026-03-04T12:00:00.000Z', until }));
 }
 
-async function addAll(w, slugs) {
+async function addAll(w, slugs, options = []) {
   for (const slug of slugs) {
-    const r = await w.desk(['add', slug, '--mode', 'auto'], { input: 'x' });
+    const r = await w.desk(['add', slug, '--mode', 'auto', ...options], { input: 'x' });
 
     assert.equal(r.status, 0, r.stderr);
   }
 }
+
+// Ends by itself, like spawnIdle. Its command line reads like the one of the Claude daemon when `words` say so.
+async function spawnDaemon(words) {
+  const code = "console.log('up'); setTimeout(() => {}, 60_000)";
+  const child = spawn(process.execPath, ['-e', code, ...words], { stdio: ['ignore', 'pipe', 'ignore'] });
+
+  children.add(child);
+  child.on('close', () => children.delete(child));
+  await once(child.stdout, 'data');
+
+  return child;
+}
+
+// The environment that shows the desk this roster and records its systemctl calls; a null text leaves the roster out.
+function oomEnv(w, rosterText) {
+  const roster = join(w.fake, 'roster.json');
+  const systemctl = join(w.fake, 'systemctl');
+  const code = `require('node:fs').appendFileSync(${JSON.stringify(join(w.fake, 'systemctl.jsonl'))}, JSON.stringify(process.argv.slice(2)) + '\\n');`;
+
+  if (rosterText !== null) writeFileSync(roster, rosterText);
+  writeFileSync(systemctl, `#!${process.execPath}\n${code}\nprocess.exit(1);\n`, { mode: 0o755 });
+
+  return { DESK_ROSTER: roster, DESK_SYSTEMCTL: systemctl };
+}
+
+function systemctlCalls(w) {
+  const path = join(w.fake, 'systemctl.jsonl');
+
+  if (!existsSync(path)) return [];
+
+  return readFileSync(path, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+}
+
+function readOwnScope() {
+  const path = '/proc/self/cgroup';
+  const unit = existsSync(path) ? readFileSync(path, 'utf8').trim().split('/').at(-1) : '';
+
+  return unit.endsWith('.scope') ? unit : undefined;
+}
+
+const ownScope = readOwnScope();
+const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
 
 describe('desk', { concurrency: 4 }, () => {
   it('add writes the brief unchanged and a queued row, status prints it', async () => {
@@ -601,7 +644,7 @@ describe('desk', { concurrency: 4 }, () => {
     const [{ addedAt, ...row }] = w.board();
     assert.deepEqual(row, {
       slug: 'login-fix', mode: 'auto', after: [], stored: 'queued', target: null, baseSha: null, sessionId8: null, note: null,
-      text,
+      heavy: false, text,
     });
     assert.ok(Date.parse(addedAt) > 0, addedAt);
     assert.deepEqual(w.seen(), { 'login-fix': { state: 'queued', sha: null } });
@@ -1119,6 +1162,90 @@ describe('desk', { concurrency: 4 }, () => {
     const working = ['00000002', '00000003', '00000004', '00000005'].map((id) => ({ id, state: 'working' }));
     w.sessions([{ id: '00000001', state: 'blocked' }, ...working]);
     assert.equal((await w.desk(['start'])).stdout, 'started fff [00000006]\n');
+  });
+
+  it('starts two heavy requests, holds the third, and lets a light one pass', async () => {
+    const w = world();
+    await addAll(w, ['h1x', 'h2x', 'h3x'], ['--heavy']);
+    await addAll(w, ['l1x']);
+
+    assert.deepEqual(w.board().map(({ heavy }) => heavy), [true, true, true, false]);
+    assert.equal((await w.desk(['start'])).stdout, [
+      'started h1x [00000001]', 'started h2x [00000002]', 'h3x: two heavy requests are working', 'started l1x [00000003]', '',
+    ].join('\n'));
+
+    w.sessions([{ id: '00000001', state: 'blocked' }, ...['00000002', '00000003'].map((id) => ({ id, state: 'working' }))]);
+    assert.equal((await w.desk(['start'])).stdout, 'started h3x [00000004]\n');
+  });
+
+  it('starts two heavy requests after a light one of the same run', async () => {
+    const w = world();
+    await addAll(w, ['l1x']);
+    await addAll(w, ['h1x', 'h2x'], ['--heavy']);
+
+    assert.equal((await w.desk(['start'])).stdout, 'started l1x [00000001]\nstarted h1x [00000002]\nstarted h2x [00000003]\n');
+  });
+
+  it('counts a row without the field as heavy', async () => {
+    const w = world();
+    writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), { slug: 'old', text: 'x' }, { slug: 'new', text: 'x', heavy: false }]);
+    w.sessions([{ id: '00000001', state: 'working' }, { id: '00000002', state: 'done' }]); // working and stalled
+
+    assert.equal((await w.desk(['start'])).stdout, 'old: two heavy requests are working\nstarted new [00000003]\n');
+  });
+
+  it('names the missing slot before the two heavy requests', async () => {
+    const w = world();
+    const rows = startedRows(w, 5).map((row) => ({ ...row, heavy: true }));
+    writeBoard(w, [...rows, { slug: 'next', heavy: true }]);
+    w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'working' })));
+
+    assert.equal((await w.desk(['start'])).stdout, 'next: no free slot\n');
+  });
+
+  it('asks oomd to spare the scope of the daemon', { skip: NO_SCOPE }, async () => {
+    const call = ['--user', 'set-property', '--runtime', ownScope, 'ManagedOOMPreference=avoid'];
+    const daemon = await spawnDaemon(['daemon', 'run']);
+    const rosterText = JSON.stringify({ supervisorPid: daemon.pid });
+    const w = world();
+    await addAll(w, ['aaa', 'bbb']);
+
+    const started = await w.desk(['start'], { env: oomEnv(w, rosterText) });
+
+    assert.deepEqual(started, { status: 0, stdout: 'started aaa [00000001]\nstarted bbb [00000002]\n', stderr: '' });
+    assert.deepEqual(systemctlCalls(w), [call, call]);
+
+    const asked = answerWorld();
+    const answered = await answer(asked, { env: oomEnv(asked, rosterText) });
+
+    assert.deepEqual(answered, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
+    assert.deepEqual(systemctlCalls(asked), [call]);
+  });
+
+  it('starts as usual with a stale or broken roster', async () => {
+    const other = await spawnDaemon(['something', 'else']);
+    const rosters = [
+      null, '', '{', 'null', '{}', '{"supervisorPid":"../self"}', `{"supervisorPid":${GONE_PID}}`, `{"supervisorPid":${other.pid}}`,
+    ];
+
+    for (const rosterText of rosters) {
+      const w = world();
+      await addAll(w, ['aaa']);
+
+      const r = await w.desk(['start'], { env: oomEnv(w, rosterText) });
+
+      assert.deepEqual(r, { status: 0, stdout: 'started aaa [00000001]\n', stderr: '' }, String(rosterText));
+      assert.deepEqual(systemctlCalls(w), [], String(rosterText));
+    }
+  });
+
+  it('starts as usual when systemctl is missing', { skip: NO_SCOPE }, async () => {
+    const daemon = await spawnDaemon(['daemon', 'run']);
+    const w = world();
+    await addAll(w, ['aaa']);
+    const env = { ...oomEnv(w, JSON.stringify({ supervisorPid: daemon.pid })), DESK_SYSTEMCTL: join(w.fake, 'missing') };
+
+    assert.deepEqual(await w.desk(['start'], { env }), { status: 0, stdout: 'started aaa [00000001]\n', stderr: '' });
   });
 
   it('never has more than 10 open', async () => {
@@ -2739,6 +2866,33 @@ process.kill = () => {
     assert.match((await w.desk(['start'])).stdout, /^started ccc /m);
   });
 
+  it('edits only the weight, and refuses --heavy with --no-heavy', async () => {
+    const w = world();
+    writeBoard(w, ORDER_ROWS);
+    const [aaa, bbb, ccc] = w.board();
+
+    const heavy = await w.desk(['edit', 'ccc', '--heavy']);
+
+    assert.deepEqual(heavy, { status: 0, stdout: 'edited ccc: heavy\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: true }]);
+
+    const light = await w.desk(['edit', 'ccc', '--no-heavy']);
+
+    assert.deepEqual(light, { status: 0, stdout: 'edited ccc: not heavy\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: false }]);
+
+    const both = await w.desk(['edit', 'ccc', '--no-after', '--heavy']);
+
+    assert.deepEqual(both, { status: 0, stdout: 'edited ccc: after nothing, heavy\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true }]);
+
+    const refused = await w.desk(['edit', 'ccc', '--heavy', '--no-heavy']);
+
+    assert.deepEqual([refused.status, refused.stdout], [2, '']);
+    assert.ok(refused.stderr.includes('edit needs one slug and either --after or --no-after, or --heavy or --no-heavy\nusage'), refused.stderr);
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true }]);
+  });
+
   for (const [name, args, status, reason] of [
     ['an unknown request', ['ddd', '--no-after'], 1, /^desk: unknown request: ddd\n$/],
     ['an unknown request in the list', ['ccc', '--after', 'aaa,ddd,eee'], 1, /^desk: unknown request: ddd, eee\n$/],
@@ -2746,6 +2900,8 @@ process.kill = () => {
     ['a loop', ['bbb', '--after', 'ccc'], 1, /^desk: ccc already waits for bbb\n$/],
     ['a loop over two requests', ['aaa', '--after', 'ccc'], 1, /^desk: ccc already waits for aaa\n$/],
     ['a started request', ['run', '--no-after'], 1, /^desk: run is started, not queued\n$/],
+    ['the weight of a started request', ['run', '--no-heavy'], 1, /^desk: run is started, not queued\n$/],
+    ['both order options next to a weight', ['ccc', '--after', 'aaa', '--no-after', '--heavy'], 2, /edit needs one slug[\s\S]*usage/],
     ['a cancelled request', ['old', '--no-after'], 1, /^desk: old is cancelled, not queued\n$/],
     ['no slug', ['--no-after'], 2, /edit needs one slug[\s\S]*usage/],
     ['two slugs', ['aaa', 'bbb', '--no-after'], 2, /edit needs one slug[\s\S]*usage/],
@@ -3373,6 +3529,12 @@ describe('orchestrator role', () => {
   it('names only desk commands that exist', () => {
     const named = new Set([...body.matchAll(/scripts\/desk ([a-z]+)/g)].map((m) => m[1]));
     assert.deepEqual([...named].sort(), ['add', 'agree', 'answer', 'cancel', 'decide', 'edit', 'start', 'status', 'wait']);
+  });
+  it('sets the weight of a request and says what a heavy one waits for', () => {
+    const rules = sectionOf('A new request');
+    assert.match(rules, /^   ~\/\.claude\/scripts\/desk add .* --heavy .*<<'DESK_REQUEST_END'$/m);
+    assert.match(rules, /Set `--heavy` when the request will build, test or bench a compiled project .* or run a full suite\. .* In doubt, set it\./);
+    assert.match(rules, /`two heavy requests are working`.*it waits until one of the heavy ones is done or waits for an answer/);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);

@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-// desk add <slug> --mode auto|review [--after a,b] — queue a request; its text comes on stdin; --after may be repeated.
+// desk add <slug> --mode auto|review [--after a,b] [--heavy] — queue a request; its text comes on stdin; --after may be
+//   repeated; --heavy says that it will run tests, benches or big builds.
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
-// desk start — start the queued requests that have a free slot, each in its own background session and worktree.
-// desk edit <slug> --after a,b | --no-after — change what a queued request waits for; everything else about it stays.
+// desk start — start the queued requests that have a free slot, each in its own background session and worktree. At most two
+//   heavy ones work at a time; a request that is not heavy passes one that waits for this.
+// desk edit <slug> [--after a,b | --no-after] [--heavy | --no-heavy] — change what a queued request waits for, its weight, or
+//   both; everything else about it stays.
 // desk cancel <slug> [--finished <commit>] — drop a request; stops its session and keeps its worktree and branch. With the
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
 //   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
@@ -30,6 +33,7 @@
 // DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
 // stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
+// desk-oom.js reads two more, DESK_ROSTER and DESK_SYSTEMCTL.
 // Exit 0 done (a cleanup or a list that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
 'use strict';
 
@@ -43,12 +47,13 @@ const { basename, dirname, join, resolve } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { parseArgs } = require('node:util');
 
+const { spareDaemon } = require('./desk-oom.js');
 const { countSlots, deriveState, isFinished, parseReport, toTurnState } = require('./desk-state.js');
 
-const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (request text on stdin)
+const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy]   (request text on stdin)
        desk status [--all]
        desk start
-       desk edit <slug> --after a,b | --no-after   (only a queued request)
+       desk edit <slug> [--after a,b | --no-after] [--heavy | --no-heavy]   (only a queued request)
        desk cancel <slug> [--finished <commit>]   (the 40 characters of the report; refuses while work may be left)
        desk answer <slug>   (the user's text on stdin)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
@@ -57,9 +62,14 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b]   (reques
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
 const SLUG = /^[a-z0-9-]{3,40}$/;
 const MODES = ['auto', 'review'];
-// Both are multiple because parseArgs otherwise keeps only the last value without a word.
-const ADD_OPTIONS = { mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true } };
-const EDIT_OPTIONS = { after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' } };
+// The options with a value are multiple because parseArgs otherwise keeps only the last value without a word.
+const ADD_OPTIONS = {
+  mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true }, heavy: { type: 'boolean' },
+};
+const EDIT_OPTIONS = {
+  after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' },
+  heavy: { type: 'boolean' }, 'no-heavy': { type: 'boolean' },
+};
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
@@ -77,6 +87,7 @@ const POLL_MS = 15_000;
 const GRACE_MS = 180_000; // Claude Code itself refuses most prompts of a worker after about 2 minutes
 const MAX_LIST_FAILURES = 5;
 const MAX_BUSY = 5;
+const MAX_HEAVY = 2; // of the busy ones
 const MAX_OPEN = 10;
 const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8})\b/m; // a copy of a session is printed without a name behind the id
 const LAUNCH_TIMEOUT_MS = 60_000; // also for a resume
@@ -138,6 +149,8 @@ class UsageError extends Error {}
 
 const toSlashes = (path) => path.replaceAll('\\', '/');
 const toPathKey = (path) => toSlashes(path).toLowerCase();
+const isHeavy = ({ heavy }) => heavy !== false; // a row from before 2026-12-26 does not say, so it counts as heavy
+const countRunning = (running) => countSlots(running.map(({ state }) => state));
 const toWorktreeFolder = (slug) => `.claude/worktrees/desk-${slug}`; // below the root of the repo
 
 function sleep(ms) {
@@ -770,7 +783,7 @@ function refuseSlug(command, positionals) {
 
 function parseAdd(args) {
   const { positionals, values } = parseCommand(args, ADD_OPTIONS);
-  const { mode: modes = [], after: lists = [] } = values;
+  const { mode: modes = [], after: lists = [], heavy = false } = values;
   const [slug = '', ...otherSlugs] = positionals;
   const [mode, ...otherModes] = modes;
   const isSlug = SLUG.test(slug);
@@ -780,7 +793,7 @@ function parseAdd(args) {
   if (!isUsable) throw new UsageError('add needs one valid slug and a mode');
 
   const after = lists.flatMap((list) => list.split(','));
-  const request = { slug, mode, after };
+  const request = { slug, mode, after, heavy };
 
   return request;
 }
@@ -800,7 +813,7 @@ function refuseUnknown(slugs, { rows }) {
   if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
 }
 
-function addRow(board, { slug, mode, after }, text) {
+function addRow(board, { slug, mode, after, heavy }, text) {
   const isUsed = board.rows.some((row) => row.slug === slug);
 
   if (isUsed) throw new Error(`${slug} is already on the board`);
@@ -808,7 +821,9 @@ function addRow(board, { slug, mode, after }, text) {
   refuseUnknown(after, board);
 
   const addedAt = new Date().toISOString();
-  const row = { slug, mode, after, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text };
+  const row = {
+    slug, mode, after, heavy, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text,
+  };
 
   writeRequest({ slug, text, base: 'set by desk start' }, board);
   board.rows.push(row);
@@ -827,17 +842,23 @@ function add(args) {
   withBoard(root, (board) => addRow(board, request, text));
 }
 
+// An option that was not given is undefined in the result.
 function parseEdit(args) {
   const { positionals, values } = parseCommand(args, EDIT_OPTIONS);
-  const { after: lists = [], 'no-after': isFreed = false } = values;
+  const { after: lists = [], 'no-after': isFreed = false, heavy = false, 'no-heavy': isLight = false } = values;
   const [slug, ...otherSlugs] = positionals;
   const hasAfter = lists.length > 0;
-  const isUsable = slug !== undefined && otherSlugs.length === 0 && hasAfter !== isFreed;
+  const hasOrder = hasAfter || isFreed;
+  const hasWeight = heavy || isLight;
+  const isClear = !(hasAfter && isFreed) && !(heavy && isLight);
+  const isOneSlug = slug !== undefined && otherSlugs.length === 0;
+  const isUsable = isOneSlug && isClear && (hasOrder || hasWeight);
 
-  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after');
+  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after, or --heavy or --no-heavy');
 
   const names = lists.flatMap((list) => list.split(','));
-  const edited = { slug, after: [...new Set(names)] };
+  const after = hasOrder ? [...new Set(names)] : undefined;
+  const edited = { slug, after, heavy: hasWeight ? heavy : undefined };
 
   return edited;
 }
@@ -855,13 +876,7 @@ function isBehind(slug, other, board, visited = new Set()) {
   return row.after.some((name) => isBehind(name, other, board, visited));
 }
 
-function editRow(board, { slug, after }) {
-  refuseUnknown([slug], board);
-
-  const { stored } = board.rows.find((row) => row.slug === slug);
-
-  if (stored !== 'queued') throw new Error(`${slug} is ${stored}, not queued`);
-
+function refuseOrder(slug, after, board) {
   refuseUnknown(after, board);
 
   if (after.includes(slug)) throw new Error(`${slug} cannot wait for itself`);
@@ -869,11 +884,24 @@ function editRow(board, { slug, after }) {
   const follower = after.find((name) => isBehind(name, slug, board));
 
   if (follower) throw new Error(`${follower} already waits for ${slug}`);
+}
 
-  const order = after.join(',') || 'nothing';
+function editRow(board, { slug, after, heavy }) {
+  refuseUnknown([slug], board);
 
-  saveRow(board, slug, { after });
-  process.stdout.write(`edited ${slug}: after ${order}\n`);
+  const row = board.rows.find((item) => item.slug === slug);
+  const { stored } = row;
+
+  if (stored !== 'queued') throw new Error(`${slug} is ${stored}, not queued`);
+  if (after) refuseOrder(slug, after, board);
+
+  const changes = { after: after ?? row.after, heavy: heavy ?? row.heavy };
+  const order = after && `after ${after.join(',') || 'nothing'}`;
+  const weight = heavy === undefined ? undefined : `${heavy ? '' : 'not '}heavy`;
+  const shown = [order, weight].filter(Boolean).join(', ');
+
+  saveRow(board, slug, changes);
+  process.stdout.write(`edited ${slug}: ${shown}\n`);
 }
 
 function edit(args) {
@@ -954,17 +982,23 @@ function status(args) {
   saveSeen(board, toSeen(lasting));
 }
 
-// Returns why the row cannot start now, undefined when it can.
-function findObstacle({ slug, after }, states, board) {
-  const cancelled = board.rows.filter((row) => row.stored === 'cancelled').map((row) => row.slug);
+// Returns why the row cannot start now, undefined when it can. `running` holds the state and the weight of each started row.
+function findObstacle(row, running, board) {
+  const { slug, after } = row;
+  const cancelled = board.rows.filter((item) => item.stored === 'cancelled').map((item) => item.slug);
   const pending = after.filter((name) => !cancelled.includes(name));
 
   if (pending.length > 0) return `waits for ${pending.join(',')}`;
 
-  const { busy, open } = countSlots(states);
+  const { busy, open } = countRunning(running);
   const hasSlot = busy < MAX_BUSY && open < MAX_OPEN;
 
   if (!hasSlot) return 'no free slot';
+
+  const { busy: heavyBusy } = countRunning(running.filter(isHeavy));
+  const hasRoom = !isHeavy(row) || heavyBusy < MAX_HEAVY;
+
+  if (!hasRoom) return 'two heavy requests are working';
 
   const folder = toWorktreeFolder(slug);
   const isTaken = existsSync(join(board.root, folder));
@@ -1061,10 +1095,11 @@ function startQueued(board) {
   const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
   const startedRows = board.rows.filter((row) => row.stored === 'started');
   const sessions = readSessions(startedRows);
-  const states = readRows(startedRows, sessions, board).map(({ state }) => state);
+  const readings = readRows(startedRows, sessions, board);
+  const running = startedRows.map(({ heavy }, index) => ({ state: readings[index].state, heavy }));
 
   for (const row of queued) {
-    const obstacle = findObstacle(row, states, board);
+    const obstacle = findObstacle(row, running, board);
 
     if (obstacle) {
       process.stdout.write(`${row.slug}: ${obstacle}\n`);
@@ -1073,7 +1108,8 @@ function startQueued(board) {
 
     const sessionId8 = launchRow(row, pushTargets, board);
 
-    states.push('working');
+    spareDaemon();
+    running.push({ state: 'working', heavy: row.heavy });
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
   }
 }
@@ -1426,6 +1462,7 @@ function answerRow(board, slug, text) {
   // The worker has the text by now. An error here would get it sent a second time.
   tryStep(() => saveRow(board, slug, { note: null }));
   tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
+  spareDaemon();
   process.stdout.write(`answered ${slug} [${sessionId8}]\n`);
 }
 
