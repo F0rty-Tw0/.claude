@@ -592,9 +592,11 @@ async function addAll(w, slugs, options = []) {
 }
 
 // Ends by itself, like spawnIdle. Its command line reads like the one of the Claude daemon when `words` say so.
-async function spawnDaemon(words) {
+// `wrapper` is a command that runs it in its own place, with the same process id.
+async function spawnDaemon(words, wrapper = []) {
   const code = "console.log('up'); setTimeout(() => {}, 60_000)";
-  const child = spawn(process.execPath, ['-e', code, ...words], { stdio: ['ignore', 'pipe', 'ignore'] });
+  const [command, ...args] = [...wrapper, process.execPath, '-e', code, ...words];
+  const child = spawn(command, args, { stdio: ['ignore', 'pipe', 'ignore'] });
 
   children.add(child);
   child.on('close', () => children.delete(child));
@@ -632,6 +634,7 @@ function readOwnScope() {
 
 const ownScope = readOwnScope();
 const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
+const NO_USER_SYSTEMD = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status === 0 ? false : 'no systemd user manager';
 
 describe('desk', { concurrency: 4 }, () => {
   it('add writes the brief unchanged and a queued row, status prints it', async () => {
@@ -1204,7 +1207,7 @@ describe('desk', { concurrency: 4 }, () => {
   });
 
   it('asks oomd to spare the scope of the daemon', { skip: NO_SCOPE }, async () => {
-    const call = ['--user', 'set-property', '--runtime', ownScope, 'ManagedOOMPreference=avoid'];
+    const call = ['--user', 'set-property', '--runtime', ownScope, 'ManagedOOMPreference=avoid', 'MemoryLow=0'];
     const daemon = await spawnDaemon(['daemon', 'run']);
     const rosterText = JSON.stringify({ supervisorPid: daemon.pid });
     const w = world();
@@ -1221,6 +1224,22 @@ describe('desk', { concurrency: 4 }, () => {
     assert.deepEqual(answered, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
     assert.deepEqual(systemctlCalls(asked), [call]);
   });
+
+  it('puts the mark that oomd reads on the running scope of the daemon', { skip: NO_USER_SYSTEMD }, async () => {
+    const unit = `desktest-${process.pid}.scope`;
+    const daemon = await spawnDaemon(['daemon', 'run'], ['systemd-run', '--user', '--scope', '--quiet', '--collect', `--unit=${unit}`]);
+    const w = world();
+    const roster = join(w.fake, 'roster.json');
+    writeFileSync(roster, JSON.stringify({ supervisorPid: daemon.pid }));
+    const cgroup = readFileSync(`/proc/${daemon.pid}/cgroup`, 'utf8').trim().split('::')[1];
+    const readMarks = () => spawnSync('python3', ['-c', 'import os, sys; print(os.listxattr(sys.argv[1]))', `/sys/fs/cgroup${cgroup}`], { encoding: 'utf8' }).stdout.trim();
+    await addAll(w, ['aaa']);
+
+    assert.ok(cgroup.endsWith(unit), cgroup);
+    assert.equal(readMarks(), '[]');
+    assert.equal((await w.desk(['start'], { env: { DESK_ROSTER: roster } })).status, 0);
+    assert.equal(readMarks(), "['user.oomd_avoid']");
+  }); // red before the change: systemd stored the preference and wrote no mark
 
   it('starts as usual with a stale or broken roster', async () => {
     const other = await spawnDaemon(['something', 'else']);

@@ -41,7 +41,9 @@ function spareDaemon() {
 
     if (!scope) return;
 
-    const args = ['--user', 'set-property', '--runtime', scope, 'ManagedOOMPreference=avoid'];
+    // On a running scope systemd only stores the preference. A cgroup limit in the same call makes it write the mark that
+    // systemd-oomd reads (user.oomd_avoid); MemoryLow=0 is the default, so it changes nothing else.
+    const args = ['--user', 'set-property', '--runtime', scope, 'ManagedOOMPreference=avoid', 'MemoryLow=0'];
 
     const options = { stdio: 'ignore', timeout: SYSTEMCTL_TIMEOUT_MS, killSignal: 'SIGKILL' };
 
