@@ -149,6 +149,8 @@ describe('cpu-lock', () => {
 
   it('WHEN a gate or a bench runs without a cap of its own THEN CMD is in the shared slice, outside the scope of its caller', { skip: noUserManager }, () => {
     for (const mode of ['gate', 'bench']) assert.match(runOk(mode, 'cat', '/proc/self/cgroup').stdout, new RegExp(`/${SLICE}/`), mode);
+    const leftover = spawnSync(LOCK_SCRIPT, ['bench', 'cat', '/proc/self/cgroup'], { env: { ...env, BUILD_SLOT_CAPPED: '1' }, encoding: 'utf8' });
+    assert.match(leftover.stdout, new RegExp(`/${SLICE}/`), 'inherited BUILD_SLOT_CAPPED');
   });
 
   it('WHEN CMD outgrows the memory ceiling THEN only CMD is killed and its caller goes on', { skip: noUserManager }, () => {

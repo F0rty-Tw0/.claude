@@ -59,6 +59,7 @@ fi
 # Bytes, not "60%": systemd keeps a percentage in a file of its own, which later beats an absolute value.
 slice="${CPU_LOCK_SLICE:-claude-heavy.slice}"
 scope=()
+[ "${BUILD_SLOT_HELD:-}" = 1 ] || unset BUILD_SLOT_CAPPED # build-slot sets both; alone it is a leftover
 if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version >/dev/null 2>&1; then
   mem_max="${CPU_LOCK_MEM_MAX:-$(awk '/^MemTotal:/ { printf "%dK", $2 * 0.6 }' /proc/meminfo)}"
   if ! systemctl --user set-property --runtime "$slice" "MemoryMax=$mem_max" "MemorySwapMax=${CPU_LOCK_SWAP_MAX:-2G}" 2>/dev/null; then
