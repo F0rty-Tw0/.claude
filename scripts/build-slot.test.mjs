@@ -12,7 +12,8 @@ const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/4 avail_gb=64 cwd=\S+
 // Inherited slot/lock state would mark every call as nested (cpu-guard wraps `node --test` in cpu-lock gate).
 const {
   CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
-  BUILD_CAPS, BUILD_CAP_MB, BUILD_BUDGET_GB, BUILD_RESERVE_GB, RUN_SIZE, ...outer
+  BUILD_CAPS, BUILD_CAP_MB, BUILD_BUDGET_GB, BUILD_RESERVE_GB, RUN_SIZE,
+  DBUS_SESSION_BUS_ADDRESS, ...outer // off inside a capped run; without it busctl takes the bus of the user
 } = process.env;
 const root = mkdtempSync(join(tmpdir(), 'build-slot-'));
 const live = [];
@@ -471,7 +472,7 @@ describe('build-slot caps', { skip: !manager }, () => {
   it('18a. WHEN an empty slice belongs to a live process THEN another run leaves it alone', () => {
     const name = `build-run${process.pid}x1.slice`;
     const target = ['org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager'];
-    spawnSync('busctl', ['--user', 'call', ...target, 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '0', '0']);
+    spawnSync('busctl', ['--user', 'call', ...target, 'StartTransientUnit', 'ssa(sv)a(sa(sv))', name, 'fail', '0', '0'], { env: outer });
     call(capped().env, 3, 'true');
     const kept = sliceExists(name);
     stopUnits(name);
