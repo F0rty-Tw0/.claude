@@ -24,7 +24,7 @@ if [ "${1:-}" = --bench ]; then bench=1; shift; fi
 [ "$#" -gt 0 ] || { echo "usage: build-slot [--bench] CMD..." >&2; exit 2; }
 
 positive_or() { if [[ $1 =~ ^[1-9][0-9]*$ ]]; then echo "$1"; else echo "$2"; fi; }
-whole_or() { if [[ $1 =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
+whole_or() { if [[ $1 =~ ^[0-9]+$ ]]; then echo $((10#$1)); else echo "$2"; fi; }
 plainly() { if [ -n "$bench" ]; then exec "$@"; else exec nice -n 19 "$@"; fi; }
 
 if [ -z "$bench" ]; then
@@ -32,6 +32,7 @@ if [ -z "$bench" ]; then
   export BUILD_JOBS
 fi
 if [ "${BUILD_SLOT_OFF:-}" = 1 ] || [ "${BUILD_SLOT_HELD:-}" = 1 ]; then plainly "$@"; fi
+unset BUILD_SLOT_CAPPED
 # No flock (stock macOS, Git Bash): run CMD unslotted rather than fail every wrapped build.
 command -v flock >/dev/null || { echo "build-slot: flock not found, running without a slot" >&2; plainly "$@"; }
 

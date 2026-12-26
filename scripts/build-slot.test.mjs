@@ -274,6 +274,12 @@ describe('build-slot', () => {
     assert.ok(existsSync(join(full.dir, 'admit.log.1')));
     assert.equal(logLines(full.dir).length, 1);
   });
+
+  it('10a. WHEN the floor has a leading zero THEN it is decimal; an inherited BUILD_SLOT_CAPPED never reaches an uncapped CMD', () => {
+    const { env } = fresh({ BUILD_MEM_FLOOR_GB: '08', BUILD_SLOT_CAPPED: '1' });
+    const r = call(env, 3, 'sh', '-c', 'echo "[$BUILD_SLOT_CAPPED]"');
+    assert.deepEqual([r.status, r.stdout], [0, '[]\n']);
+  });
 });
 
 const RUN_CAP = join(import.meta.dirname, 'run-cap.sh');
@@ -375,6 +381,13 @@ describe('build-slot caps', { skip: !manager }, () => {
     const beside = call(env, 1, 'true');
     assert.equal(beside.status, 124);
     assert.match(beside.stderr, /build-slot: queued \(caps 0\.1\+1\.1 > 1 GB\)/);
+  });
+
+  it('14b. WHEN no budget is set THEN it is 18 GB: a third normal run waits', async () => {
+    const { env } = capped({ BUILD_CAP_MB: '' });
+    await hold(env, 4);
+    await hold(env, 4);
+    assert.match(call(env, 1, 'true').stderr, /build-slot: queued \(caps 14\+7 > 18 GB\)/);
   });
 
   it('15. WHEN MemAvailable covers the cap but not the growth of a running run THEN the next one waits', async () => {
