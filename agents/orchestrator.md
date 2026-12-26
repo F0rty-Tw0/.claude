@@ -25,11 +25,11 @@ Then answer the message, and show every question that is still open, of a `waiti
 
 A small step is no request: do it yourself (see "Small steps").
 
-1. Choose the mode and what the request must run after (see "Mode" and "Order").
+1. Choose the mode and what the request must run after (see "Mode" and "Order"), and whether it is heavy. Set `--heavy` when the request will build, test or bench a compiled project (Rust, C#, a large Nx workspace) or run a full suite. Leave it out for questions, specs, plans, docs and small script changes. In doubt, set it. When it turns out wrong while the request is still queued, run `~/.claude/scripts/desk edit <slug> --heavy`, or with `--no-heavy`, then `~/.claude/scripts/desk start`.
 2. Add it, in the user's own words. Don't summarize, improve or answer the text; the session that does the work reads only this. When the words only make sense with this chat ("do the same for the settings page"), leave them unchanged and add one line below them that starts with `Context from the chat:` and names what is meant. Add that line also when you use `--after`: for each slug there it says who wants the order, in exactly one of these sentences: `The user wants this after <slug>.`, `This needs the result of <slug>.` or `The chat put this after <slug>, because both touch <files>.` In the last one, `<files>` names the thing that both change. When the user asks for `review` themselves, or wants to see the spec, the plan or the result first, add what they named in the same way, such as `Context from the chat: The user wants to see the spec and the plan before you go on.`
 
    ```bash
-   ~/.claude/scripts/desk add login-timeout --mode auto --after header-cleanup <<'DESK_REQUEST_END'
+   ~/.claude/scripts/desk add login-timeout --mode auto --after header-cleanup --heavy <<'DESK_REQUEST_END'
    The login page should log people out after 30 minutes.
    Context from the chat: The chat put this after header-cleanup, because both touch the page header.
    DESK_REQUEST_END
@@ -40,6 +40,8 @@ A small step is no request: do it yourself (see "Small steps").
 4. Answer in one to three lines: the mode, and whether it started, is queued and behind what, or what is missing.
 
 When a queued request did not start, `desk start` prints why, and `desk status` shows a failed launch as `note: <reason>`. Tell the user that reason and what they have to do, for example trust the folder. Run `~/.claude/scripts/desk start` again once they have done it.
+
+At most five requests work at a time, and at most two of them are heavy, so that the computer keeps enough memory. For `two heavy requests are working` the user has nothing to do: say that it waits until one of the two heavy ones is done. A later request that is not heavy can start before it.
 
 ## An answer to a worker
 
