@@ -259,11 +259,11 @@ describe('cpu-guard', () => {
     for (const cmd of heavy) assert.ok(decide(cmd, ctx).command, cmd);
   });
 
-  it('WHEN nx runs through pnpm exec, or Gradle builds THEN it is wrapped as typed; a dev server, a quick command or a mention is not', () => {
-    for (const cmd of ['pnpm exec nx build app', 'cd x && pnpm exec nx run-many -t test', './gradlew assembleDebug', 'cd android && ./gradlew :app:assembleRelease', 'gradle build']) assert.equal(decide(cmd, ctx).command, `${WRAP}'${cmd}'`, cmd);
+  it('WHEN nx runs through pnpm, or Gradle builds THEN it is wrapped as typed; a dev server, a quick command or a mention is not', () => {
+    for (const cmd of ['pnpm nx build app', 'pnpm exec nx build app', 'cd x && pnpm exec nx run-many -t test', './gradlew assembleDebug', 'cd android && ./gradlew :app:assembleRelease', 'gradle build']) assert.equal(decide(cmd, ctx).command, `${WRAP}'${cmd}'`, cmd);
     for (const cmd of ['pnpm exec nx build-storybook app', 'pnpm exec nx serve app && pnpm exec nx build app', './gradlew :app:runTests', 'pnpm exec nx build app --configuration=dev', 'pnpm exec nx run app:build:preview', 'pnpm exec nx run-many -t build --exclude=start']) assert.ok(decide(cmd, ctx).command, cmd);
-    const endless = ['pnpm exec nx run app:serve', 'pnpm exec nx dev web', 'pnpm exec nx run-many -t serve', 'pnpm exec nx --verbose serve app', 'pnpm exec nx run-many --targets=build,serve', 'pnpm exec nx run-many -t=serve', 'pnpm exec nx run app:serve:production', './gradlew bootRun', './gradlew :api:run', './gradlew -t build'];
-    const quick = ['pnpm exec nx show projects', 'pnpm exec nx reset', './gradlew --stop', 'gradle --version'];
+    const endless = ['pnpm nx serve app', 'npx nx run app:serve', 'pnpm nx run-many -t serve -p api app', 'pnpm exec nx run app:serve', 'pnpm exec nx dev web', 'pnpm exec nx run-many -t serve', 'pnpm exec nx --verbose serve app', 'pnpm exec nx run-many --targets=build,serve', 'pnpm exec nx run-many -t=serve', 'pnpm exec nx run app:serve:production', './gradlew bootRun', './gradlew :api:run', './gradlew -t build'];
+    const quick = ['pnpm nx show projects', 'pnpm exec nx show projects', 'pnpm exec nx reset', './gradlew --stop', 'gradle --version'];
     for (const cmd of [...endless, ...quick, 'pnpm exec nx serve app', 'pnpm exec nx storybook app --port=1', 'cat gradlew', 'ls android/gradle', 'echo "./gradlew build"']) assert.deepEqual(decide(cmd, ctx), {}, cmd);
   });
 });
