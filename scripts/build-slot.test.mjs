@@ -146,14 +146,14 @@ describe('build-slot', () => {
     assert.equal(call(noMeminfo, 3, 'true').status, 0);
   });
 
-  it('3a. WHEN a run without a cap is busy THEN the next one needs the floor for both', async () => {
+  it('3a. WHEN a run without a cap is busy THEN the next one needs the floor plus a normal cap for it', async () => {
     const { env, meminfo } = fresh();
     writeFileSync(meminfo, `MemAvailable: ${9 * 1024 ** 2} kB\n`);
     await hold(env, 5);
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /avail 9G < 12G/);
-    writeFileSync(meminfo, `MemAvailable: ${12 * 1024 ** 2} kB\n`);
+    assert.match(blocked.stderr, /avail 9G < 13G/);
+    writeFileSync(meminfo, `MemAvailable: ${13 * 1024 ** 2} kB\n`);
     assert.equal(call(env, 3, 'true').status, 0);
   }); // red before the change: three runs started on 9 GB within 11 s and filled the memory (2026-12-27)
 
@@ -440,6 +440,13 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(growth('gone.slice'), '500');
   });
 
+  it('15b. WHEN a run with a cap is busy THEN a run without one needs the floor plus only what that run can still grow', async () => {
+    const { env, meminfo } = capped();
+    writeFileSync(meminfo, meminfoText(7 * 1024, 65536));
+    await hold(env, 4);
+    assert.equal(call({ ...env, BUILD_CAPS: 'off' }, 3, 'true').status, 0);
+  });
+
   it('16. WHEN a big run waits at the front THEN a later normal run does not pass it', async () => {
     const { dir, env } = capped({ BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '500' });
     const holder = await hold(env, 20);
@@ -506,7 +513,7 @@ describe('build-slot caps', { skip: !manager }, () => {
     await hold(env, 2);
     assert.match(call(env, 1, 'true').stderr, /queued \(busy 1\/1\)/);
     writeFileSync(meminfo, MEM_1G);
-    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
+    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 13G\)/);
   });
 
   it('19a. WHEN the slice cannot be made THEN build-slot says so, and slot count and floor apply to that run', () => {

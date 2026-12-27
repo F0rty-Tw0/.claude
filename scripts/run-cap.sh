@@ -12,14 +12,15 @@ slice=  # slice of this run, from its reservation until it runs without a cap
 now_ms() { local us=${EPOCHREALTIME//[!0-9]/}; echo $((us / 1000)); }
 
 # On only with a user systemd that has the memory controller, and a systemd-run that can leave $x in CMD alone (254+).
+# BUILD_CAPS=off comes last: a run without a cap still reads how far the capped ones beside it can grow.
 caps_ready() {
   local tool manager
-  [ "${BUILD_CAPS:-}" != off ] || return 1
   for tool in busctl systemctl systemd-run; do command -v "$tool" >/dev/null || return 1; done
   [[ $(systemd-run --help 2>/dev/null) == *--expand-environment* ]] || return 1
   manager=$(systemctl --user show -p ControlGroup --value -- -.slice 2>/dev/null) || return 1
   [ -n "$manager" ] && [ -r "/sys/fs/cgroup$manager/memory.current" ] || return 1
   slices="/sys/fs/cgroup$manager/build.slice"
+  [ "${BUILD_CAPS:-}" != off ]
 }
 
 # Prints normal or big. Big: cargo with --workspace, --all or three -p/--package in one command; nx; turbo.
@@ -136,7 +137,6 @@ read_runs() {
     [ -e "$file" ] || continue
     if flock -n "$file" true; then continue; fi
     busy=$((busy + 1))
-    [ "$caps" = on ] || continue
     held='' name=''
     read -r held name < "$file" || true
     [[ "$held $name" =~ ^[1-9][0-9]*\ build-run[0-9]+x[0-9]+\.slice$ ]] || { held=$NORMAL_CAP_MB; name=none; }
@@ -162,10 +162,9 @@ last_admit() {
 }
 
 # Sets why, the reason to wait; empty admits. alone: this machine can never cover cap plus reserve.
-# Without caps nothing says how far the busy runs still grow, so each of them needs the floor again.
 # The budget counts only beside other runs: a cap above it would otherwise wait forever and hold up the whole queue.
 check_room() {
-  local need=$((floor * (busy + 1) * 1024))
+  local need=$((floor * 1024 + growth))
   why='' alone=''
   if [ "$caps" = on ]; then
     need=$((cap + growth + reserve_gb * 1024))

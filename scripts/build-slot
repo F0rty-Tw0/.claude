@@ -8,7 +8,7 @@
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
 #   BUILD_BUDGET_GB     sum of the caps of all runs (default 18)
 #   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
-#   BUILD_CAPS=off      no caps, as without a user systemd: slot count (4) and BUILD_MEM_FLOOR_GB (6, once more per busy run) decide
+#   BUILD_CAPS=off      no caps, as without a user systemd: slot count (4) and BUILD_MEM_FLOOR_GB (6) plus the growth of running runs decide
 #   BUILD_SLOTS         most runs at once (default: first line of $BUILD_SLOT_DIR/slots, re-read on every poll)
 #   BUILD_JOBS          jobs per build, exported to CMD as CARGO_BUILD_JOBS and NEXTEST_TEST_THREADS (default 4)
 #   BUILD_GAP_S         seconds between admits while any slot is busy (default 5)
