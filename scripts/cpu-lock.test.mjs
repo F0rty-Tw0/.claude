@@ -158,6 +158,17 @@ describe('cpu-lock', () => {
     for (const mode of ['gate', 'bench']) assert.equal(runOk(mode, 'sh', '-c', 'echo "$DBUS_SESSION_BUS_ADDRESS"').stdout, 'disabled:\n', mode);
   });
 
+  it('WHEN a gate or a bench runs THEN Nx leaves no daemon and no copy of its binary behind, unless the caller wants them', () => {
+    const seen = 'echo "$NX_DAEMON $NX_SKIP_NATIVE_FILE_CACHE"';
+    const { NX_DAEMON, NX_SKIP_NATIVE_FILE_CACHE, ...plain } = env;
+    const wanted = { ...plain, NX_DAEMON: 'true', NX_SKIP_NATIVE_FILE_CACHE: 'false' };
+    for (const mode of ['gate', 'bench']) {
+      const printed = (given) => spawnSync('timeout', ['3', LOCK_SCRIPT, mode, 'sh', '-c', seen], { env: given, encoding: 'utf8' }).stdout.trim();
+      assert.equal(printed(plain), 'false true', mode);
+      assert.equal(printed(wanted), 'true false', mode);
+    }
+  });
+
   it('WHEN CMD outgrows the memory ceiling THEN only CMD is killed and its caller goes on', { skip: noUserManager }, () => {
     const grow = `${LOCK_SCRIPT} gate ${process.execPath} -e 'Buffer.alloc(600 * 1024 * 1024, 1); console.log("survived")'; echo "caller alive, exit $?"`;
     const r = spawnSync('timeout', ['10', 'bash', '-c', grow], { env: { ...env, CPU_LOCK_MEM_MAX: '300M', CPU_LOCK_SWAP_MAX: '0' }, encoding: 'utf8' });
