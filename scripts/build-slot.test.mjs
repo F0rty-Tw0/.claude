@@ -146,6 +146,17 @@ describe('build-slot', () => {
     assert.equal(call(noMeminfo, 3, 'true').status, 0);
   });
 
+  it('3a. WHEN a run without a cap is busy THEN the next one needs the floor for both', async () => {
+    const { env, meminfo } = fresh();
+    writeFileSync(meminfo, `MemAvailable: ${9 * 1024 ** 2} kB\n`);
+    await hold(env, 5);
+    const blocked = call(env, 1, 'true');
+    assert.equal(blocked.status, 124);
+    assert.match(blocked.stderr, /avail 9G < 12G/);
+    writeFileSync(meminfo, `MemAvailable: ${12 * 1024 ** 2} kB\n`);
+    assert.equal(call(env, 3, 'true').status, 0);
+  }); // red before the change: three runs started on 9 GB within 11 s and filled the memory (2026-12-27)
+
   it('4. WHEN CMD exits 7 THEN build-slot exits 7; without flock it runs CMD unslotted, says so, same code', () => {
     const { dir, env } = fresh();
     assert.equal(call(env, 3, 'sh', '-c', 'exit 7').status, 7);
@@ -495,7 +506,7 @@ describe('build-slot caps', { skip: !manager }, () => {
     await hold(env, 2);
     assert.match(call(env, 1, 'true').stderr, /queued \(busy 1\/1\)/);
     writeFileSync(meminfo, MEM_1G);
-    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 6G\)/);
+    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
   });
 
   it('19a. WHEN the slice cannot be made THEN build-slot says so, and slot count and floor apply to that run', () => {

@@ -162,9 +162,10 @@ last_admit() {
 }
 
 # Sets why, the reason to wait; empty admits. alone: this machine can never cover cap plus reserve.
+# Without caps nothing says how far the busy runs still grow, so each of them needs the floor again.
 # The budget counts only beside other runs: a cap above it would otherwise wait forever and hold up the whole queue.
 check_room() {
-  local need=$((floor * 1024))
+  local need=$((floor * (busy + 1) * 1024))
   why='' alone=''
   if [ "$caps" = on ]; then
     need=$((cap + growth + reserve_gb * 1024))
