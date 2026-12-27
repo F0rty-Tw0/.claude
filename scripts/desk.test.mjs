@@ -2028,13 +2028,18 @@ process.kill = () => {
     assert.deepEqual(w.calls(), []);
   });
 
-  it('answer refuses an empty and a too long text before it takes the lock', async () => {
+  it('answer refuses an empty text before it takes the lock', async () => {
     const w = answerWorld();
-    const env = { DESK_LOCK_TIMEOUT_MS: '200' };
-    writeFileSync(join(w.dir, 'lock'), String(process.pid));
+    const env = holdLock(w);
 
     for (const input of ['', ' \n']) await assertRefused(w, 'empty answer: the text comes on stdin', { input, env });
-    await assertRefused(w, 'the answer has 20001 characters; the limit is 20000', { input: 'x'.repeat(20_001), env });
+    assert.deepEqual(w.calls(), []);
+  });
+
+  it('answer refuses a too long text', async () => {
+    const w = answerWorld();
+
+    await assertRefused(w, 'the answer has 20001 characters; the limit is 20000', { input: 'x'.repeat(20_001) });
     assert.deepEqual(w.calls(), []);
   });
 
@@ -3050,6 +3055,41 @@ process.kill = () => {
     });
   }
 
+  it('answer does not count other requests that list as working but have ended their turn with a report', async () => {
+    const w = fullWorld();
+    for (const [slug, id] of [['one', '00000002'], ['two', '00000003']]) {
+      setSession(w, id, { state: 'working', status: 'idle' });
+      w.report(slug, QUESTION);
+    }
+
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+  });
+
+  it('answer without room is refused when there is no report to tie it to', async () => {
+    const w = fullWorld();
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    const r = await answer(w, { input: 'yes\n' });
+
+    assert.deepEqual(r, {
+      status: 1, stdout: '', stderr: 'desk: two heavy requests are working, and abc has no report that a kept answer could belong to\n',
+    });
+    assert.deepEqual([keptOf(w), resumes(w)], [undefined, []]);
+  });
+
+  it('a kept answer does not reach a question that the session writes while it is stopped', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'done' });
+    put(w, 'stop-writes', join(w.dir, 'reports', 'abc.md'));
+
+    const r = await w.desk(['start']);
+
+    const note = `${LOST}its report has changed since${WORDS}`;
+    assert.deepEqual(r, { status: 0, stdout: 'nothing queued\n', stderr: `desk: abc: ${note}\n` });
+    assert.deepEqual([w.board()[0].note, keptOf(w), resumes(w)], [note, undefined, []]);
+    assert.deepEqual(reportFiles(w), { 'abc.md': 'blocked Newer question?\n' });
+  });
+
   for (const [name, change, reason] of [
     ['whose report has changed', (w) => w.report('abc', 'blocked Merge it?\n'), 'its report has changed since'],
     ['whose report is gone', (w) => rmSync(join(w.dir, 'reports', 'abc.md')), 'its report has changed since'],
@@ -3165,6 +3205,25 @@ process.kill = () => {
     assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, `${LOST}newer words came${WORDS}`]);
   });
 
+  it('a newer answer that is too long takes the kept one back too', async () => {
+    const w = await keptWorld();
+
+    const r = await answer(w, { input: 'x'.repeat(20_001) });
+
+    assert.deepEqual(r, {
+      status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: the answer has 20001 characters; the limit is 20000\n',
+    });
+    assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, `${LOST}newer words came${WORDS}`]);
+  });
+
+  it('agree --end also names a done request that a kept answer will wake', async () => {
+    const w = await keptWorld();
+    w.report('abc', `done worktree-desk-abc@${w.commitOn('worktree-desk-abc')}\n`);
+    await agree(w, 'Workers may merge.\n');
+
+    assert.equal((await w.desk(['agree', '--end'])).stdout, 'ended\nabc\none\ntwo\n');
+  });
+
   it('answer --drop takes the kept answer back, once', async () => {
     const w = await keptWorld();
 
@@ -3186,22 +3245,42 @@ process.kill = () => {
     assert.equal((await w.desk(['start'])).stdout, 'nothing queued\n');
   });
 
+  async function waitTwoRounds(w) {
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    endWait(w);
+
+    return (await waiting).stdout;
+  }
+
+  it('wait names no kept answer while the session list fails', async () => {
+    const w = await keptWorld();
+    put(w, 'agents-fail', '4');
+
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+  });
+
+  it('wait names a kept answer again after a start whose session list failed', async () => {
+    const w = await keptWorld();
+    writeBoard(w, w.board().map((row) => (row.slug === 'two' ? { ...row, heavy: false } : row)));
+    const line = 'abc: its kept answer can go out now\n';
+    assert.equal((await w.desk(['wait'])).stdout, line);
+    put(w, 'agents-fail');
+    assert.equal((await w.desk(['start'])).status, 1);
+    rmSync(join(w.fake, 'agents-fail'));
+
+    assert.equal((await w.desk(['wait'])).stdout, line);
+  });
+
   it('wait names a kept answer once when it can go out, and again after a start that kept it', async () => {
     const w = await keptWorld();
     const line = 'abc: its kept answer can go out now\n';
-    const waitTwoRounds = async () => {
-      const waiting = w.desk(['wait']);
-      await twoRounds(w);
-      endWait(w);
 
-      return (await waiting).stdout;
-    };
-
-    assert.equal(await waitTwoRounds(), 'replaced\n');
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
 
     writeBoard(w, w.board().map((row) => (row.slug === 'two' ? { ...row, heavy: false } : row))); // room, and no state changes
     assert.equal((await w.desk(['wait'])).stdout, line);
-    assert.equal(await waitTwoRounds(), 'replaced\n');
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
 
     setSession(w, '00000001', { state: 'working', status: 'busy' });
     assert.match((await w.desk(['start'])).stdout, /^abc: its answer waits: the request is awake\n/);
