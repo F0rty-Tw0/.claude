@@ -14,9 +14,8 @@ const SLICE = `cpulocktest${process.pid}.slice`;
 const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, DBUS_SESSION_BUS_ADDRESS, ...outer } = process.env;
 // DBUS_SESSION_BUS_ADDRESS dropped too: it is off inside a capped run, and a test here checks that cpu-lock turns it off.
 // Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
-// BUILD_CAPS=off: with caps on, the floor is replaced by a check of the real free RAM.
-// BUILD_MEM_FLOOR_GB=0 is a plan addition to spec 1.1: on a machine under 6 GB free every case would queue and time out.
-const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_MEM_FLOOR_GB: '0', BUILD_CAPS: 'off', CPU_LOCK_SLICE: SLICE };
+// A missing meminfo file skips the RAM check: on a machine short of memory every case would queue and time out.
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_SLOT_MEMINFO: join(dir, 'no-meminfo'), BUILD_CAPS: 'off', CPU_LOCK_SLICE: SLICE };
 const noUserManager = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status !== 0 && 'no systemd user manager';
 const call = (secs, ...args) => spawnSync('timeout', [String(secs), LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 // 1 s for calls that must block; 3 s for calls that must finish, so a slow start under load is no flake.

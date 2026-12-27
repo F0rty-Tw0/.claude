@@ -12,7 +12,7 @@ const GATE = join(import.meta.dirname, 'gate');
 const root = mkdtempSync(join(tmpdir(), 'gate-'));
 // Slot and lock state dropped: cpu-guard runs this suite under `cpu-lock gate`, so it arrives nested.
 const { CPU_LOCK_HELD, BUILD_SLOT_HELD, ...outer } = process.env;
-// BUILD_MEM_FLOOR_GB=0 as in cpu-lock.test.mjs: a heavy step must not queue on a busy machine's free RAM.
+// No meminfo file, as in cpu-lock.test.mjs: a heavy step must not queue on a busy machine's free RAM.
 const env = {
   ...outer,
   GATE_CACHE_DIR: join(root, 'cache'),
@@ -20,7 +20,7 @@ const env = {
   BUILD_SLOT_DIR: join(root, 'slots'),
   CPU_LOCK_FILE: join(root, 'cpu.lock'),
   BUILD_GAP_S: '0',
-  BUILD_MEM_FLOOR_GB: '0',
+  BUILD_SLOT_MEMINFO: join(root, 'no-meminfo'),
   BUILD_CAPS: 'off',
 };
 const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
