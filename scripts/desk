@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// desk add <slug> --mode auto|review [--after a,b] [--heavy] — queue a request; its text comes on stdin; --after may be
-//   repeated; --heavy says that it will run tests, benches or big builds.
+// desk add <slug> --mode auto|review [--after a,b] [--heavy | --native] — queue a request; its text comes on stdin; --after may
+//   be repeated; --heavy says that it will run tests, benches or big builds, --native that it does so for a native app.
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
-// desk start — start the queued requests that have a free slot, each in its own background session and worktree. At most two
-//   heavy ones work at a time; a request that is not heavy passes one that waits for this.
-// desk edit <slug> [--after a,b | --no-after] [--heavy | --no-heavy] — change what a queued request waits for, its weight, or
-//   both; everything else about it stays.
+// desk start — send the kept answers that have room now, then start the queued requests that have a free slot, each in its own
+//   background session and worktree. At most two heavy ones and one native one work at a time; a request passes one that waits
+//   for this.
+// desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] — change what a queued request waits for, its
+//   weight, or both; everything else about it stays. The weight alone can also change while the request is started.
 // desk cancel <slug> [--finished <commit>] — drop a request; stops its session and keeps its worktree and branch. With the
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
 //   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
 //   merge for its commits.
 // desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
+//   While other requests take all the room, the text stays on the board and start sends it, unless the report has changed by
+//   then. A newer answer replaces a kept one; --drop only removes it.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
 //   requests started from then on; --end deletes it. Both print the started requests that are not done yet.
 // desk decide [--until <local time>] [--end] — save the user's deciding words, which come on stdin: requests started from then
@@ -18,10 +21,12 @@
 //   the same requests as agree.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`. It says nothing of a waiting request that only wakes for a moment, nor of a prompt that soon ends by itself.
+//   It also says once when a kept answer can go out.
 //   Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That stops only the
 //   process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
-// board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one), waiter
+// board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one, and per
+// `answer <slug>` the kept answer that wait has named), waiter
 // (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
 // a wait that closes sessions; status takes no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
@@ -51,12 +56,13 @@ const { stopNxDaemon } = require('./desk-nx.js');
 const { spareDaemon } = require('./desk-oom.js');
 const { countSlots, deriveState, isFinished, parseReport, toTurnState } = require('./desk-state.js');
 
-const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy]   (request text on stdin)
+const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy | --native]   (request text on stdin)
        desk status [--all]
        desk start
-       desk edit <slug> [--after a,b | --no-after] [--heavy | --no-heavy]   (only a queued request)
+       desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy]   (a started one: only the weight)
        desk cancel <slug> [--finished <commit>]   (the 40 characters of the report; refuses while work may be left)
        desk answer <slug>   (the user's text on stdin)
+       desk answer <slug> --drop   (removes an answer that is kept until there is room)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
        desk wait
@@ -66,13 +72,15 @@ const MODES = ['auto', 'review'];
 // The options with a value are multiple because parseArgs otherwise keeps only the last value without a word.
 const ADD_OPTIONS = {
   mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true }, heavy: { type: 'boolean' },
+  native: { type: 'boolean' },
 };
 const EDIT_OPTIONS = {
   after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' },
-  heavy: { type: 'boolean' }, 'no-heavy': { type: 'boolean' },
+  heavy: { type: 'boolean' }, native: { type: 'boolean' }, 'no-heavy': { type: 'boolean' },
 };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
+const ANSWER_OPTIONS = { drop: { type: 'boolean' } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
@@ -88,7 +96,15 @@ const POLL_MS = 15_000;
 const GRACE_MS = 180_000; // Claude Code itself refuses most prompts of a worker after about 2 minutes
 const MAX_LIST_FAILURES = 5;
 const MAX_BUSY = 5;
-const MAX_HEAVY = 2; // of the busy ones
+// A request is light, heavy or native. How many of a weight work at a time, of the busy ones, and what the others wait for.
+const WEIGHT_LIMITS = new Map([
+  ['heavy', { max: 2, reason: 'two heavy requests are working' }],
+  ['native', { max: 1, reason: 'a native app request is working' }],
+]);
+const WEIGHT_OPTIONS = new Map([['heavy', 'heavy'], ['native', 'native'], ['no-heavy', 'light']]);
+const WEIGHT_FIELDS = new Map([
+  ['light', { heavy: false, native: false }], ['heavy', { heavy: true, native: false }], ['native', { heavy: true, native: true }],
+]);
 const MAX_OPEN = 10;
 const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8})\b/m; // a copy of a session is printed without a name behind the id
 const LAUNCH_TIMEOUT_MS = 60_000; // also for a resume
@@ -150,9 +166,20 @@ class UsageError extends Error {}
 
 const toSlashes = (path) => path.replaceAll('\\', '/');
 const toPathKey = (path) => toSlashes(path).toLowerCase();
-const isHeavy = ({ heavy }) => heavy !== false; // a row from before 2026-12-26 does not say, so it counts as heavy
 const countRunning = (running) => countSlots(running.map(({ state }) => state));
 const toWorktreeFolder = (slug) => `.claude/worktrees/desk-${slug}`; // below the root of the repo
+
+// A row from before 2026-12-26 does not say whether it is heavy, so it counts as heavy.
+function toWeight({ heavy, native }) {
+  if (native) return 'native';
+
+  return heavy === false ? 'light' : 'heavy';
+}
+
+// The weights that the options of a command name.
+function readWeights(values) {
+  return [...WEIGHT_OPTIONS].filter(([option]) => values[option]).map(([, weight]) => weight);
+}
 
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -784,17 +811,19 @@ function refuseSlug(command, positionals) {
 
 function parseAdd(args) {
   const { positionals, values } = parseCommand(args, ADD_OPTIONS);
-  const { mode: modes = [], after: lists = [], heavy = false } = values;
+  const { mode: modes = [], after: lists = [] } = values;
   const [slug = '', ...otherSlugs] = positionals;
   const [mode, ...otherModes] = modes;
+  const [weight = 'light', ...otherWeights] = readWeights(values);
   const isSlug = SLUG.test(slug);
   const isMode = MODES.includes(mode);
   const isUsable = isSlug && isMode && otherSlugs.length === 0 && otherModes.length === 0;
 
   if (!isUsable) throw new UsageError('add needs one valid slug and a mode');
+  if (otherWeights.length > 0) throw new UsageError('add takes --heavy or --native, not both');
 
   const after = lists.flatMap((list) => list.split(','));
-  const request = { slug, mode, after, heavy };
+  const request = { slug, mode, after, ...WEIGHT_FIELDS.get(weight) };
 
   return request;
 }
@@ -814,7 +843,7 @@ function refuseUnknown(slugs, { rows }) {
   if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
 }
 
-function addRow(board, { slug, mode, after, heavy }, text) {
+function addRow(board, { slug, mode, after, heavy, native }, text) {
   const isUsed = board.rows.some((row) => row.slug === slug);
 
   if (isUsed) throw new Error(`${slug} is already on the board`);
@@ -823,7 +852,7 @@ function addRow(board, { slug, mode, after, heavy }, text) {
 
   const addedAt = new Date().toISOString();
   const row = {
-    slug, mode, after, heavy, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text,
+    slug, mode, after, heavy, native, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text,
   };
 
   writeRequest({ slug, text, base: 'set by desk start' }, board);
@@ -846,20 +875,21 @@ function add(args) {
 // An option that was not given is undefined in the result.
 function parseEdit(args) {
   const { positionals, values } = parseCommand(args, EDIT_OPTIONS);
-  const { after: lists = [], 'no-after': isFreed = false, heavy = false, 'no-heavy': isLight = false } = values;
+  const { after: lists = [], 'no-after': isFreed = false } = values;
+  const weights = readWeights(values);
+  const [weight] = weights;
   const [slug, ...otherSlugs] = positionals;
   const hasAfter = lists.length > 0;
   const hasOrder = hasAfter || isFreed;
-  const hasWeight = heavy || isLight;
-  const isClear = !(hasAfter && isFreed) && !(heavy && isLight);
+  const isClear = !(hasAfter && isFreed) && weights.length < 2;
   const isOneSlug = slug !== undefined && otherSlugs.length === 0;
-  const isUsable = isOneSlug && isClear && (hasOrder || hasWeight);
+  const isUsable = isOneSlug && isClear && (hasOrder || weight !== undefined);
 
-  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after, or --heavy or --no-heavy');
+  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy');
 
   const names = lists.flatMap((list) => list.split(','));
   const after = hasOrder ? [...new Set(names)] : undefined;
-  const edited = { slug, after, heavy: hasWeight ? heavy : undefined };
+  const edited = { slug, after, weight };
 
   return edited;
 }
@@ -887,19 +917,20 @@ function refuseOrder(slug, after, board) {
   if (follower) throw new Error(`${follower} already waits for ${slug}`);
 }
 
-function editRow(board, { slug, after, heavy }) {
+// The weight of a started request counts for as long as it works, so a wrong one can still be put right.
+function editRow(board, { slug, after, weight }) {
   refuseUnknown([slug], board);
 
   const row = board.rows.find((item) => item.slug === slug);
   const { stored } = row;
+  const allowed = after ? ['queued'] : ['queued', 'started'];
 
-  if (stored !== 'queued') throw new Error(`${slug} is ${stored}, not queued`);
+  if (!allowed.includes(stored)) throw new Error(`${slug} is ${stored}, not ${allowed.join(' or ')}`);
   if (after) refuseOrder(slug, after, board);
 
-  const changes = { after: after ?? row.after, heavy: heavy ?? row.heavy };
+  const changes = { after: after ?? row.after, ...WEIGHT_FIELDS.get(weight) };
   const order = after && `after ${after.join(',') || 'nothing'}`;
-  const weight = heavy === undefined ? undefined : `${heavy ? '' : 'not '}heavy`;
-  const shown = [order, weight].filter(Boolean).join(', ');
+  const shown = [order, weight === 'light' ? 'not heavy' : weight].filter(Boolean).join(', ');
 
   saveRow(board, slug, changes);
   process.stdout.write(`edited ${slug}: ${shown}\n`);
@@ -929,6 +960,7 @@ function formatRow(row, reading) {
     state === 'ready' && `${branch}@${sha}`,
     TEXT_KINDS.has(state) && text,
     isAwake && `question still open: ${text}`, // wait does not report it again to a chat that starts now
+    row.answer && 'answer kept until there is room',
     row.note && `note: ${row.note}`,
   ];
 
@@ -983,6 +1015,18 @@ function status(args) {
   saveSeen(board, toSeen(lasting));
 }
 
+// Returns which limit keeps the row from working next to the running ones, undefined when there is room.
+function findLimit(row, running) {
+  const weight = toWeight(row);
+  const limit = WEIGHT_LIMITS.get(weight);
+  const { busy } = countRunning(running);
+  const { busy: sameBusy } = countRunning(running.filter((item) => toWeight(item) === weight));
+
+  if (busy >= MAX_BUSY) return 'no free slot';
+
+  return limit && sameBusy >= limit.max ? limit.reason : undefined;
+}
+
 // Returns why the row cannot start now, undefined when it can. `running` holds the state and the weight of each started row.
 function findObstacle(row, running, board) {
   const { slug, after } = row;
@@ -991,15 +1035,13 @@ function findObstacle(row, running, board) {
 
   if (pending.length > 0) return `waits for ${pending.join(',')}`;
 
-  const { busy, open } = countRunning(running);
-  const hasSlot = busy < MAX_BUSY && open < MAX_OPEN;
+  const { open } = countRunning(running);
 
-  if (!hasSlot) return 'no free slot';
+  if (open >= MAX_OPEN) return 'no free slot';
 
-  const { busy: heavyBusy } = countRunning(running.filter(isHeavy));
-  const hasRoom = !isHeavy(row) || heavyBusy < MAX_HEAVY;
+  const limit = findLimit(row, running);
 
-  if (!hasRoom) return 'two heavy requests are working';
+  if (limit) return limit;
 
   const folder = toWorktreeFolder(slug);
   const isTaken = existsSync(join(board.root, folder));
@@ -1097,7 +1139,7 @@ function startQueued(board) {
   const startedRows = board.rows.filter((row) => row.stored === 'started');
   const sessions = readSessions(startedRows);
   const readings = readRows(startedRows, sessions, board);
-  const running = startedRows.map(({ heavy }, index) => ({ state: readings[index].state, heavy }));
+  const running = startedRows.map(({ heavy, native }, index) => ({ state: readings[index].state, heavy, native }));
 
   for (const row of queued) {
     const obstacle = findObstacle(row, running, board);
@@ -1110,7 +1152,7 @@ function startQueued(board) {
     const sessionId8 = launchRow(row, pushTargets, board);
 
     spareDaemon();
-    running.push({ state: 'working', heavy: row.heavy });
+    running.push({ state: 'working', heavy: row.heavy, native: row.native });
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
   }
 }
@@ -1119,7 +1161,10 @@ function start(args) {
   const { positionals } = parseCommand(args, {});
 
   refuseSlug('start', positionals);
-  withBoard(findRoot(), startQueued);
+  withBoard(findRoot(), (board) => {
+    sendKept(board); // first: these requests are further than the queued ones
+    startQueued(board);
+  });
 }
 
 // Returns whether the session is stopped, which it can also be after a stop that failed or hung.
@@ -1229,13 +1274,14 @@ function cancelRow(board, slug, commit) {
 
   if (!row) throw new Error(`unknown request: ${slug}`);
   if (row.stored === 'cancelled') throw new Error(`${slug} is already cancelled`);
+  if (commit && row.answer) throw new Error(`an answer for ${slug} has not gone out yet`);
   if (commit) refuseUnfinished(row, commit, board);
 
   const isStarted = row.stored === 'started';
 
   if (isStarted) stopSession(row.sessionId8, board.root);
 
-  saveRow(board, slug, { stored: 'cancelled' });
+  saveRow(board, slug, { stored: 'cancelled', answer: undefined });
   saveSeen(board, { [slug]: toSeenEntry('cancelled') });
 
   if (isStarted) {
@@ -1387,7 +1433,46 @@ function resumeSession({ slug, sessionId8 }, sessionId, text, board) {
   return failure;
 }
 
-// Returns undefined when the answer was delivered, else why not and what there is to undo.
+// A session that has not ended its turn, `running` just after a resume included. A stalled or checked request has ended it:
+// nothing would ever free its place, so for an answer it counts as none.
+function isAtWork(session, report) {
+  return session !== undefined && !ANSWERABLE_SESSIONS.includes(toTurnState(session, report));
+}
+
+// Returns which limit keeps the session of the row from waking now, undefined when there is room.
+function findAnswerLimit(row, sessions, board) {
+  const others = board.rows.filter(({ slug, stored }) => stored === 'started' && slug !== row.slug);
+  const atWork = others.filter(({ slug, sessionId8 }) => isAtWork(sessions.get(sessionId8), readReport(slug, board)));
+
+  return findLimit(row, atWork.map(({ heavy, native }) => ({ state: 'working', heavy, native })));
+}
+
+const toAnswerKey = (slug) => `answer ${slug}`; // in seen.json; no slug has a space
+const toLostWords = (answer) => (answer ? `; the words were: ${answer.text}` : ''); // for the note, so that they are not lost
+const findKept = ({ rows }) => rows.filter(({ stored, answer }) => stored === 'started' && answer);
+
+function hashReport(slug, board) {
+  const text = readText(toReportPaths(slug, board).reportPath) ?? '';
+
+  return createHash('sha256').update(text).digest('hex');
+}
+
+// Returns why the kept answer of the row can never go out (`lost`) or not yet (`waits`), and neither when it can. The checks
+// are ordered. An answer such as `1` must not reach another question than the one it was given to.
+function judgeKept(row, sessions, board) {
+  const { slug, sessionId8, answer } = row;
+  const session = sessions.get(sessionId8);
+
+  if (!session) return { lost: 'its session is gone' };
+  if (hashReport(slug, board) !== answer.reportHash) return { lost: 'its report has changed since' };
+
+  const isAwake = session.status === 'waiting' || isAtWork(session, readReport(slug, board));
+
+  return { waits: isAwake ? 'the request is awake' : findAnswerLimit(row, sessions, board) };
+}
+
+// Returns undefined when the answer was delivered, else why not and what there is to undo. A kept answer leaves the row
+// before the resume, so that it is never sent twice.
 function deliverAnswer(row, pid, text, board) {
   const { slug } = row;
   const done = { hadReport: false };
@@ -1398,7 +1483,10 @@ function deliverAnswer(row, pid, text, board) {
     done.hadReport = setReportAside(slug, board);
     done.seenEntry = findSeen(slug, openBoard(board.root)); // read again: status and wait write it without the lock
     saveSeen(board, { [slug]: toSeenEntry('working') });
-    saveRow(board, slug, { note: `answer not confirmed; ${UNSAFE_WARNING}` }); // stays when the desk itself is killed
+
+    const note = `answer not confirmed; ${UNSAFE_WARNING}${toLostWords(row.answer)}`; // stays when the desk itself is killed
+
+    saveRow(board, slug, { note, answer: undefined });
 
     const failure = resumeSession(row, sessionId, text, board);
 
@@ -1435,13 +1523,10 @@ function undoAnswer({ slug, sessionId8 }, board, { hadReport, seenEntry, otherId
   return !isCopyStopped || !isOwnStopped;
 }
 
-function answerRow(board, slug, text) {
-  const row = findStarted(slug, board);
-  const { sessionId8 } = row;
-  const session = listSessions().get(sessionId8);
-
-  refuseSession(slug, session, readReport(slug, board));
-
+// Returns the note of an answer that was not delivered.
+function sendAnswer(row, session, text, board) {
+  const { slug, sessionId8 } = row;
+  const lostWords = toLostWords(row.answer);
   const pid = session.pid ?? row.endingPid;
 
   if (session.state !== 'stopped') stopOrRefuse(sessionId8, pid, board.root);
@@ -1452,11 +1537,11 @@ function answerRow(board, slug, text) {
     const hasUndoFailed = undoAnswer(row, board, failure);
     const isUnsafe = failure.isUnsafe || hasUndoFailed;
     const warning = isUnsafe ? `; ${UNSAFE_WARNING}` : '';
-    const note = `answer not delivered: ${failure.reason}${warning}`;
+    const note = `answer not delivered: ${failure.reason}${warning}${lostWords}`;
 
-    tryStep(() => saveRow(board, slug, { note }));
+    tryStep(() => saveRow(board, slug, { note, answer: undefined }));
 
-    throw new Error(`${slug}: ${note}`);
+    return note;
   }
 
   const { answeredPath } = toReportPaths(slug, board);
@@ -1466,16 +1551,102 @@ function answerRow(board, slug, text) {
   tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
   spareDaemon();
   process.stdout.write(`answered ${slug} [${sessionId8}]\n`);
+
+  return undefined;
+}
+
+function dropKept(row, note, board) {
+  saveRow(board, row.slug, { note, answer: undefined });
+  process.stdout.write(`dropped the kept answer of ${row.slug}\n`);
+}
+
+function dropAnswer(board, slug) {
+  const row = findStarted(slug, board);
+
+  if (!row.answer) throw new Error(`there is no kept answer for ${slug}`);
+
+  dropKept(row, row.note, board);
+}
+
+function answerRow(board, slug, text) {
+  const row = findStarted(slug, board);
+
+  // Before any check that can refuse the new words, or the old ones could still go out after them.
+  if (row.answer) dropKept(row, `answer not delivered: newer words came${toLostWords(row.answer)}`, board);
+
+  const sessions = listSessions();
+  const session = sessions.get(row.sessionId8);
+
+  refuseSession(slug, session, readReport(slug, board));
+
+  const limit = findAnswerLimit(row, sessions, board);
+
+  if (limit) {
+    const kept = { text, reportHash: hashReport(slug, board), keptAt: new Date().toISOString() };
+
+    saveRow(board, slug, { note: null, answer: kept });
+    process.stdout.write(`kept the answer for ${slug}: ${limit}; desk start sends it when there is room\n`);
+
+    return;
+  }
+
+  const note = sendAnswer(row, session, text, board);
+
+  if (note) throw new Error(`${slug}: ${note}`);
+}
+
+// Returns the note of a kept answer that did not go out and never will.
+function trySendKept(row, session, board) {
+  const { text } = row.answer;
+  const lostWords = toLostWords(row.answer);
+
+  try {
+    return sendAnswer(row, session, text, board);
+  } catch (error) {
+    return `answer not delivered: ${error.message}${lostWords}`;
+  }
+}
+
+// One failed answer does not hold back the others. The sessions are listed again for each one, because the one before may
+// have woken a session.
+function sendKept(board) {
+  for (const row of findKept(board)) {
+    const { slug, sessionId8, answer: kept } = row;
+    const sessions = listSessions();
+    const { lost, waits } = judgeKept(row, sessions, board);
+
+    if (waits) {
+      saveSeen(board, { [toAnswerKey(slug)]: null }); // wait names it again once it can go out
+      process.stdout.write(`${slug}: its answer waits: ${waits}\n`);
+      continue;
+    }
+
+    const note = lost
+      ? `answer not delivered: ${lost}${toLostWords(kept)}`
+      : trySendKept(row, sessions.get(sessionId8), board);
+
+    if (!note) continue;
+
+    saveRow(board, slug, { note, answer: undefined });
+    process.stderr.write(`desk: ${slug}: ${note}\n`);
+  }
 }
 
 function answer(args) {
-  const { positionals } = parseCommand(args, {});
+  const { positionals, values } = parseCommand(args, ANSWER_OPTIONS);
   const [slug, ...rest] = positionals;
   const isUsable = slug !== undefined && rest.length === 0;
 
   if (!isUsable) throw new UsageError('answer needs one slug');
 
   const root = findRoot();
+
+  if (values.drop) {
+    withBoard(root, (board) => dropAnswer(board, slug));
+
+    return;
+  }
+
   const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
   const isEmpty = text.trim() === '';
 
@@ -1621,6 +1792,15 @@ function noteBrief(readings, brief) {
   }
 }
 
+// Returns the rows whose kept answer `start` would send or drop now and that no wait has named yet.
+function findSendable(sessions, board) {
+  return findKept(board).filter((row) => {
+    const isNamed = board.seen[toAnswerKey(row.slug)] === row.answer.keptAt;
+
+    return !isNamed && !judgeKept(row, sessions, board).waits;
+  });
+}
+
 function trySessions(rows) {
   const result = {};
 
@@ -1701,16 +1881,20 @@ async function waitForChange(root, waiterPath, token) {
     const lasting = readings.filter((reading) => !isShort(reading));
     const changed = lasting.filter((reading) => isChanged(reading, board, lastStates));
 
-    if (changed.length > 0) {
+    const sendable = sessions ? findSendable(sessions, board) : [];
+
+    if (changed.length > 0 || sendable.length > 0) {
       const isOutdated = isReplaced(); // asked again, now that the states are read
 
       if (isOutdated) break;
 
       const lines = changed.map((reading) => formatChange(reading, board)); // before saveSeen replaces the old states
+      const answerLines = sendable.map(({ slug }) => `${slug}: its kept answer can go out now`);
+      const named = Object.fromEntries(sendable.map(({ slug, answer: { keptAt } }) => [toAnswerKey(slug), keptAt]));
 
-      saveSeen(board, toSeen(changed));
+      saveSeen(board, { ...toSeen(changed), ...named });
 
-      return lines;
+      return [...lines, ...answerLines];
     }
 
     const finished = sessions ? findFinished(sessions, board).map(({ slug }) => slug) : [];

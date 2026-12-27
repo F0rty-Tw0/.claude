@@ -665,7 +665,7 @@ describe('desk', { concurrency: 4 }, () => {
     const [{ addedAt, ...row }] = w.board();
     assert.deepEqual(row, {
       slug: 'login-fix', mode: 'auto', after: [], stored: 'queued', target: null, baseSha: null, sessionId8: null, note: null,
-      heavy: false, text,
+      heavy: false, native: false, text,
     });
     assert.ok(Date.parse(addedAt) > 0, addedAt);
     assert.deepEqual(w.seen(), { 'login-fix': { state: 'queued', sha: null } });
@@ -1213,6 +1213,46 @@ describe('desk', { concurrency: 4 }, () => {
     w.sessions([{ id: '00000001', state: 'working' }, { id: '00000002', state: 'done' }]); // working and stalled
 
     assert.equal((await w.desk(['start'])).stdout, 'old: two heavy requests are working\nstarted new [00000003]\n');
+  });
+
+  it('starts one native request next to two heavy ones, and names what each of the others waits for', async () => {
+    const w = world();
+    await addAll(w, ['h1x', 'h2x', 'h3x'], ['--heavy']);
+    await addAll(w, ['n1x', 'n2x'], ['--native']);
+    await addAll(w, ['l1x']);
+
+    assert.deepEqual(w.board().map(({ heavy, native }) => [heavy, native]), [
+      [true, false], [true, false], [true, false], [true, true], [true, true], [false, false],
+    ]);
+    assert.equal((await w.desk(['start'])).stdout, [
+      'started h1x [00000001]', 'started h2x [00000002]', 'h3x: two heavy requests are working', 'started n1x [00000003]',
+      'n2x: a native app request is working', 'started l1x [00000004]', '',
+    ].join('\n'));
+
+    w.sessions(['00000001', '00000002', '00000003', '00000004'].map((id) => ({ id, state: id === '00000003' ? 'blocked' : 'working' })));
+    assert.equal((await w.desk(['start'])).stdout, 'h3x: two heavy requests are working\nstarted n2x [00000005]\n');
+  });
+
+  it('add refuses --heavy with --native', async () => {
+    const w = world();
+
+    const r = await w.desk(['add', 'abc', '--mode', 'auto', '--heavy', '--native'], { input: 'x' });
+
+    assert.deepEqual([r.status, r.stdout], [2, '']);
+    assert.match(r.stderr, /^desk: add takes --heavy or --native, not both\nusage/);
+    assert.equal(existsSync(join(w.dir, 'board.json')), false);
+  });
+
+  it('edit --native on a started request frees its heavy place', async () => {
+    const w = world();
+    writeBoard(w, [startedRow(w, 'app', '00000001'), startedRow(w, 'web', '00000002'), { slug: 'next', text: 'x', heavy: true }]);
+    w.sessions(['00000001', '00000002'].map((id) => ({ id, state: 'working' })));
+    assert.equal((await w.desk(['start'])).stdout, 'next: two heavy requests are working\n');
+
+    const edited = await w.desk(['edit', 'app', '--native']);
+
+    assert.deepEqual(edited, { status: 0, stdout: 'edited app: native\n', stderr: '' });
+    assert.equal((await w.desk(['start'])).stdout, 'started next [00000003]\n');
   });
 
   it('names the missing slot before the two heavy requests', async () => {
@@ -2910,6 +2950,272 @@ process.kill = () => {
     assert.equal(resumes(w).length, 1);
   });
 
+  // `abc` has an open question; `one` and `two` are heavy and working, so there is no room for `abc`, which is heavy too.
+  function fullWorld(session = {}) {
+    const w = answerWorld(session);
+
+    writeBoard(w, [...w.board(), startedRow(w, 'one', '00000002'), startedRow(w, 'two', '00000003')]);
+    w.sessions([...sessionsOf(w), { id: '00000002', state: 'working' }, { id: '00000003', state: 'working' }]);
+    writeSeen(w, { abc: { state: 'waiting', sha: null, question: 'Which provider?' }, one: { state: 'working', sha: null }, two: { state: 'working', sha: null } });
+
+    return w;
+  }
+
+  // The same with the answer kept.
+  async function keptWorld(session) {
+    const w = fullWorld(session);
+
+    assert.equal((await answer(w)).stdout, 'kept the answer for abc: two heavy requests are working; desk start sends it when there is room\n');
+
+    return w;
+  }
+
+  const setSession = (w, id, changes) => w.sessions(sessionsOf(w).map((row) => (row.id === id ? { ...row, ...changes } : row)));
+  const keptOf = (w) => w.board()[0].answer;
+  const LOST = 'answer not delivered: ';
+  const WORDS = '; the words were: 2';
+
+  it('answer without room keeps the words and wakes nobody, and status shows it', async () => {
+    const w = await keptWorld();
+
+    const [{ answer: kept, note, stored }] = w.board();
+    assert.deepEqual([kept.text, note, stored], ['2', null, 'started']);
+    assert.equal(kept.reportHash, createHash('sha256').update(QUESTION).digest('hex'));
+    assert.deepEqual([stops(w), resumes(w)], [[], []]);
+    assert.deepEqual(reportFiles(w), { 'abc.md': QUESTION });
+    assert.match((await w.desk(['status'])).stdout, /^abc  waiting .*  Which provider\?  answer kept until there is room$/m);
+  });
+
+  it('start keeps the answer while there is no room, then sends it before it starts a queued request', async () => {
+    const w = await keptWorld();
+    writeBoard(w, [...w.board(), { slug: 'next', text: 'x', heavy: true }]);
+
+    assert.deepEqual(await w.desk(['start']), {
+      status: 0, stdout: 'abc: its answer waits: two heavy requests are working\nnext: two heavy requests are working\n', stderr: '',
+    });
+    assert.equal(keptOf(w).text, '2');
+
+    setSession(w, '00000002', { state: 'blocked' });
+
+    assert.deepEqual(await w.desk(['start']), {
+      status: 0, stdout: 'answered abc [00000001]\nnext: two heavy requests are working\n', stderr: '',
+    });
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\n2\n\n/);
+    assert.deepEqual([keptOf(w), w.board()[0].note, launches(w).length], [undefined, null, 1]);
+    assert.deepEqual(reportFiles(w), {});
+  });
+
+  it('wakes only one of two answered requests when one place gets free', async () => {
+    const w = await keptWorld();
+    const child = spawnIdle();
+    writeBoard(w, [...w.board(), startedRow(w, 'def', '00000004')]);
+    w.sessions([...sessionsOf(w), { id: '00000004', sessionId: 'cccccccc-0000-4000-8000-000000000001', pid: child.pid, status: 'idle', state: 'blocked' }]);
+    w.report('def', QUESTION);
+    assert.match((await w.desk(['answer', 'def'], { input: '1' })).stdout, /^kept the answer for def: two heavy requests are working;/);
+
+    setSession(w, '00000003', { state: 'done' });
+
+    assert.equal((await w.desk(['start'])).stdout, 'answered abc [00000001]\ndef: its answer waits: two heavy requests are working\nnothing queued\n');
+    assert.equal(resumes(w).length, 1);
+  });
+
+  for (const [name, own, others, reason] of [
+    ['a native request next to a native one', { native: true }, [{ native: true }], 'a native app request is working'],
+    ['a light request next to five others', { heavy: false }, Array(5).fill({ heavy: false }), 'no free slot'],
+    ['a native request next to two heavy ones', { native: true }, [{}, {}], undefined],
+    ['a heavy request next to a native and a heavy one', {}, [{ native: true }, {}], undefined],
+    ['a light request next to two heavy ones', { heavy: false }, [{}, {}], undefined],
+  ]) {
+    it(`answer to ${name} ${reason ? 'is kept' : 'goes out'}`, async () => {
+      const w = answerWorld();
+      const rows = others.map((row, index) => ({ ...startedRow(w, `row-${index}`, `1000000${index}`), ...row }));
+      writeBoard(w, [{ ...w.board()[0], ...own }, ...rows]);
+      w.sessions([...sessionsOf(w), ...rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'working' }))]);
+
+      const r = await answer(w);
+
+      const expected = reason ? `kept the answer for abc: ${reason}; desk start sends it when there is room\n` : 'answered abc [00000001]\n';
+      assert.deepEqual(r, { status: 0, stdout: expected, stderr: '' });
+    });
+  }
+
+  for (const [state, isKept] of [['done', false], ['blocked', false], ['running', true]]) {
+    it(`answer ${isKept ? 'counts' : 'does not count'} other requests whose session is ${state} without a report`, async () => {
+      const w = fullWorld();
+      setSession(w, '00000002', { state });
+      setSession(w, '00000003', { state });
+
+      assert.equal((await answer(w)).stdout.startsWith('kept the answer'), isKept);
+      assert.equal(resumes(w).length, isKept ? 0 : 1);
+    });
+  }
+
+  for (const [name, change, reason] of [
+    ['whose report has changed', (w) => w.report('abc', 'blocked Merge it?\n'), 'its report has changed since'],
+    ['whose report is gone', (w) => rmSync(join(w.dir, 'reports', 'abc.md')), 'its report has changed since'],
+    ['whose session is gone', (w) => w.sessions(sessionsOf(w).slice(1)), 'its session is gone'],
+  ]) {
+    it(`start drops the answer to a request ${name}, also without room, and keeps the words in the note`, async () => {
+      const w = await keptWorld();
+      writeBoard(w, [...w.board(), { slug: 'next', text: 'x', heavy: false }]);
+      change(w);
+
+      const r = await w.desk(['start']);
+
+      const note = `${LOST}${reason}${WORDS}`;
+      assert.deepEqual([r.status, r.stderr], [0, `desk: abc: ${note}\n`]);
+      assert.match(r.stdout, /^started next \[\d{8}\]\n$/);
+      assert.deepEqual([w.board()[0].note, keptOf(w), resumes(w)], [note, undefined, []]);
+    });
+  }
+
+  for (const [name, changes] of [['is awake', { state: 'working', status: 'busy' }], ['has an open prompt', { status: 'waiting' }]]) {
+    it(`start keeps the answer to a request that ${name}`, async () => {
+      const w = await keptWorld();
+      setSession(w, '00000001', changes);
+      setSession(w, '00000002', { state: 'done' });
+
+      assert.equal((await w.desk(['start'])).stdout, 'abc: its answer waits: the request is awake\nnothing queued\n');
+      assert.equal(keptOf(w).text, '2');
+    });
+  }
+
+  it('a kept answer that cannot be sent is undone and dropped, and the start goes on', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'done' });
+    put(w, 'resume-fail', 'no such session\n');
+
+    const r = await w.desk(['start']);
+
+    const [{ note }] = w.board();
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, 'nothing queued\n', `desk: abc: ${note}\n`]);
+    assert.ok(note.startsWith(`${LOST}no such session`) && note.endsWith(WORDS), note);
+    assert.deepEqual([keptOf(w), reportFiles(w)], [undefined, { 'abc.md': QUESTION }]);
+  });
+
+  it('a kept answer whose session cannot be stopped is dropped with its words', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'done' });
+    put(w, 'stop-fail');
+
+    const r = await w.desk(['start']);
+
+    const [{ note }] = w.board();
+    assert.deepEqual([r.status, r.stderr], [0, `desk: abc: ${note}\n`]);
+    assert.ok(note.startsWith(LOST) && note.endsWith(WORDS), note);
+    assert.deepEqual([keptOf(w), resumes(w)], [undefined, []]);
+  });
+
+  it('a kept answer is off the row, with its words in the note, before the session wakes', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'done' });
+    put(w, 'resume-hold');
+    const starting = w.desk(['start']);
+    await until(() => resumes(w).length === 1);
+
+    const [{ note }] = w.board();
+    const kept = keptOf(w);
+    rmSync(join(w.fake, 'resume-hold'));
+    await starting;
+
+    assert.equal(kept, undefined);
+    assert.ok(note.startsWith('answer not confirmed; ') && note.endsWith(WORDS), note);
+  });
+
+  it('a failed session list drops no kept answer', async () => {
+    const w = await keptWorld();
+    put(w, 'agents-fail');
+
+    assert.equal((await w.desk(['start'])).status, 1);
+    assert.equal(keptOf(w).text, '2');
+  });
+
+  it('a kept answer goes out also when the main folder is on no branch', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'done' });
+    git(w.repo, 'checkout', '-q', '--detach');
+
+    const r = await w.desk(['start']);
+
+    assert.deepEqual([r.status, r.stdout], [1, 'answered abc [00000001]\n']);
+  });
+
+  it('a newer answer replaces the kept one', async () => {
+    const w = await keptWorld();
+
+    const again = await answer(w, { input: '1\n' });
+
+    assert.equal(again.stdout, 'dropped the kept answer of abc\nkept the answer for abc: two heavy requests are working; desk start sends it when there is room\n');
+    assert.deepEqual([keptOf(w).text, w.board()[0].note], ['1', null]);
+
+    setSession(w, '00000002', { state: 'done' });
+
+    assert.equal((await answer(w, { input: '3\n' })).stdout, 'dropped the kept answer of abc\nanswered abc [00000001]\n');
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\n3\n\n/);
+    assert.deepEqual([resumes(w).length, keptOf(w), w.board()[0].note], [1, undefined, null]);
+  });
+
+  it('a newer answer that is refused still takes the kept one back, and its words stay in the note', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000001', { state: 'working', status: 'busy' });
+
+    const r = await answer(w, { input: 'do not merge\n' });
+
+    assert.deepEqual(r, { status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: abc is still working\n' });
+    assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, `${LOST}newer words came${WORDS}`]);
+  });
+
+  it('answer --drop takes the kept answer back, once', async () => {
+    const w = await keptWorld();
+
+    assert.deepEqual(await w.desk(['answer', 'abc', '--drop']), { status: 0, stdout: 'dropped the kept answer of abc\n', stderr: '' });
+    assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, null]);
+    assert.deepEqual(await w.desk(['answer', 'abc', '--drop']), { status: 1, stdout: '', stderr: 'desk: there is no kept answer for abc\n' });
+  });
+
+  it('cancel --finished refuses while an answer is kept, and a plain cancel removes it', async () => {
+    const w = await keptWorld();
+    const sha = w.commitOn('worktree-desk-abc');
+    w.report('abc', `done worktree-desk-abc@${sha}\n`);
+
+    const refused = await w.desk(['cancel', 'abc', '--finished', sha]);
+
+    assert.deepEqual([refused.status, refused.stderr], [1, 'desk: an answer for abc has not gone out yet\n']);
+    assert.equal((await w.desk(['cancel', 'abc'])).status, 0);
+    assert.deepEqual([w.board()[0].stored, keptOf(w)], ['cancelled', undefined]);
+    assert.equal((await w.desk(['start'])).stdout, 'nothing queued\n');
+  });
+
+  it('wait names a kept answer once when it can go out, and again after a start that kept it', async () => {
+    const w = await keptWorld();
+    const line = 'abc: its kept answer can go out now\n';
+    const waitTwoRounds = async () => {
+      const waiting = w.desk(['wait']);
+      await twoRounds(w);
+      endWait(w);
+
+      return (await waiting).stdout;
+    };
+
+    assert.equal(await waitTwoRounds(), 'replaced\n');
+
+    writeBoard(w, w.board().map((row) => (row.slug === 'two' ? { ...row, heavy: false } : row))); // room, and no state changes
+    assert.equal((await w.desk(['wait'])).stdout, line);
+    assert.equal(await waitTwoRounds(), 'replaced\n');
+
+    setSession(w, '00000001', { state: 'working', status: 'busy' });
+    assert.match((await w.desk(['start'])).stdout, /^abc: its answer waits: the request is awake\n/);
+    setSession(w, '00000001', { state: 'blocked', status: 'idle' });
+    assert.equal((await w.desk(['wait'])).stdout, line);
+  });
+
+  it('wait prints the change that makes room together with the answer that can go out', async () => {
+    const w = await keptWorld();
+    setSession(w, '00000002', { state: 'blocked' });
+
+    assert.equal((await w.desk(['wait'])).stdout, 'one: working -> waiting\nabc: its kept answer can go out now\n');
+  });
+
   const ORDER_ROWS = [{ slug: 'aaa', text: 'x' }, { slug: 'bbb', after: ['aaa'] }, { slug: 'ccc', after: ['bbb'], text: 'x' }];
 
   it('edit changes what a queued request waits for, and nothing else', async () => {
@@ -2938,23 +3244,28 @@ process.kill = () => {
     const heavy = await w.desk(['edit', 'ccc', '--heavy']);
 
     assert.deepEqual(heavy, { status: 0, stdout: 'edited ccc: heavy\n', stderr: '' });
-    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: true }]);
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: true, native: false }]);
 
     const light = await w.desk(['edit', 'ccc', '--no-heavy']);
 
     assert.deepEqual(light, { status: 0, stdout: 'edited ccc: not heavy\n', stderr: '' });
-    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: false }]);
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: false, native: false }]);
+
+    const native = await w.desk(['edit', 'ccc', '--native']);
+
+    assert.deepEqual(native, { status: 0, stdout: 'edited ccc: native\n', stderr: '' });
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, heavy: true, native: true }]);
 
     const both = await w.desk(['edit', 'ccc', '--no-after', '--heavy']);
 
     assert.deepEqual(both, { status: 0, stdout: 'edited ccc: after nothing, heavy\n', stderr: '' });
-    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true }]);
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true, native: false }]);
 
     const refused = await w.desk(['edit', 'ccc', '--heavy', '--no-heavy']);
 
     assert.deepEqual([refused.status, refused.stdout], [2, '']);
-    assert.ok(refused.stderr.includes('edit needs one slug and either --after or --no-after, or --heavy or --no-heavy\nusage'), refused.stderr);
-    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true }]);
+    assert.ok(refused.stderr.includes('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy\nusage'), refused.stderr);
+    assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true, native: false }]);
   });
 
   for (const [name, args, status, reason] of [
@@ -2964,7 +3275,9 @@ process.kill = () => {
     ['a loop', ['bbb', '--after', 'ccc'], 1, /^desk: ccc already waits for bbb\n$/],
     ['a loop over two requests', ['aaa', '--after', 'ccc'], 1, /^desk: ccc already waits for aaa\n$/],
     ['a started request', ['run', '--no-after'], 1, /^desk: run is started, not queued\n$/],
-    ['the weight of a started request', ['run', '--no-heavy'], 1, /^desk: run is started, not queued\n$/],
+    ['the order of a started request next to its weight', ['run', '--no-after', '--native'], 1, /^desk: run is started, not queued\n$/],
+    ['the weight of a cancelled request', ['old', '--native'], 1, /^desk: old is cancelled, not queued or started\n$/],
+    ['two weights', ['ccc', '--native', '--no-heavy'], 2, /edit needs one slug[\s\S]*usage/],
     ['both order options next to a weight', ['ccc', '--after', 'aaa', '--no-after', '--heavy'], 2, /edit needs one slug[\s\S]*usage/],
     ['a cancelled request', ['old', '--no-after'], 1, /^desk: old is cancelled, not queued\n$/],
     ['no slug', ['--no-after'], 2, /edit needs one slug[\s\S]*usage/],
@@ -3599,6 +3912,16 @@ describe('orchestrator role', () => {
     assert.match(rules, /^   ~\/\.claude\/scripts\/desk add .* --heavy .*<<'DESK_REQUEST_END'$/m);
     assert.match(rules, /Set `--heavy` when the request will build, test or bench a compiled project .* or run a full suite\. .* In doubt, set it\./);
     assert.match(rules, /`two heavy requests are working`.*it waits until one of the heavy ones is done or waits for an answer/);
+    assert.match(rules, /Set `--native` instead of `--heavy` when that project is a native app /);
+    assert.match(rules, /at most two heavy ones and one native one.*For `a native app request is working` say the same of the native one\./);
+  });
+  it('treats an answer that the desk keeps as given, and takes it back when the user forbids what it allows', () => {
+    const rules = sectionOf('An answer to a worker');
+    assert.match(rules, /^- `kept the answer for <slug>: <reason>` means .*`~\/\.claude\/scripts\/desk start` sends them by itself .*gets no question, no offer and no reminder/m);
+    assert.match(rules, /New words for a request with a kept answer replace the kept ones, so send all words that still hold/);
+    assert.match(rules, /forbids or holds back such a step, or takes a yes back, also the standing one, first run `~\/\.claude\/scripts\/desk answer <slug> --drop` for each kept answer that allows it, before any `desk start`/);
+    assert.match(rules, /count as passed on only after `answered <slug>`, not after `kept the answer for`/);
+    assert.match(sectionOf('Nothing left to merge'), /^1\. .*, an answer that the desk keeps for it,.*: keep it/m);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
