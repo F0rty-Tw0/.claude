@@ -6,7 +6,8 @@
     "COLD_CACHE_GUARD": "on",
     "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/handoff-trigger",
     "CLAUDE_CODE_THRIFTY_SONIC": "0",
-    "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0"
+    "CLAUDE_CODE_USE_POWERSHELL_TOOL": "0",
+    "NODE_DISABLE_COMPILE_CACHE": "1"
   },
   "attribution": {
     "commit": "",

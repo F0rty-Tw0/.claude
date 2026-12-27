@@ -16,7 +16,7 @@ const env = {
   BUILD_SLOT_DIR: join(root, 'slots'),
   CPU_LOCK_FILE: join(root, 'cpu.lock'),
   BUILD_GAP_S: '0',
-  BUILD_MEM_FLOOR_GB: '0',
+  BUILD_SLOT_MEMINFO: join(root, 'no-meminfo'),
   BUILD_CAPS: 'off',
   GIT_CONFIG_GLOBAL: join(root, 'gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1',

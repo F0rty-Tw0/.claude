@@ -16,6 +16,7 @@ const LEFTOVER_PATTERNS = [
   /\bhttp\.server\b/,
   /(?:^|[\s/])Xvfb\b/,
   /\bwhile\s+!\s.*\bsleep\b/,
+  /\bnx(?:\.js)?\s(?:.*[\s:=,])?serve(?:[\s:,]|$)/,
 ];
 const INSTRUCTION = 'Leftover background processes older than 10 min. The list shows processes of every session of this user: stop only the ones this session or its subagents started, by PID (`kill <pid>`), never `pkill -f`; leave other sessions\' processes alone:';
 

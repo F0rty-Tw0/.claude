@@ -25,8 +25,13 @@ const LEFTOVER_COMMANDS = [
   'Xvfb :99 -screen 0 1280x720x24',
   '/usr/bin/Xvfb :1',
   'bash -c while ! curl -s localhost:3000; do sleep 1; done',
+  'node /repo/node_modules/.bin/nx serve web --port 4321',
+  'node /repo/node_modules/nx/dist/bin/nx.js run-many -t serve -p api web',
+  'node /repo/node_modules/.bin/nx run api:serve',
+  'node /repo/node_modules/.bin/nx run api:serve:development',
+  'node /repo/node_modules/.bin/nx run-many --targets=build,serve',
 ];
-const OTHER_COMMANDS = ['tail -n 50 app.log', 'node server.js', 'sleep 600', 'bash -c while true; do date; done', 'vim detail -f.txt', 'grep until notes.txt'];
+const OTHER_COMMANDS = ['tail -n 50 app.log', 'node server.js', 'sleep 600', 'bash -c while true; do date; done', 'vim detail -f.txt', 'grep until notes.txt', 'node /repo/node_modules/.bin/nx build web', 'node /repo/node_modules/.bin/nx build observer', 'node /repo/node_modules/.bin/nx run api:serve-static'];
 const neverCalled = () => { throw new Error('ps must not run'); };
 const NEW_WAITER = '   5555    7200 tail -F /var/log/app.log';
 const OLD_WAITER_ROW = 'PID 4242  3h12m  /bin/zsh -c until grep -q READY /tmp/server.log; do sleep 5; done';

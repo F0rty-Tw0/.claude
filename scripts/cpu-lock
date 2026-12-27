@@ -72,6 +72,9 @@ if [ -z "${CPU_LOCK_HELD:-}" ] && systemd-run --expand-environment=no --version 
   fi
 fi
 export CPU_LOCK_HELD=1
+# Nx leaves two things in memory after CMD: a daemon (250 MB for 3 h, saves 0.8 s per call) and, in /tmp/.nx, which is RAM
+# where /tmp is a tmpfs, a 25 MB copy of its binary per worktree. On 2026-12-27 they held 4 GB and 2.5 GB.
+export NX_DAEMON="${NX_DAEMON:-false}" NX_SKIP_NATIVE_FILE_CACHE="${NX_SKIP_NATIVE_FILE_CACHE:-true}"
 # Say why the call stalls instead of hanging silently behind a peer's lock.
 flock -n "$flag" "$LOCK" true || echo "cpu-lock: waiting for the $mode lock ($LOCK)" >&2
 # -o: the lock frees when CMD exits, not when a child it left running in the background does.
