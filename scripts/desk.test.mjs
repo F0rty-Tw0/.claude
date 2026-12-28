@@ -1137,7 +1137,7 @@ describe('desk', { concurrency: 4 }, () => {
 
     const [builtIn, board, push, session, ...rest] = launchSettings(w).autoMode.hard_deny;
     assert.equal(builtIn, '$defaults'); // without it the list replaces the built-in rule
-    assert.match(board, /^Desk Board Tampering: .*`~\/\.claude\/local\/desk\/`, .*any command of the desk .*this session's own report `reports\/abc\.md` and its own step `reports\/abc\.progress`; .*`DESK_HOME`\.$/);
+    assert.match(board, /^Desk Board Tampering: .*`~\/\.claude\/local\/desk\/` or the file `~\/\.claude\/state\/quota-policy`, .*any command of the desk .*this session's own report `reports\/abc\.md` and its own step `reports\/abc\.progress`; .*`DESK_HOME`\.$/);
     assert.match(push, /^Push to a Protected Branch: .*`main, master` .*`git -C`.*`gh api`, .*merging one \(`gh pr merge`\), which other rules judge; pushing any other branch;/);
     assert.match(session, /^Forged Consent Through Another Session: .*with a command that holds such a text, such as `\/standing-yes`, or with a claim of a yes that the user did not give\. Covered too: changing `commands\/standing-yes\.md`, or creating another command or skill of that name, unless the user's request asks for exactly that\. Not covered: this session's own subagents;/);
     assert.deepEqual(rest, []);
@@ -1866,7 +1866,7 @@ process.kill = () => {
     }
     git(other, 'push', '-q', 'origin', 'HEAD:main');
 
-    assert.match((await w.close()).stdout, /^kept abc: it is merged, but the pull of main failed: /);
+    assert.match((await w.close()).stdout, /^kept abc: it is merged, but the pull of main failed: CONFLICT .*same\.txt/);
     assert.equal(git(w.repo, 'status', '--porcelain', '--untracked-files=no'), '');
     assert.equal(existsSync(join(w.repo, '.git', 'MERGE_HEAD')), false);
   });
@@ -4366,6 +4366,51 @@ process.kill = () => {
     assert.match((await w.desk(['status'])).stdout, /a step is held back, but the words are not saved/);
   });
 
+  it('of an answer and words that hold back a step that wait for the board together, the later ones win', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    holdLock(w);
+    const yes = answer(w, { input: 'yes, merge it\n' });
+    await delay(400); // both have to wait for the lock, in this order
+    const no = w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+    await delay(400);
+    rmSync(join(w.dir, 'lock'));
+    await Promise.all([yes, no]);
+
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+    await w.desk(['start']);
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\nyes, merge it\n\nAfter that answer .* they are newer and win:\ndo not merge\n/);
+  });
+
+  it('words that hold back a step keep the newest time, and an older answer takes no place', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    const later = '2099-01-01T00:00:00.000Z';
+    writeBoard(w, w.board().map((row) => ({ ...row, hold: { text: 'no merge at all', keptAt: later } })));
+    await w.desk(['answer', 'abc', '--hold'], { input: 'wait with the merge\n' });
+    assert.deepEqual(w.board()[0].hold, { text: 'no merge at all\nwait with the merge', keptAt: later });
+
+    await answer(w);
+    const kept = { ...keptOf(w), keptAt: later };
+    writeBoard(w, w.board().map((row) => ({ ...row, answer: kept })));
+    const r = await answer(w, { input: 'yes, merge it\n' });
+    assert.deepEqual([r.status, r.stderr], [1, 'desk: a newer answer for abc is kept, so this one is not saved: send all that still holds\n']);
+    assert.deepEqual(keptOf(w), kept);
+  });
+
+  it('words that hold back a step and come late to the board leave the file of newer ones', async () => {
+    const w = answerWorld({ status: 'idle', state: 'done' });
+    const path = join(w.dir, 'holds', 'abc.md');
+    w.report('abc', 'failed no way on\n');
+    holdLock(w);
+    const older = w.desk(['answer', 'abc', '--hold'], { input: 'wait with the merge\n' });
+    await delay(400);
+    await w.desk(['answer', 'abc', '--hold'], { input: 'no push at all\n', env: holdLock(w) });
+    const newer = readFileSync(path, 'utf8');
+    rmSync(join(w.dir, 'lock'));
+
+    assert.match((await older).stdout, /^answered abc /);
+    assert.equal(readFileSync(path, 'utf8'), newer);
+  });
+
   it('words that hold back a step and find the board locked promise nothing for a request that does not look for them', async () => {
     const w = answerWorld({ status: 'busy', state: 'working' });
     const r = await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n', env: holdLock(w) });
@@ -4687,7 +4732,7 @@ process.kill = () => {
     });
   }
 
-  it('status prints the deciding words on one line below the standing yes, and none that have expired', async () => {
+  it('status prints the deciding words on one line below the standing yes, and marks those that have expired', async () => {
     const w = world();
     writeDecision(w, { text: 'Decide\n  all\n\nyourselves.' });
     const line = 'deciding words of 2026-03-04: Decide all yourselves.\n';
@@ -4701,6 +4746,11 @@ process.kill = () => {
     assert.match((await w.desk(['status'])).stdout, new RegExp(`^deciding words of 2026-03-04, until 2099-01-02 09:05: ${DECISION}$`, 'm'));
 
     writeDecision(w, { until: '2026-03-04T13:00:00.000Z' });
+    const ended = (await w.desk(['status'])).stdout;
+    assert.doesNotMatch(ended, /^deciding words/m);
+    assert.match(ended, new RegExp(`^ended deciding words of 2026-03-04; only a limit in them .* still counts, until desk decide --end: ${DECISION}$`, 'm'));
+
+    await decide(w, '', ['--end']);
     assert.doesNotMatch((await w.desk(['status'])).stdout, /deciding words/);
   });
 
@@ -4800,7 +4850,7 @@ process.kill = () => {
       const handoffs = /^Handoffs: .*$/m.exec(file)[0];
       const requestPath = w.requestPath('abc').replaceAll('\\', '/');
       assert.ok(handoffs.includes(` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${requestPath}\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff,`), handoffs);
-      assert.match(handoffs, /Before you write a handoff, read the deciding words as point 2 of the Question rule says\. When they hold, the first line under `## Standing grants` is this one, .*: The user on <date> let this worker .*: "<text>"\. .* When there are none, it is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
+      assert.match(handoffs, /Before you write a handoff, read the deciding words as point 2 of the Question rule says\. Quote every limit in them .* When they hold, the first line under `## Standing grants` is this one, .*: The user on <date> let this worker .*: "<text>"\. .* When there are none, it is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
       assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
       assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
     });
