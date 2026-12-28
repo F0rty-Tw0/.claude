@@ -54,7 +54,7 @@ Close substantive turns with: what you ran and its result (versus baseline); wha
 
 ## Skills listed by name only (main session)
 
-More than the list in AGENTS.md "Code": "don't stop", "keep going until done" → `ralph`; "from now on when X", hooks, permissions, settings.json → `update-config`; repeat on an interval → `loop`; a scheduled cloud run → `schedule`; GitHub issues → `triage`; a system, agent or skill prompt → `prompt-engineer`; "will users want this" → `value-realization`; a new pnpm/Nx monorepo → `nx-workspace-scafold`; keyboard shortcuts → `keybindings-help`; fewer permission prompts → `fewer-permission-prompts`; how well code review works on a repo → `eval-builder`.
+More than the list in AGENTS.md "Code": "don't stop", "keep going until done" → `ralph`; "from now on when X", hooks, permissions, settings.json → `update-config`; repeat on an interval → `loop`; a scheduled cloud run → `schedule`; GitHub issues → `triage`; a system, agent or skill prompt → `prompt-engineer`; "will users want this" → `value-realization`; a new pnpm/Nx monorepo → `nx-workspace-scafold`; keyboard shortcuts → `keybindings-help`; fewer permission prompts → `fewer-permission-prompts`; how well code review or a Claude Approvals classifier works on a repo → `eval-builder`.
 
 ## Agents
 

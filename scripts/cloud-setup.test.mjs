@@ -24,6 +24,8 @@ function cleanCheckout() {
 }
 const SCRIPT = join(cleanCheckout(), 'scripts', 'cloud-setup.sh');
 
+const HARNESS_START = { hooks: [{ type: 'command', command: 'harness-start.sh' }] };
+
 // Fresh cloud home (what the harness and `claude plugin marketplace add` leave), then the script.
 function setUp({ withRtk, failingJq = false }) {
   const home = mkdtempSync(join(tmpdir(), 'cloud-setup-'));
@@ -36,6 +38,7 @@ function setUp({ withRtk, failingJq = false }) {
     effortLevel: 'low',
     harnessOnly: 1,
     env: { HARNESS_ENV: '1' },
+    hooks: { SessionStart: [HARNESS_START] },
   };
   writeFileSync(join(dst, 'settings.json'), JSON.stringify(harness));
   // What the cloud harness writes to ~/.gitconfig.
@@ -55,7 +58,7 @@ function setUp({ withRtk, failingJq = false }) {
   const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin` };
   const result = spawnSync('bash', [SCRIPT], { env, encoding: 'utf8' });
   const settings = JSON.parse(readFileSync(join(dst, 'settings.json'), 'utf8'));
-  const commands = settings.hooks?.PreToolUse.flatMap((entry) => entry.hooks.map((hook) => hook.command)) ?? [];
+  const commands = (settings.hooks?.PreToolUse ?? []).flatMap((entry) => entry.hooks.map((hook) => hook.command));
   return { home, dst, result, settings, commands };
 }
 
@@ -93,8 +96,15 @@ describe('cloud-setup', () => {
   it('WHEN merged THEN the main chat rules hook and the trimmed skill list land', () => {
     const ours = JSON.parse(readFileSync(join(REPO, 'settings.json'), 'utf8'));
     assert.ok(ours.hooks.SessionStart.length > 0);
-    assert.deepEqual(settings.hooks.SessionStart, ours.hooks.SessionStart);
+    assert.deepEqual(settings.hooks.SessionStart, [HARNESS_START, ...ours.hooks.SessionStart], 'a start hook of the harness stays');
     assert.deepEqual(settings.skillOverrides, ours.skillOverrides);
+  });
+
+  it('WHEN setup runs again THEN no start hook is lost or doubled', () => {
+    const fresh = setUp({ withRtk: false });
+    const rerun = spawnSync('bash', [SCRIPT], { env: { ...process.env, HOME: fresh.home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(fresh.dst, 'settings.json'), 'utf8')).hooks.SessionStart, fresh.settings.hooks.SessionStart);
   });
 
   it('WHEN merged THEN the leftover-process hook runs after an Agent call and on each prompt', () => {

@@ -46,10 +46,15 @@ describe('what agents start with', () => {
 
   // Account skills are left out: their names (docx, pdf, ...) say what they are for.
   it('WHEN a skill loses its description THEN AGENTS.md or MAIN-CHAT.md says what to load it for', () => {
-    const lineOf = (file, start) => read(file).split('\n').find((text) => text.startsWith(start)) ?? '';
+    const lineOf = (file, start) => {
+      const line = read(file).split('\n').find((text) => text.startsWith(start));
+      assert.ok(line, `${file} has no line that starts with: ${start}`);
+
+      return line;
+    };
     const pointers = lineOf('AGENTS.md', '- Skills listed without a description still load by name.') + lineOf('MAIN-CHAT.md', 'More than the list in AGENTS.md "Code":');
     const trimmed = overrides.filter(([name, value]) => value === 'name-only' && !name.startsWith('anthropic-skills:')).map(([name]) => name);
-    const pointed = [...pointers.matchAll(/→ `([\w-]+)`/g)].map((match) => match[1]);
+    const pointed = [...new Set([...pointers.matchAll(/[^\s;.:] → `([\w-]+)`/g)].map((match) => match[1]))];
     assert.deepEqual(pointed.sort(), trimmed.sort());
   });
 });

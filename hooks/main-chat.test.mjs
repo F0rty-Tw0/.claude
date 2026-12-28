@@ -36,6 +36,11 @@ function partsWired(config, script, folder) {
 }
 
 describe('main chat rules', () => {
+  it('WHEN AGENTS.md names the heading to look for THEN MAIN-CHAT.md starts with it', () => {
+    const [, heading] = read('AGENTS.md').match(/under the heading "([^"]+)"/);
+    assert.ok(rules.startsWith(`# ${heading}\n`), heading);
+  });
+
   it('WHEN a session starts THEN the wired parts together print all of MAIN-CHAT.md', () => {
     const wired = partsWired(settings, 'main-chat.js', '$HOME/.claude');
     assert.deepEqual(wired, splitParts(rules).map((_, index) => index), 'one command per part in settings.json');

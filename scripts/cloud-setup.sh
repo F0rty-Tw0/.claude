@@ -30,6 +30,8 @@ git_name="Artiom Tofan"
 git_email="60610474+F0rty-Tw0@users.noreply.github.com"
 jq -s --arg has_rtk "$has_rtk" --arg gitconfig "$gitconfig" '
   (.[1].enabledPlugins // {} | with_entries(select(.value == false))) as $off
+  # `*` replaces arrays, so start hooks of the harness are added back; ours of an earlier run are not.
+  | (.[0].hooks.SessionStart // [] | map(select(all(.hooks[]; .command // "" | contains("/.claude/hooks/") | not)))) as $start
   | (.[1]
     | del(.model, .permissions, .defaultMode, .statusLine, .enabledPlugins, .extraKnownMarketplaces, .remoteControlAtStartup)
     # No rtk in the image: an rtk hook, if one is wired, would fail. cpu-guard is dropped with it; until
@@ -41,6 +43,7 @@ jq -s --arg has_rtk "$has_rtk" --arg gitconfig "$gitconfig" '
     | .env.GIT_CONFIG_GLOBAL = $gitconfig
   ) as $ours
   | .[0] * $ours
+  | .hooks.SessionStart = $start + $ours.hooks.SessionStart
   # Keep the plugins switched off locally (f42@synced: the stale copy claude.ai syncs in), and the f42 plugin,
   # which the mirror replaces.
   | .enabledPlugins += $off + {"f42@f42": false}
