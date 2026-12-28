@@ -42,6 +42,7 @@ const cases = [
   ['full check with its result', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: `make test` → 12 passed'), ALLOW],
   ['full check not run on a draft', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: not run'), ALLOW],
   ['prose that names the waiting line', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: the line "Full check: runs after this review" is gone'), ALLOW],
+  ['prose that starts with the quoted waiting line', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- `Full check: runs after this review` is now replaced by the result'), ALLOW],
   ['full check still waiting', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: runs after this review'), BLOCK],
   ['full check still waiting, bold', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n**Full check:** runs after this review'), BLOCK],
   ['full check still waiting, bold word, colon outside', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- **Full check**: runs after this review'), BLOCK],
