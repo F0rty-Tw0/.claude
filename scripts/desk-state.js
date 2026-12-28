@@ -3,6 +3,7 @@
 //   waiting    needs an answer from the user      working    the session's turn is running
 //   ready      reported done, commit is good      check      reported done, commit is not good
 //   failed     crashed, gone or reported failed   stalled    the turn ended without a usable report
+//   parked     has nothing to do until another request has left the board; the desk then wakes it
 // An open prompt always reads waiting. A session that lists as blocked without one has ended its turn: its report decides,
 // and without a usable report it reads waiting, not stalled.
 // A session that lists as idle and working reads by its report when it has one, see toTurnState.
@@ -11,8 +12,10 @@
 
 const DONE_LINE = /^done (\S+)@([0-9a-f]{40})$/;
 const TEXT_LINE = /^(blocked|failed) (.*\S.*)$/;
+const PARKED_LINE = /^parked ([a-z0-9-]{3,40}) (.*\S.*)$/;
 const DEAD_SESSIONS = ['failed', 'stopped', undefined];
 const BUSY_STATES = ['working', 'stalled', 'check'];
+const ENDED_KINDS = ['done', 'parked']; // reports after which the session has nothing left to do for now
 const CLOSED_STATES = ['ready', 'failed'];
 
 function parseReport(text) {
@@ -25,6 +28,15 @@ function parseReport(text) {
     const doneReport = { kind: 'done', branch, sha };
 
     return doneReport;
+  }
+
+  const parkedMatch = PARKED_LINE.exec(line);
+
+  if (parkedMatch) {
+    const [, slug, reason] = parkedMatch;
+    const parkedReport = { kind: 'parked', slug, text: `waits for ${slug}: ${reason.trim()}` };
+
+    return parkedReport;
   }
 
   const textMatch = TEXT_LINE.exec(line);
@@ -52,7 +64,7 @@ function toTurnState(session, report) {
 function isFinished(session, report) {
   const isRunning = Boolean(session?.pid);
 
-  return isRunning && session.status === 'idle' && report?.kind === 'done';
+  return isRunning && session.status === 'idle' && ENDED_KINDS.includes(report?.kind);
 }
 
 function deriveState({ stored, session, isPromptOpen, report, isCommitGood }) {
@@ -60,6 +72,8 @@ function deriveState({ stored, session, isPromptOpen, report, isCommitGood }) {
   if (isPromptOpen) return 'waiting';
   if (session === 'working') return 'working';
   if (report?.kind === 'done') return isCommitGood ? 'ready' : 'check';
+
+  if (report?.kind === 'parked' && session !== undefined) return 'parked'; // the desk has closed its process, so it lists as stopped
 
   const isSessionDead = DEAD_SESSIONS.includes(session);
 
