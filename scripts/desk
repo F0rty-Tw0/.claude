@@ -11,7 +11,10 @@
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
 //   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
 //   merge for its commits.
-// desk answer <slug> — send the user's text, which comes on stdin, to a session whose turn has ended, and let it go on.
+// desk report <slug> — print `report <id>` and below it the report of the request, unchanged. The id belongs to that text.
+// desk answer <slug> [--report <id>] — send the user's text, which comes on stdin, to a session whose turn has ended, and let
+//   it go on. The id is that of the report that the user saw: with another report there now it refuses, and also without an id
+//   when there is a report.
 //   While other requests take all the room, the text stays on the board and start sends it, unless the report has changed by
 //   then. Without a report it is refused instead. A newer answer replaces a kept one; --drop only removes it. An answer also
 //   fails when the report changes while the desk stops the session.
@@ -30,7 +33,7 @@
 // board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one, and per
 // `answer <slug>` the kept answer that wait has named), waiter
 // (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
-// a wait that closes sessions; status takes no lock), agreement.json (the standing yes, if there is one; workers read it
+// a wait that closes sessions; status and report take no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way).
@@ -63,7 +66,8 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy 
        desk start
        desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy]   (a started one: only the weight)
        desk cancel <slug> [--finished <commit>]   (the 40 characters of the report; refuses while work may be left)
-       desk answer <slug>   (the user's text on stdin)
+       desk report <slug>   (prints the report below its id)
+       desk answer <slug> [--report <id>]   (the user's text on stdin; the id of the report that the user saw, if there is one)
        desk answer <slug> --drop   (removes an answer that is kept until there is room)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
@@ -82,12 +86,13 @@ const EDIT_OPTIONS = {
 };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
-const ANSWER_OPTIONS = { drop: { type: 'boolean' } };
+const ANSWER_OPTIONS = { drop: { type: 'boolean' }, report: { type: 'string', multiple: true } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
 const COMMIT_STATES = ['ready', 'check'];
 const COMMIT = /^[0-9a-f]{40}$/;
+const REPORT_ID = /^[0-9a-f]{12}$/; // the start of the hash of a report
 const MERGE_LINE = /^(Merged|Not merged):/m; // a report without one says that there is nothing to merge
 // The states printed with a text, each with the report kind that text may come from.
 const TEXT_KINDS = new Map([['waiting', 'blocked'], ['failed', 'failed']]);
@@ -1454,11 +1459,14 @@ const toAnswerKey = (slug) => `answer ${slug}`; // in seen.json; no slug has a s
 const toLostWords = (answer) => (answer ? `; the words were: ${answer.text}` : ''); // for the note, so that they are not lost
 const findKept = ({ rows }) => rows.filter(({ stored, answer }) => stored === 'started' && answer);
 
-// Returns undefined without a report: then nothing tells one question of the session from the next.
+const hashText = (text) => createHash('sha256').update(text).digest('hex');
+const toReportId = (hash) => hash.slice(0, 12);
+
+// Returns nothing without a report, or for an empty one: then nothing tells one question of the session from the next.
 function hashReport(slug, board) {
   const text = readText(toReportPaths(slug, board).reportPath);
 
-  return text && createHash('sha256').update(text).digest('hex');
+  return text && hashText(text);
 }
 
 const hasOtherReport = (slug, { reportHash }, board) => hashReport(slug, board) !== reportHash;
@@ -1578,7 +1586,18 @@ function dropAnswer(board, slug) {
   dropKept(row, row.note, board);
 }
 
-function answerRow(board, slug, text) {
+// An answer such as `2` means something only next to the question that the user saw, and the desk cannot know which one that
+// was. So the caller names the report, and `reportId` is undefined when the user saw none.
+function refuseReport(slug, reportHash, reportId) {
+  const currentId = reportHash ? toReportId(reportHash) : undefined;
+
+  if (currentId === reportId) return;
+  if (reportId) throw new Error(`${slug}: answer not delivered: ${OTHER_REPORT}`);
+
+  throw new Error(`${slug} has a report that the answer does not name: run desk report ${slug}, and send the answer with its --report <id> only when the user saw that report`);
+}
+
+function answerRow(board, { slug, text, reportId }) {
   const row = findStarted(slug, board);
 
   // Before any check that can refuse the new words, or the old ones could still go out after them.
@@ -1593,6 +1612,7 @@ function answerRow(board, slug, text) {
   const session = sessions.get(row.sessionId8);
 
   refuseSession(slug, session, readReport(slug, board));
+  refuseReport(slug, reportHash, reportId);
 
   const limit = findAnswerLimit(row, sessions, board);
 
@@ -1652,16 +1672,40 @@ function sendKept(board) {
   }
 }
 
-function answer(args) {
-  const { positionals, values } = parseCommand(args, ANSWER_OPTIONS);
+// One read gives both the text and its id, so that they always fit each other.
+function report(args) {
+  const { positionals } = parseCommand(args, {});
   const [slug, ...rest] = positionals;
   const isUsable = slug !== undefined && rest.length === 0;
 
+  if (!isUsable) throw new UsageError('report needs one slug');
+
+  const board = openBoard(findRoot());
+
+  refuseUnknown([slug], board);
+
+  const text = readText(toReportPaths(slug, board).reportPath);
+
+  if (!text) throw new Error(`${slug} has no report`);
+
+  process.stdout.write(`report ${toReportId(hashText(text))}\n${text}`);
+}
+
+function answer(args) {
+  const { positionals, values } = parseCommand(args, ANSWER_OPTIONS);
+  const { drop: isDrop = false, report: reportIds = [] } = values;
+  const [slug, ...rest] = positionals;
+  const [reportId] = reportIds;
+  const isUsable = slug !== undefined && rest.length === 0;
+  const isReportUsable = reportIds.length < 2 && reportIds.every((id) => REPORT_ID.test(id));
+
   if (!isUsable) throw new UsageError('answer needs one slug');
+  if (!isReportUsable) throw new UsageError('answer takes one --report, with the 12 characters that desk report prints');
+  if (isDrop && reportId) throw new UsageError('answer --drop takes no --report');
 
   const root = findRoot();
 
-  if (values.drop) {
+  if (isDrop) {
     withBoard(root, (board) => dropAnswer(board, slug));
 
     return;
@@ -1672,7 +1716,7 @@ function answer(args) {
 
   if (isEmpty) throw new Error('empty answer: the text comes on stdin');
 
-  withBoard(root, (board) => answerRow(board, slug, text));
+  withBoard(root, (board) => answerRow(board, { slug, text, reportId }));
 }
 
 // The workers of these requests got the user's words, or none, in their launch prompt: they don't have newly saved ones,
@@ -1948,8 +1992,8 @@ async function wait(args) {
 }
 
 const COMMANDS = new Map([
-  ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['answer', answer],
-  ['agree', agree], ['decide', decide], ['wait', wait],
+  ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['report', report],
+  ['answer', answer], ['agree', agree], ['decide', decide], ['wait', wait],
 ]);
 
 async function main([name, ...args]) {
