@@ -24,19 +24,37 @@ describe('what agents start with', () => {
 
   // Not files of this repo; a name in neither place is a typo.
   const BUILTIN = ['claude-api', 'claude-approvals', 'dataviz', 'eval-builder', 'fewer-permission-prompts', 'keybindings-help', 'loop', 'schedule', 'update-config'];
-  for (const [name, value] of Object.entries(settings.skillOverrides).filter(([key]) => !key.startsWith('anthropic-skills:'))) {
+  // Skills of the claude.ai account, seen in the skill list on 2026-12-28.
+  const ACCOUNT = ['android-widget-builder', 'built-in-browser', 'chrome-browser', 'computer-use', 'deep-research', 'docs', 'docx', 'google-workspace', 'import-memory', 'iphone-widget-builder', 'morning', 'pdf', 'pptx', 'skill-creator', 'xlsx'].map((name) => `anthropic-skills:${name}`);
+  const overrides = Object.entries(settings.skillOverrides);
+
+  it('WHEN a skill is trimmed THEN its value is one Claude Code knows', () => {
+    assert.deepEqual(overrides.filter(([, value]) => !['name-only', 'user-invocable-only', 'off'].includes(value)), []);
+  });
+
+  it('WHEN an account skill is trimmed THEN it is a known one', () => {
+    assert.deepEqual(overrides.map(([name]) => name).filter((name) => name.startsWith('anthropic-skills:') && !ACCOUNT.includes(name)), []);
+  });
+
+  for (const [name, value] of overrides.filter(([key]) => !key.startsWith('anthropic-skills:'))) {
     it(`WHEN ${name} is trimmed in the skill list THEN it exists, and a skill can still load by name`, () => {
       const isSkill = BUILTIN.includes(name) || existsSync(join(REPO, 'skills', name, 'SKILL.md'));
       assert.ok(isSkill || existsSync(join(REPO, 'commands', `${name}.md`)), 'no such skill or command');
-      if (isSkill) assert.equal(value, 'name-only', 'flow, plan and agents could not load it');
+      assert.equal(value, isSkill ? 'name-only' : 'user-invocable-only', 'a skill must stay loadable for flow, plan and agents');
     });
   }
 
-  it('WHEN a skill loses its description THEN AGENTS.md says what to load it for', () => {
-    const line = read('AGENTS.md').split('\n').find((text) => text.startsWith('- Skills listed without a description still load by name.'));
-    for (const name of ['playwright-best-practices', 'deflaky', 'angular-developer', 'modern-web-guidance', 'frontend-design', 'pnpm-best-practices', 'dataviz', 'claude-api']) {
-      assert.ok(line.includes(`\`${name}\``), name);
-      assert.equal(settings.skillOverrides[name], 'name-only', name);
-    }
-  });
+  const BY_NAME = {
+    'AGENTS.md': ['- Skills listed without a description still load by name.', ['playwright-best-practices', 'deflaky', 'angular-developer', 'modern-web-guidance', 'frontend-design', 'pnpm-best-practices', 'dataviz', 'claude-api', 'claude-approvals']],
+    'MAIN-CHAT.md': ['More than the list in AGENTS.md "Code":', ['ralph', 'update-config', 'loop', 'schedule', 'triage', 'prompt-engineer', 'value-realization']],
+  };
+  for (const [file, [start, names]] of Object.entries(BY_NAME)) {
+    it(`WHEN a skill loses its description THEN ${file} says what to load it for`, () => {
+      const line = read(file).split('\n').find((text) => text.startsWith(start));
+      for (const name of names) {
+        assert.ok(line.includes(`\`${name}\``), name);
+        assert.equal(settings.skillOverrides[name], 'name-only', name);
+      }
+    });
+  }
 });

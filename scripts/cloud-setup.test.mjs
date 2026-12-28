@@ -67,7 +67,7 @@ describe('cloud-setup', () => {
   it('WHEN run THEN it exits 0', () => assert.equal(result.status, 0, result.stderr));
 
   it('WHEN run THEN memory files, agents and skills land in ~/.claude and harness files stay', () => {
-    for (const file of ['CLAUDE.md', 'AGENTS.md', 'agents/executor.md', 'skills/grug/SKILL.md', 'hooks/nul-guard.js']) {
+    for (const file of ['CLAUDE.md', 'AGENTS.md', 'MAIN-CHAT.md', 'agents/executor.md', 'skills/grug/SKILL.md', 'hooks/nul-guard.js']) {
       assert.ok(existsSync(join(dst, file)), file);
     }
     assert.ok(!existsSync(join(dst, '.git')));
@@ -88,6 +88,13 @@ describe('cloud-setup', () => {
     assert.ok(!commands.some((command) => /^rtk |cpu-guard/.test(command)), commands.join('\n'));
     assert.ok(commands.some((command) => command.includes('nul-guard.js')));
     assert.ok(commands.some((command) => command.includes('commit-attribution-guard.js')));
+  });
+
+  it('WHEN merged THEN the main chat rules hook and the trimmed skill list land', () => {
+    const ours = JSON.parse(readFileSync(join(REPO, 'settings.json'), 'utf8'));
+    assert.ok(ours.hooks.SessionStart.length > 0);
+    assert.deepEqual(settings.hooks.SessionStart, ours.hooks.SessionStart);
+    assert.deepEqual(settings.skillOverrides, ours.skillOverrides);
   });
 
   it('WHEN merged THEN the leftover-process hook runs after an Agent call and on each prompt', () => {

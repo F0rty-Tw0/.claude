@@ -19,25 +19,31 @@ function contextOf(script, part, env = {}) {
   const { stdout, status } = spawnSync(process.execPath, [script, String(part)], { encoding: 'utf8', env: { ...process.env, ...env } });
   assert.equal(status, 0);
 
-  return stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext : '';
+  if (!stdout) return '';
+  const { hookEventName, additionalContext } = JSON.parse(stdout).hookSpecificOutput;
+  assert.equal(hookEventName, 'SessionStart', 'Claude Code drops context under another event name');
+
+  return additionalContext;
 }
 
-function partsWired(config, script) {
-  return config.hooks.SessionStart
+function partsWired(config, script, folder) {
+  const wired = config.hooks.SessionStart
     .flatMap((entry) => entry.hooks.map((hook) => hook.command))
-    .filter((command) => command.includes(`/hooks/${script}`))
-    .map((command) => Number(command.match(/ (\d+)$/)[1]));
+    .filter((command) => command.includes(script));
+  assert.deepEqual(wired, wired.map((_, index) => `node "${folder}/hooks/${script}" ${index}`), 'the exact commands');
+
+  return wired.map((_, index) => index);
 }
 
 describe('main chat rules', () => {
   it('WHEN a session starts THEN the wired parts together print all of MAIN-CHAT.md', () => {
-    const wired = partsWired(settings, 'main-chat.js');
+    const wired = partsWired(settings, 'main-chat.js', '$HOME/.claude');
     assert.deepEqual(wired, splitParts(rules).map((_, index) => index), 'one command per part in settings.json');
     assert.equal(wired.map((part) => contextOf(join(REPO, 'hooks/main-chat.js'), part)).join(''), rules);
   });
 
   it('WHEN the plugin form runs in a cloud session THEN its wired parts carry the main chat rules too', () => {
-    const wired = partsWired(JSON.parse(read('hooks/hooks.json')), 'cloud-context.js');
+    const wired = partsWired(JSON.parse(read('hooks/hooks.json')), 'cloud-context.js', '${CLAUDE_PLUGIN_ROOT}');
     const script = join(REPO, 'hooks/cloud-context.js');
     assert.ok(cloudParts().length <= wired.length, `${cloudParts().length} parts, ${wired.length} wired in hooks.json`);
     const printed = wired.map((part) => contextOf(script, part, { CLAUDE_CODE_REMOTE: 'true' })).join('');

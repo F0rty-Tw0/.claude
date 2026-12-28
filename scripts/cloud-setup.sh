@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cloud session setup: mirrors this repo into ~/.claude so cloud sessions get what local ones do
-# (CLAUDE.md, AGENTS.md, agents, skills, commands, hooks, scripts, settings).
+# (CLAUDE.md, AGENTS.md, MAIN-CHAT.md, agents, skills, commands, hooks, scripts, settings).
 #
 # Environment setup script (claude.ai → environment → setup script):
 #   /opt/node22/bin/claude plugin marketplace add F0rty-Tw0/.claude; git -C ~/.claude/plugins/marketplaces/f42 pull -q --ff-only; bash ~/.claude/plugins/marketplaces/f42/scripts/cloud-setup.sh || /opt/node22/bin/claude plugin install f42@f42; true
