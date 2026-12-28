@@ -161,11 +161,12 @@ function gateText(task, head) {
 // The first step may have made several commits and returns only its last one, so the list starts where the task's branch did.
 // Every round reads the whole task: second rounds that read only the fix found 4 real faults where full ones found 7 (28 Dec 2026, 4 pairs).
 // --full-history: with a path, git log else leaves out the side of a merge that did not win.
+// Both paths of a moved file: with the new one alone git shows a new file and hides the lines deleted in the move.
 function commitLines(task, head) {
   const others = ['HEAD', ...(task.needs ?? []).map((need) => branches.get(need))];
   const range = `${head.commit} --not ${others.join(' ')}`;
 
-  return `\`git log --cc --name-only --reverse --format='%h %s' ${range}\` lists every commit of this task with its files (the range below can leave earlier ones out). Then read one file at a time: \`git log -p --cc --full-history --reverse ${range} -- <file>\`.`;
+  return `\`git log --cc --name-status -M --reverse --format='%h %s' ${range}\` lists every commit of this task with its files (the range below can leave earlier ones out). Then read one file at a time: \`git log -p --cc -M --full-history --reverse ${range} -- ':/<file>'\`. A row with an R is a moved file: give both paths, \`':/<old>' ':/<new>'\`, else the lines deleted in the move stay hidden.`;
 }
 
 function reviewText(task, impl, head, gated) {

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 
@@ -244,12 +246,40 @@ describe('FEATURE: lane.js', () => {
     const tasks = [t('A'), t('B', ['A'])];
     const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
     const lists = (label) => [...roleText(calls, label).matchAll(/`(git log [^`]*)`/g)].map((m) => m[1]);
-    const both = (range) => [`git log --cc --name-only --reverse --format='%h %s' ${range}`, `git log -p --cc --full-history --reverse ${range} -- <file>`];
+    const both = (range) => [`git log --cc --name-status -M --reverse --format='%h %s' ${range}`, `git log -p --cc -M --full-history --reverse ${range} -- ':/<file>'`];
 
     assert.deepEqual(lists('review:A'), both('c-A --not HEAD'));
     assert.deepEqual(lists('review:A#1'), both('c2-A --not HEAD'));
     assert.deepEqual(lists('review:B'), both('c-B --not HEAD b-A-fix1'));
     for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
+  });
+
+  it('11. WHEN a task moves a file and drops a line in it THEN the commands of the review show that line, also from a subfolder', async (test) => {
+    const repo = mkdtempSync(join(tmpdir(), 'lane-review-'));
+    test.after(() => rmSync(repo, { recursive: true, force: true }));
+    const git = (args, cwd = repo) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd, encoding: 'utf8' });
+    const rows = Array.from({ length: 40 }, (_, i) => `row ${i}`);
+    mkdirSync(join(repo, 'src'));
+    git(['init', '-q']);
+    writeFileSync(join(repo, 'src/old.txt'), rows.join('\n'));
+    git(['add', '.']);
+    git(['commit', '-qm', 'base']);
+    const start = git(['branch', '--show-current']).trim();
+    git(['checkout', '-qb', 'task']);
+    renameSync(join(repo, 'src/old.txt'), join(repo, 'src/new.txt'));
+    writeFileSync(join(repo, 'src/new.txt'), rows.filter((row) => row !== 'row 20').join('\n'));
+    git(['add', '-A']);
+    git(['commit', '-qm', 'move']);
+    const commit = git(['rev-parse', 'HEAD']).trim();
+    git(['checkout', '-q', start]);
+
+    const { calls } = await runLane(base({ maxParallel: 3 }), { 'impl:A': { ...defaults('impl:A'), commit } });
+    const review = roleText(calls, 'review:A');
+    const [list, read] = [...review.matchAll(/`git (log [^`]*)`/g)].map((m) => m[1].replace("--format='%h %s'", '--format=%h').split(' '));
+    const [, from, to] = /^R\d+\t(.*)\t(.*)$/m.exec(git(list));
+    const both = /`(':\/<old>' ':\/<new>')`/.exec(review)[1].replaceAll("'", '').replace('<old>', from).replace('<new>', to).split(' ');
+
+    assert.match(git([...read.slice(0, -1), ...both], join(repo, 'src')), /^-row 20$/m);
   });
 
   it('11. WHEN maxParallel is 1 THEN a commit with its subject behind the hash still ends in done', async () => {
