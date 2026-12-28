@@ -9,11 +9,12 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
 
 - **API reference:** skill:workflow-authoring.
 - **Rules:** read `~/.claude/workflows/RULES.md` and pass its text as `args.rules`. Ad-hoc scripts prefix it to every agent prompt too, followed by `Expected: <N> min`.
-- **Plan execution:** only when the user authorized commits for this run (lane agents commit; lane.js refuses `commit` other than `true`): `Workflow({scriptPath: <absolute path of ~/.claude/workflows/lane.js>, args})`.
-  - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`.
+- **Plan execution:** only when the user authorized commits for this run (lane agents commit; lane.js refuses `commit` other than `true`): `Workflow({name: 'lane', args})`. A `scriptPath` is refused unless the Workflow tool returned it or it lies in the working directory or an added one.
+  - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`. `maxParallel` 1 works in this session's own checkout; 2 or more gives each task its own worktree.
   - Returns `{done: [{id, branch, commit, tree}], failed: [{id, stage, reason, log}], stopped: [id], skipped: [{id, because}]}`.
   - Parse the plan's tasks and `Needs:` lines into `args.tasks`.
   - `gate.cmd` is `~/.claude/scripts/gate task` when the repo has `.claude/gate.json`, else `gate: null`. `gate: null` also when the session is tied to a worktree and `maxParallel` is above 1; run the gate after the merges.
+  - After merging lanes into your own branch yourself (merge-batch runs its own gate), before any reviewer of the merged tree or the next lane starts, run one build of the merged tree (`~/.claude/scripts/cpu-lock gate <the repo's typecheck>`; Rust: `cargo check --workspace --all-targets`) and the repo's guard tests (tests that scan all code). Red: repair it in the main session first.
   - After the run, queue `done[].branch` (last `branch@commit` per branch, needs order) to `merge-batch`. A desk request merges them into its own branch instead.
 - **Watchdog:** right after launch, start `~/.claude/scripts/wf-overrun <dir> --watch 60` with `run_in_background`.
   - `<dir>` comes from the Workflow result, else `ls -d ~/.claude/projects/*/*/subagents/workflows/wf_<runId-prefix>*`.
