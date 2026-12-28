@@ -35,6 +35,7 @@ Save each plan as a folder unless the user names another location:
 - Right-size tasks: fold setup, config, and docs into the task whose deliverable needs them; split only where a reviewer could reject one task and approve its neighbour.
 - Split a task whose parts need different models (a mechanical rename plus a design call), so each part runs on its own model. Merge tasks that read the same context, so it is read once.
 - Size by the new logic to write, not by files touched: threading a parameter or rename through 30 files is a small task.
+- Split a task whose new logic needs more than about 8 files or two crates or packages to be read: that is what separates the $2 tasks from the $7 tasks (21–28 Dec 2026). This wins over merging tasks that read the same context.
 
 ## Model and effort
 

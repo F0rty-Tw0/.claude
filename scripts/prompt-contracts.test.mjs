@@ -330,3 +330,21 @@ describe('html-output republish', () => {
     for (const s of ['live version', 'skip the publish', 'get_artifact', 'as the base']) assert.ok(line.includes(s), s);
   });
 });
+
+describe('Read less before working', () => {
+  const flat = (rel) => read(rel).replace(/\s+/g, ' ');
+  it('executor reads the functions it changes, starts by about 100k tokens and keeps notes for after a compaction', () => {
+    const t = flat('agents/executor.md');
+    for (const s of ['then only the functions you will change', 'Keep the output of one Bash call under about 10,000 characters', 'about 100k tokens of context', 'read more when an edit needs it',
+      'before your first edit, write `notes.md` in your scratch folder', 'read this file first, not the source']) assert.ok(t.includes(s), s);
+    assert.ok(!t.includes('Read the files you will change first'), 'the old rule without an end');
+  });
+  it('code-reviewer reads file by file, and the limit never drops a changed line', () => {
+    const t = read('agents/code-reviewer.md').split('\n').find((l) => l.startsWith('**Reading.**'));
+    for (const s of ['one file at a time', 'at most 80 lines around each hit', 'over 8,000 characters', 'read every changed line', 'A row with an R is a moved file: give both paths']) assert.ok(t.includes(s), s);
+  });
+  it('script authors put the task into the brief, and planners split a task that needs much reading', () => {
+    assert.ok(read('workflows/RULES.md').includes('a brief holds the text of its one task and the plan-wide rules it needs, not the path of the whole plan'));
+    assert.ok(read('skills/plan/references/task-format.md').includes('needs more than about 8 files or two crates or packages to be read'));
+  });
+});
