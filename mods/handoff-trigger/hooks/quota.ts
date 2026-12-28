@@ -2,12 +2,13 @@ import type { EngineInterface, On, SessionRateLimit } from 'claude-code'
 
 import { grantsPointer, isGranted } from './boundary'
 import { activity } from './idle'
-import { DRAIN_AT, drainKinds, drainText, isResumable, resetText, resumeText } from './limit'
+import { DRAIN_AT, drainKinds, drainText, isResumable, resetText, resumeText, spendingUntil, spendText } from './limit'
 
 // After the reset, so the window has refilled when the resume lands.
 const RESUME_DELAY_MS = 2 * 60_000
 const SCRIPT = '/.claude/scripts/claude-resume'
 const OFF_FILE = '~/.claude/state/auto-resume.off'
+const POLICY_FILE = '~/.claude/state/quota-policy'
 
 // The session's state at the limit: a later turn or person prompt means the
 // engine's own continue or the person got there first.
@@ -22,21 +23,24 @@ type Limited = {
 // One per Claude Code process, reset when the mod loads.
 // The resetsAt each drained kind was warned for.
 let warned = new Map<string, string | undefined>()
-// The drain text waiting for the next main tool result.
-let queued: string | undefined
+// The text waiting for the next main tool result: a drain, or the one that takes it back.
+let queued: { readonly text: string; readonly isDrain: boolean } | undefined
+// Whether the last text that went out was a drain. A second window can queue its own while the first one is told.
+let isDrainTold = false
 // The reset (epoch s) the resume is armed for: one resume per distinct reset.
 let armedReset: number | undefined
 let limited: Limited | undefined
 let cancelTimer: (() => void) | undefined
 
-// Usage windows: at DRAIN_AT the main session is told to drain (start no new
-// fan-out); at the limit, a rate limit with a reset time is resumed in process
+// Usage windows: at DRAIN_AT, later when the reset is near, the main session is told
+// to drain (start no new fan-out), unless the quota-policy file says to spend; at the limit, a rate limit with a reset time is resumed in process
 // after the reset, and under a standing grant also by a durable systemd timer
 // (claude-resume) that outlives this process. The timer resumes without the
 // session's --settings, so scripts/desk sets DURABLE_RESUME=off for its workers.
 export function quota(on: On): void {
   warned = new Map()
   queued = undefined
+  isDrainTold = false
   armedReset = undefined
   limited = undefined
   cancelTimer = undefined
@@ -44,14 +48,21 @@ export function quota(on: On): void {
   on('session.measure', async ($, e, next) => {
     forgetRefilled(e.rateLimits)
     const now = await $.clock.now()
-    for (const window of drainKinds(e.rateLimits)) {
-      const isWarned = warned.has(window.kind)
-      if (isWarned) continue
+    const draining = drainKinds(e.rateLimits, now)
+    const isConcerned = draining.length > 0 || warned.size > 0
+    const spendUntil = isConcerned ? spendingUntil(await readPolicy($), now) : undefined
+    if (spendUntil !== undefined) {
+      takeDrainBack(spendUntil, now)
+      return next(e)
+    }
 
+    const unwarned = draining.filter((window) => !warned.has(window.kind))
+
+    for (const window of unwarned) {
       warned.set(window.kind, window.resetsAt)
       const text = drainText(window.kind, window.percentUsed, window.resetsAt, now)
       $.ui.toast(text)
-      queued = text
+      queued = { text, isDrain: true }
     }
 
     return next(e)
@@ -59,12 +70,13 @@ export function quota(on: On): void {
 
   on('classic.PostToolUse', async ($, e, next) => {
     const result = await next(e)
-    const text = queued
-    const isMainWithText = e.agent_id === undefined && text !== undefined
+    const waiting = queued
+    const isMainWithText = e.agent_id === undefined && waiting !== undefined
     if (!isMainWithText) return result
 
     queued = undefined
-    const additionalContext = [...(result.additionalContext ?? []), text]
+    isDrainTold = waiting.isDrain
+    const additionalContext = [...(result.additionalContext ?? []), waiting.text]
     const withDrain = { ...result, additionalContext }
 
     return withDrain
@@ -82,6 +94,23 @@ export function quota(on: On): void {
 
     return next(e)
   })
+}
+
+// The user wants the quota used up, so a drain text that has gone out or still waits no longer holds. No kind stays marked as
+// warned: the drain comes again once the policy has ended.
+function takeDrainBack(untilMs: number, nowMs: number): void {
+  if (warned.size > 0) queued = isDrainTold ? { text: spendText(untilMs, nowMs), isDrain: false } : undefined
+
+  warned.clear()
+}
+
+// A file that is missing or cannot be read is no policy.
+async function readPolicy($: EngineInterface): Promise<string | undefined> {
+  try {
+    return await $.fs.read(await expandHome($, POLICY_FILE))
+  } catch {
+    return undefined
+  }
 }
 
 // A window back under DRAIN_AT, or one with a new reset, may warn again.
