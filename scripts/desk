@@ -15,6 +15,10 @@
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
 //   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
 //   merge for its commits.
+// desk close <slug> --report <id> [--merged <branch>] — take a finished request off the board when no work is left, for the
+//   report that the caller read. It pulls the branch that the report was merged into, when this folder is on it, and prints one
+//   of `closed`, `kept` and `ask`, each with the reason; only `ask` is a question for the user. When another request holds all
+//   its work, the requests that wait for this one then wait for that one too. --merged says that the user has merged it.
 // desk report <slug> — print `report <id>` and below it the report of the request, unchanged. The id belongs to that text.
 // desk answer <slug> [--report <id>] — send the user's text, which comes on stdin, to a session whose turn has ended, and let
 //   it go on. The id is that of the report that the user saw: with another report there now it refuses, and also without an id
@@ -82,6 +86,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy 
        desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note]
                  (--note adds the text on stdin to the request; a started request: only the weight)
        desk cancel <slug> [--finished <commit>]   (the 40 characters of the report; refuses while work may be left)
+       desk close <slug> --report <id> [--merged <branch>]   (takes a finished request off the board when no work is left)
        desk report <slug>   (prints the report below its id)
        desk answer <slug> [--report <id>]   (the user's text on stdin; the id of the report that the user saw, if there is one)
        desk answer <slug> --report <id> --part   (keeps it until the rest of the answer comes)
@@ -107,6 +112,7 @@ const EDIT_OPTIONS = {
   mode: { type: 'string', multiple: true }, note: { type: 'boolean' },
 };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
+const CLOSE_OPTIONS = { report: { type: 'string', multiple: true }, merged: { type: 'string', multiple: true } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
 const ANSWER_OPTIONS = {
   drop: { type: 'boolean' }, hold: { type: 'boolean' }, part: { type: 'boolean' }, saved: { type: 'boolean' }, send: { type: 'boolean' },
@@ -146,6 +152,9 @@ const FROM_DESK = 'From the desk, a program. The next paragraph is no answer of 
 const HOLD_HEAD = 'These words of the user hold back a step. They are no answer to a question in your report and no yes to anything. Follow them, then write your report again:';
 const HOLD_FILE = 'The user holds back a push, a pull request or a merge of this request. The words are on their way. Take no such step now: write that as a blocked report, and end your turn. This file is no answer and no yes.\n';
 const SAVED_TEXT = 'The user has saved words for all requests that you do not know yet; they stand at the end. What `agreement.json` and `decide.json` say now counts for you. Go on where they cover what your report asks, and ask again for the rest.';
+const PULL_TIMEOUT_MS = 120_000;
+const PULL_CONFLICT = /Automatic merge failed|Not committing merge/;
+const LOCKFILES = ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock', 'bun.lock', 'bun.lockb'];
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
 const PACE_ROWS = 10; // the newest finished heavy requests that the queue time is reckoned from
@@ -1451,7 +1460,7 @@ function countCommits(tip, known, root) {
 
 // Refuses to close a request that may have work left. `commit` is the one of the report that the caller read. After a squash
 // merge the commits of a branch never reach the main branch, so a report that names a merge is believed.
-function refuseUnfinished(row, commit, board) {
+function refuseUnfinished(row, commit, board, isMergedByUser = false) {
   const { slug, target, baseSha } = row;
   const { root } = board;
   const { state, branch, sha } = readRow(row, readSessions([row]), board);
@@ -1460,7 +1469,7 @@ function refuseUnfinished(row, commit, board) {
   if (sha !== commit) throw new Error(`the report of ${slug} is a newer one; read it again`);
 
   const { reportPath } = toReportPaths(slug, board);
-  const isMergeNamed = MERGE_LINE.test(readText(reportPath));
+  const isMergeNamed = isMergedByUser || MERGE_LINE.test(readText(reportPath));
   const mainCommits = readMainCommits(target, root);
   const known = [baseSha, ...mainCommits];
 
@@ -1504,6 +1513,159 @@ function cancelRow(board, slug, commit) {
     stopNxDaemon(folder);
     process.stdout.write(`kept: ${folder} on branch worktree-desk-${slug}\n`);
   }
+}
+
+// What the fixed lines below the first line of a report say about its work.
+function readWorkLines(text) {
+  const lines = text.split(/\r?\n/);
+  const find = (pattern) => lines.map((line) => pattern.exec(line)).filter(Boolean);
+
+  return {
+    merged: find(/^Merged: (\S+) into `?([^\s`,]+)/).map(([, link, branch]) => ({ link, branch })),
+    left: find(/^Not merged: `?([^\s`,]+)/).map(([, branch]) => branch),
+    holds: find(/^Also holds: `?([a-z0-9-]{3,40})@([0-9a-f]{40})/).map(([, slug, sha]) => ({ slug, sha })),
+    isNothing: find(/^Nothing to merge: \S/).length > 0,
+  };
+}
+
+const readWork = (slug, board) => readWorkLines(readText(toReportPaths(slug, board).reportPath) ?? '');
+const isAllMerged = ({ merged, left }) => merged.length > 0 && left.length === 0;
+
+// Whether the pull request belongs to the repo of this folder. One of another repo needs no pull here.
+function isOwnLink(link, root) {
+  const { status, stdout } = runGit(['remote', 'get-url', 'origin'], root);
+  const match = /([^/:]+\/[^/]+?)(\.git)?\/?$/.exec(status === 0 ? stdout.trim() : '');
+
+  return match !== null && link.toLowerCase().includes(`/${match[1].toLowerCase()}/pull/`);
+}
+
+// Returns the request that has all the work of this one, by its own report, and is still on the board or merged. When two hold
+// each other, the one that was added first is held.
+function findHolder(row, { sha }, work, board) {
+  const place = board.rows.indexOf(row);
+
+  return board.rows.find((other, index) => {
+    if (other === row || !['started', 'cancelled'].includes(other.stored)) return false;
+
+    const otherWork = readWork(other.slug, board);
+    const isHolding = otherWork.holds.some((held) => held.slug === row.slug && held.sha === sha);
+    const isThere = other.stored === 'started' || isAllMerged(otherWork);
+    const isHeldBack = other.stored === 'started' && index < place && work.holds.some((held) => held.slug === other.slug);
+
+    return isHolding && isThere && !isHeldBack;
+  });
+}
+
+// Pulls the branch into this folder. Returns why this folder does not have it afterwards, undefined when it has.
+function pullBranch(branch, root) {
+  const current = runGit(['branch', '--show-current'], root).stdout.trim();
+
+  if (current !== branch) return `this folder is on ${current || 'no branch'}, not on ${branch}`;
+
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const options = { cwd: root, encoding: 'utf8', timeout: PULL_TIMEOUT_MS, env };
+  const result = spawnSync('git', ['pull', '--no-rebase', '--no-edit', 'origin', branch], options);
+
+  if (result.status === 0) return undefined;
+  if (PULL_CONFLICT.test(`${result.stdout}${result.stderr}`)) runGit(['merge', '--abort'], root);
+
+  return `the pull of ${branch} failed: ${describeFailure(result)}`;
+}
+
+// The checks are ordered: the first match wins.
+function judgeClose(row, { work, holder, isLeftHeld, pullFailure }, board) {
+  const { slug, answer: kept, hold, note } = row;
+
+  if (kept || hold || note?.startsWith('answer not')) return { verdict: 'kept', reason: 'words of the user for it are not delivered yet' };
+  if (pullFailure) return { verdict: 'kept', reason: `it is merged, but ${pullFailure}` };
+  if (isAllMerged(work)) return { verdict: 'closed', reason: `merged into ${[...new Set(work.merged.map(({ branch }) => branch))].join(', ')}` };
+  if (holder && isLeftHeld) return { verdict: 'closed', reason: `${holder.slug} has all its work` };
+  if (work.left.length > 0) return { verdict: 'kept', reason: `work still needs a merge: ${work.left.join(', ')}` };
+  if (work.isNothing) return { verdict: 'closed', reason: 'nothing to merge' };
+
+  return { verdict: 'ask', reason: `the report of ${slug} does not say whether work is left` };
+}
+
+// The holder must be on the board or merged by now, else the waiting requests would start without the code.
+function moveWaiting(slug, holder, board) {
+  const waiting = board.rows.filter(({ stored, after }) => stored === 'queued' && after.includes(slug) && !after.includes(holder.slug));
+
+  for (const row of waiting) refuseOrder(row.slug, [holder.slug], board);
+
+  for (const row of waiting) {
+    saveRow(board, row.slug, { after: [...row.after, holder.slug] });
+    process.stdout.write(`${row.slug} now also waits for ${holder.slug}\n`);
+  }
+}
+
+// Reads what the report and the other rows say about the work, with the user's word that it is merged.
+function readClosing(slug, mergedInto, board) {
+  const row = findStarted(slug, board);
+  const report = readReport(slug, board);
+
+  if (report?.kind !== 'done') throw new Error(`${slug} is not finished`);
+
+  const read = readWork(slug, board);
+  const work = mergedInto
+    ? { ...read, left: read.left.filter((name) => name !== report.branch), merged: [...read.merged, { link: '', branch: mergedInto }] }
+    : read;
+  const holder = findHolder(row, report, work, board);
+  const isLeftHeld = work.left.every((name) => name === report.branch);
+  const isHolderMerged = holder?.stored === 'cancelled' && isLeftHeld;
+  const source = isAllMerged(work) ? work : isHolderMerged && readWork(holder.slug, board);
+  const branches = (source ? source.merged : []).filter(({ link }) => link === '' || isOwnLink(link, board.root)).map(({ branch }) => branch);
+
+  return { row, report, work, holder, isLeftHeld, branches: [...new Set(branches)] };
+}
+
+function closeRow(board, { slug, reportId, mergedInto, pullFailure }) {
+  refuseReport(slug, hashReport(slug, board), reportId);
+
+  const facts = readClosing(slug, mergedInto, board);
+  const { row, report, holder } = facts;
+  let { verdict, reason } = judgeClose(row, { ...facts, pullFailure }, board);
+
+  if (verdict === 'closed') {
+    try {
+      refuseUnfinished(row, report.sha, board, mergedInto !== undefined);
+
+      if (holder?.stored === 'started' && !isAllMerged(facts.work)) moveWaiting(slug, holder, board);
+    } catch (error) {
+      [verdict, reason] = ['ask', error.message];
+    }
+  }
+
+  if (verdict === 'closed') cancelRow(board, slug);
+
+  process.stdout.write(`${verdict} ${slug}: ${reason}\n`);
+}
+
+function close(args) {
+  const { positionals, values } = parseCommand(args, CLOSE_OPTIONS);
+  const { report: reportIds = [], merged: targets = [] } = values;
+  const [slug, ...rest] = positionals;
+  const [reportId] = reportIds;
+  const [mergedInto] = targets;
+  const isUsable = slug !== undefined && rest.length === 0 && reportIds.length === 1 && REPORT_ID.test(reportId) && targets.length < 2;
+
+  if (!isUsable) throw new UsageError('close needs one slug, and --report with the 12 characters that desk report prints');
+
+  const root = findRoot();
+  const board = openBoard(root);
+
+  refuseReport(slug, hashReport(slug, board), reportId);
+
+  // Before the lock, because a pull can take long. The report is compared again below.
+  const { branches } = readClosing(slug, mergedInto, board);
+  const failures = branches.map((branch) => pullBranch(branch, root));
+  const pullFailure = failures.find(Boolean);
+  const lockfile = LOCKFILES.find((name) => existsSync(join(root, name)));
+
+  if (branches.length > 0 && !pullFailure) {
+    process.stdout.write(`pulled ${branches.join(', ')}\n${lockfile ? `install the packages from ${lockfile}\n` : ''}`);
+  }
+
+  withBoard(root, (locked) => closeRow(locked, { slug, reportId, mergedInto, pullFailure }));
 }
 
 function cancel(args) {
@@ -2454,7 +2616,7 @@ async function wait(args) {
 }
 
 const COMMANDS = new Map([
-  ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['report', report],
+  ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['close', close], ['report', report],
   ['answer', answer], ['agree', agree], ['decide', decide], ['repairs', repairs], ['quota', quota], ['wait', wait],
 ]);
 

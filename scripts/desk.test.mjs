@@ -1730,6 +1730,105 @@ process.kill = () => {
     });
   }
 
+  // One finished row on a clone of a remote, with `lines` below its done line. `close` names the report that is there.
+  function closeWorld(lines) {
+    const w = workingWorld('done');
+    const remote = join(w.fake, 'F0', 'shop.git');
+    git(w.fake, 'clone', '-q', '--bare', w.repo, remote);
+    git(w.repo, 'remote', 'add', 'origin', remote);
+    const sha = w.commitOn('worktree-desk-abc');
+    const write = (text) => w.report('abc', `done worktree-desk-abc@${sha}\n${text}\n`);
+    write(lines);
+    const close = (...args) => w.desk(['close', 'abc', '--report', idOf(reportNow(w)), ...args]);
+    const pushToRemote = () => git(w.repo, 'push', '-q', 'origin', `${w.commitOn('merged')}:refs/heads/main`);
+
+    return { ...w, sha, write, close, pushToRemote };
+  }
+
+  it('close pulls the branch of a merged pull request and takes the row off', async () => {
+    const w = closeWorld('Merged: https://github.com/F0/shop/pull/3 into main');
+    writeFileSync(join(w.repo, 'pnpm-lock.yaml'), '');
+    w.pushToRemote();
+
+    const r = await w.close();
+    assert.equal(r.stdout.split('\nkept: ')[0], 'pulled main\ninstall the packages from pnpm-lock.yaml', r.stderr);
+    assert.match(r.stdout, /\nclosed abc: merged into main\n$/);
+    assert.equal(w.board()[0].stored, 'cancelled');
+    assert.equal(w.head(), git(w.repo, 'rev-parse', 'merged'));
+  });
+
+  it('close keeps a merged row when this folder cannot get the merged code', async () => {
+    const w = closeWorld('Merged: https://github.com/F0/shop/pull/3 into nightly');
+    assert.equal((await w.close()).stdout, 'kept abc: it is merged, but this folder is on main, not on nightly\n');
+
+    w.write('Merged: https://github.com/F0/shop/pull/3 into main');
+    rmSync(join(w.fake, 'F0'), { recursive: true });
+    assert.match((await w.close()).stdout, /^kept abc: it is merged, but the pull of main failed: /);
+    assert.equal(w.board()[0].stored, 'started');
+  });
+
+  it('close pulls nothing for a pull request of another repo', async () => {
+    const w = closeWorld('Merged: https://github.com/F0/other/pull/3 into develop');
+    assert.match((await w.close()).stdout, /closed abc: merged into develop\n$/);
+  });
+
+  it('close keeps work that needs a merge, asks when the report says nothing, and believes the user', async () => {
+    const w = closeWorld('Not merged: worktree-desk-abc in shop');
+    assert.equal((await w.close()).stdout, 'kept abc: work still needs a merge: worktree-desk-abc\n');
+
+    w.write('All good.');
+    assert.equal((await w.close()).stdout, 'ask abc: the report of abc does not say whether work is left\n');
+
+    w.write('Nothing to merge: only notes');
+    assert.equal((await w.close()).stdout, 'ask abc: commits of abc that are not merged and that its report does not name: 1\n');
+
+    w.write('Not merged: worktree-desk-abc in shop');
+    assert.match((await w.close('--merged', 'main')).stdout, /^pulled main\n[^]*closed abc: merged into main\n$/);
+  });
+
+  it('close still keeps a row whose other branch needs a merge when the user has merged the first', async () => {
+    const w = closeWorld('Not merged: worktree-desk-abc in shop\nNot merged: extra in ~/.claude');
+    assert.equal((await w.close('--merged', 'main')).stdout, 'kept abc: work still needs a merge: extra\n');
+  });
+
+  it('close moves the waiting requests to the request that has all the work', async () => {
+    const w = closeWorld('Not merged: worktree-desk-abc in shop');
+    writeBoard(w, [...w.board(), startedRow(w, 'big', '00000002'), { slug: 'next', after: ['abc'] }]);
+    w.sessions([...sessionsOf(w), { id: '00000002', state: 'working' }]);
+
+    w.report('big', `done big@${'b'.repeat(40)}\nAlso holds: abc@${'c'.repeat(40)}\n`);
+    assert.match((await w.close()).stdout, /^kept abc: work still needs a merge/); // an older commit of it
+
+    w.report('big', `done big@${'b'.repeat(40)}\nAlso holds: abc@${w.sha}\n`);
+    const r = await w.close();
+    assert.match(r.stdout, /^next now also waits for big\n[^]*closed abc: big has all its work\n$/, r.stderr);
+    assert.deepEqual(w.board().map(({ stored, after }) => [stored, after]), [['cancelled', []], ['started', []], ['queued', ['abc', 'big']]]);
+  });
+
+  it('close takes the first of two requests that hold each other, and not the second', async () => {
+    const w = closeWorld('');
+    const other = w.commitOn('worktree-desk-big');
+    writeBoard(w, [startedRow(w, 'big', '00000002'), ...w.board()]);
+    w.sessions([...sessionsOf(w), { id: '00000002', state: 'done' }]);
+    w.write(`Not merged: worktree-desk-abc in shop\nAlso holds: big@${other}`);
+    w.report('big', `done worktree-desk-big@${other}\nNot merged: worktree-desk-big in shop\nAlso holds: abc@${w.sha}\n`);
+
+    assert.match((await w.close()).stdout, /^kept abc: /);
+    const id = idOf(readFileSync(join(w.dir, 'reports', 'big.md'), 'utf8'));
+    assert.match((await w.desk(['close', 'big', '--report', id])).stdout, /closed big: abc has all its work\n$/);
+  });
+
+  it('close keeps a row with words on their way, and refuses an unread report and an unfinished request', async () => {
+    const w = closeWorld('Nothing to merge: only looked');
+    writeBoard(w, w.board().map((row) => ({ ...row, note: 'answer not delivered: x' })));
+    assert.equal((await w.close()).stdout, 'kept abc: words of the user for it are not delivered yet\n');
+
+    assert.equal((await w.desk(['close', 'abc', '--report', '0'.repeat(12)])).status, 1);
+    assert.equal((await w.desk(['close', 'abc'])).status, 2);
+    w.report('abc', QUESTION);
+    assert.equal((await w.close()).stderr, 'desk: abc is not finished\n');
+  });
+
   it('cancel --finished closes a request that made no commit', async () => {
     const w = workingWorld('done');
     git(w.repo, 'branch', 'work');
