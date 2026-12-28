@@ -9,7 +9,7 @@ description: Integrates a finished branch - confirms tests pass, then offers mer
 
 A green full check of this HEAD from this session, alone or merged with the newest base, counts: go on.
 
-None yet → run the tests the change touches, lint and the guard tests (`~/.claude/scripts/gate task` when the repo has `.claude/gate.json`). The full check then runs once, inside the option chosen in step 4: `~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once), else `pnpm test`, `cargo test`, `pytest`, `go test ./...`.
+None yet → run the tests the change touches, lint and the guard tests (`~/.claude/scripts/gate task` when the repo has `.claude/gate.json`). The full check then runs once, inside the option chosen in step 4, as skill:open-pr Step 0 item 4 defines it: `~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once), else what its CI runs, else the build, lint and all test files.
 
 Failing → show the failures and stop; no merge or PR on a red suite.
 

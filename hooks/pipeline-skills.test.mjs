@@ -141,7 +141,7 @@ describe('review first, full check once after it', () => {
     const step = read('skills/code-review/references/proof.md').split('\n').find((line) => line.startsWith('3. **Re-run**'));
     assert.ok(step.includes(sentence));
     const rule = read('skills/code-review/SKILL.md').split('\n').find((line) => line.startsWith('- **Proof is re-run, not read.**'));
-    assert.ok(rule.includes(`"${pending}"`));
+    assert.ok(rule.includes(`"${pending}" is not one in a PR text sent for review`));
     assert.match(read('skills/code-review/templates/pr-proof.md'), /^\*\*Full check:\*\* runs after this review \| /m);
   });
 
@@ -162,9 +162,9 @@ describe('no second full check elsewhere', () => {
     assert.ok(read('skills/plan/references/task-format.md').includes('The full suite is in no task: it runs once, after the final review and the last fix (skill:open-pr Step 0 item 4)'));
     const finishing = read('skills/finishing-a-development-branch/SKILL.md');
     assert.ok(finishing.includes('A green full check of this HEAD from this session, alone or merged with the newest base, counts: go on.'));
-    assert.ok(finishing.includes('The full check then runs once, inside the option chosen in step 4'));
+    assert.ok(finishing.includes('The full check then runs once, inside the option chosen in step 4, as skill:open-pr Step 0 item 4 defines it'));
     assert.ok(finishing.includes('no merge or PR on a red suite'));
-    assert.ok(finishing.indexOf('Once its Step 0 holds') < finishing.indexOf('`git push -u origin <feature>`'));
+    assert.ok(finishing.includes('Once its Step 0 holds (review, then the full check), `git push -u origin <feature>`'));
     assert.doesNotMatch(read('skills/dispatching-parallel-agents/SKILL.md'), /Run the full suite/);
   });
 });
