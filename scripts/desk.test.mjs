@@ -1213,6 +1213,29 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal((await w.desk(['start'])).stdout, 'started h3x [00000004]\n');
   });
 
+  it('counts the heavy requests at work on other boards, and lets three work in all', async () => {
+    const w = world();
+    const elsewhere = join(w.home, 'other-12345678');
+    const row = (slug, sessionId8, more = {}) => ({ slug, stored: 'started', sessionId8, heavy: true, ...more });
+    mkdirSync(join(elsewhere, 'reports'), { recursive: true });
+    mkdirSync(join(w.home, 'broken-12345678'));
+    writeFileSync(join(w.home, 'broken-12345678', 'board.json'), '{');
+    writeFileSync(join(elsewhere, 'board.json'), JSON.stringify([
+      row('one', '00000091'), row('two', '00000092'), row('asks', '00000093'), row('light', '00000094', { heavy: false }),
+    ]));
+    writeFileSync(join(elsewhere, 'reports', 'asks.md'), QUESTION);
+    w.sessions([
+      { id: '00000091', state: 'working' }, { id: '00000092', state: 'working' }, { id: '00000093', state: 'blocked' }, { id: '00000094', state: 'working' },
+    ]);
+    await addAll(w, ['aaa', 'bbb'], ['--heavy']);
+    await addAll(w, ['ccc']);
+
+    const r = await w.desk(['start']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^started aaa \[\w+\]\nbbb: three heavy requests are working in all projects\nstarted ccc \[\w+\]\n$/);
+    assert.match(r.stderr, /broken-12345678.*is not valid JSON/);
+  });
+
   it('starts two heavy requests after a light one of the same run', async () => {
     const w = world();
     await addAll(w, ['l1x']);

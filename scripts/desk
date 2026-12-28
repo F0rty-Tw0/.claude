@@ -51,7 +51,7 @@
 const { spawnSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const {
-  existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync,
 } = require('node:fs');
 const { homedir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
@@ -111,6 +111,8 @@ const WEIGHT_LIMITS = new Map([
   ['heavy', { max: 2, reason: 'two heavy requests are working' }],
   ['native', { max: 1, reason: 'a native app request is working' }],
 ]);
+// All boards share the memory of this computer. Above the 2 of one board, so that two projects can both go on.
+const MAX_HEAVY_TOTAL = 3;
 const WEIGHT_OPTIONS = new Map([['heavy', 'heavy'], ['native', 'native'], ['no-heavy', 'light']]);
 const WEIGHT_FIELDS = new Map([
   ['light', { heavy: false, native: false }], ['heavy', { heavy: true, native: false }], ['native', { heavy: true, native: true }],
@@ -1040,8 +1042,31 @@ function status(args) {
   saveSeen(board, toSeen(lasting));
 }
 
-// Returns which limit keeps the row from working next to the running ones, undefined when there is room.
-function findLimit(row, running) {
+// The started heavy rows of the other boards, each with its board. A damaged board must not stop this one, so it counts as none.
+function readHeavyElsewhere({ dir }) {
+  const parent = dirname(dir);
+  const folders = existsSync(parent) ? readdirSync(parent) : [];
+  const others = folders.map((name) => ({ dir: join(parent, name) })).filter((other) => other.dir !== dir);
+  const found = [];
+
+  for (const other of others) {
+    tryStep(() => {
+      const rows = readJson(join(other.dir, 'board.json'), []);
+
+      for (const row of rows) {
+        if (row.stored === 'started' && toWeight(row) === 'heavy') found.push({ row, board: other });
+      }
+    });
+  }
+
+  return found;
+}
+
+const countAtWork = (items, sessions) => items.filter(({ row, board }) => isAtWork(sessions.get(row.sessionId8), readReport(row.slug, board))).length;
+
+// Returns which limit keeps the row from working next to the running ones, undefined when there is room. `heavyElsewhere` is
+// the number of heavy requests at work on other boards.
+function findLimit(row, running, heavyElsewhere) {
   const weight = toWeight(row);
   const limit = WEIGHT_LIMITS.get(weight);
   const { busy } = countRunning(running);
@@ -1049,11 +1074,15 @@ function findLimit(row, running) {
 
   if (busy >= MAX_BUSY) return 'no free slot';
 
-  return limit && sameBusy >= limit.max ? limit.reason : undefined;
+  if (limit && sameBusy >= limit.max) return limit.reason;
+
+  const isTotalFull = weight === 'heavy' && sameBusy + heavyElsewhere >= MAX_HEAVY_TOTAL;
+
+  return isTotalFull ? 'three heavy requests are working in all projects' : undefined;
 }
 
 // Returns why the row cannot start now, undefined when it can. `running` holds the state and the weight of each started row.
-function findObstacle(row, running, board) {
+function findObstacle(row, running, heavyElsewhere, board) {
   const { slug, after } = row;
   const cancelled = board.rows.filter((item) => item.stored === 'cancelled').map((item) => item.slug);
   const pending = after.filter((name) => !cancelled.includes(name));
@@ -1064,7 +1093,7 @@ function findObstacle(row, running, board) {
 
   if (open >= MAX_OPEN) return 'no free slot';
 
-  const limit = findLimit(row, running);
+  const limit = findLimit(row, running, heavyElsewhere);
 
   if (limit) return limit;
 
@@ -1162,12 +1191,14 @@ function startQueued(board) {
 
   const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
   const startedRows = board.rows.filter((row) => row.stored === 'started');
-  const sessions = readSessions(startedRows);
+  const elsewhere = readHeavyElsewhere(board);
+  const sessions = readSessions([...startedRows, ...elsewhere.map(({ row }) => row)]);
+  const heavyElsewhere = countAtWork(elsewhere, sessions);
   const readings = readRows(startedRows, sessions, board);
   const running = startedRows.map(({ heavy, native }, index) => ({ state: readings[index].state, heavy, native }));
 
   for (const row of queued) {
-    const obstacle = findObstacle(row, running, board);
+    const obstacle = findObstacle(row, running, heavyElsewhere, board);
 
     if (obstacle) {
       process.stdout.write(`${row.slug}: ${obstacle}\n`);
@@ -1466,10 +1497,11 @@ function isAtWork(session, report) {
 
 // Returns which limit keeps the session of the row from waking now, undefined when there is room.
 function findAnswerLimit(row, sessions, board) {
+  const heavyElsewhere = countAtWork(readHeavyElsewhere(board), sessions);
   const others = board.rows.filter(({ slug, stored }) => stored === 'started' && slug !== row.slug);
   const atWork = others.filter(({ slug, sessionId8 }) => isAtWork(sessions.get(sessionId8), readReport(slug, board)));
 
-  return findLimit(row, atWork.map(({ heavy, native }) => ({ state: 'working', heavy, native })));
+  return findLimit(row, atWork.map(({ heavy, native }) => ({ state: 'working', heavy, native })), heavyElsewhere);
 }
 
 const toAnswerKey = (slug) => `answer ${slug}`; // in seen.json; no slug has a space
