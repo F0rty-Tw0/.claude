@@ -163,6 +163,94 @@ describe('FEATURE: agent-clock', () => {
     assert.equal(w.run({ agent_id: 'gone' }), null);
   });
 
+  describe('reading reminder', () => {
+    const LINE = /120k tokens of context and no file change seen yet/;
+    const turn = (tokens, name = 'Bash', input = { command: 'cat a.rs' }) => `${JSON.stringify({
+      type: 'assistant', message: { usage: { input_tokens: 1000, cache_read_input_tokens: tokens - 1000 }, content: [{ type: 'tool_use', name, input }] },
+    })}\n`;
+    const executor = (rows, { agentType = 'executor', folder } = {}) => {
+      const w = world({ folder });
+      writeFileSync(w.transcript.replace(/\.jsonl$/, '.meta.json'), JSON.stringify({ agentType }));
+      writeFileSync(w.transcript, line(1, 'Do X. Expected: 20 min') + rows);
+
+      return w;
+    };
+
+    it('WHEN an executor passes the limit without an edit THEN it speaks once, also inside a workflow', () => {
+      for (const folder of ['subagents', 'subagents/workflows/wf_1']) {
+        const w = executor(turn(119_000), { folder });
+        assert.equal(w.run(), null);
+        appendFileSync(w.transcript, turn(121_000));
+        assert.match(w.run().additionalContext, LINE);
+        appendFileSync(w.transcript, turn(150_000));
+        assert.equal(w.run(), null);
+      }
+    });
+
+    it('WHEN the clock is due in the same call THEN both lines come in one message', () => {
+      const w = executor(turn(121_000));
+      writeFileSync(w.transcript, line(22, 'Expected: 20 min') + turn(121_000));
+      assert.match(w.run().additionalContext, /120k tokens[^\n]*\nClock: 22 min/);
+    });
+
+    it('WHEN the clock speaks later THEN the reading reminder does not come back', () => {
+      const w = executor(turn(121_000));
+      w.run();
+      writeFileSync(w.transcript, line(22, 'Expected: 20 min') + turn(130_000));
+      w.ring();
+      assert.match(w.run().additionalContext, /^Clock: 22 min/);
+    });
+
+    it('WHEN the brief has no estimate THEN the reminder still comes', () => {
+      const w = executor('');
+      writeFileSync(w.transcript, line(1, 'Do X.') + turn(121_000));
+      assert.match(w.run().additionalContext, LINE);
+    });
+
+    it('WHEN the agent is no executor or its type is unknown THEN it stays silent', () => {
+      assert.equal(executor(turn(200_000), { agentType: 'code-reviewer' }).run(), null);
+      const w = world();
+      writeFileSync(w.transcript, turn(200_000));
+      assert.equal(w.run(), null);
+    });
+
+    const edits = {
+      'Edit': ['Edit', { file_path: '/repo/a.rs' }],
+      'Write': ['Write', { file_path: '/home/me/.cache/checkout/a.rs' }],
+      'sed -i': ['Bash', { command: "cd crates; sed -i 's/a/b/' a.rs" }],
+      'sed -E -i': ['Bash', { command: "sed -E -i 's/a/b/' a.rs" }],
+      'python that writes': ['Bash', { command: "python3 - <<'E'\np='a.rs'; s=open(p).read()\nopen(p,'w').write(s)\nE" }],
+      'heredoc into a file': ['Bash', { command: "cat > src/new.rs <<'E'\nfn a() {}\nE" }],
+      'git commit': ['Bash', { command: 'git -C . commit -m x' }],
+    };
+    for (const [name, call] of Object.entries(edits)) {
+      it(`WHEN the executor changed a file with ${name} THEN it stays silent`, () => {
+        assert.equal(executor(turn(60_000, ...call) + turn(121_000)).run(), null);
+      });
+    }
+
+    const reads = {
+      'notes in the scratch folder': ['Bash', { command: "cat > /tmp/s/scratchpad/A-impl-0-x1/notes.md <<'E'\nsrc > out.txt\nE" }],
+      'notes by Write': ['Write', { file_path: '/home/me/.claude/jobs/1/tmp/A/notes.md' }],
+      'a script in a variable folder': ['Bash', { command: 'cat > $S/scan.sh <<E\nls\nE' }],
+      'a log': ['Bash', { command: '(cargo test) > /tmp/a/run.log 2>&1' }],
+      'a search with an arrow': ['Bash', { command: "grep -n 'fn a() -> b.rs' a.rs 2>/dev/null | head; git log --oneline" }],
+      'the merges of a lane': ['Bash', { command: 'git merge --no-edit b-A' }],
+    };
+    for (const [name, call] of Object.entries(reads)) {
+      it(`WHEN the executor only made ${name} THEN it speaks`, () => {
+        assert.match(executor(turn(60_000, ...call) + turn(121_000)).run()?.additionalContext ?? '', LINE);
+      });
+    }
+
+    it('WHEN the end of the transcript is one huge result THEN it waits for the next call', () => {
+      const w = executor(turn(121_000) + line(0, [{ type: 'tool_result', content: 'x'.repeat(300_000) }]));
+      assert.equal(w.run(), null);
+      appendFileSync(w.transcript, turn(140_000));
+      assert.match(w.run().additionalContext, LINE);
+    });
+  });
+
   it('WHEN settings.json is read THEN the hook is wired after shell calls', () => {
     const { hooks } = JSON.parse(readFileSync(join(import.meta.dirname, '../settings.json'), 'utf8'));
     const entry = hooks.PostToolUse.find((e) => e.hooks.some((h) => h.command.includes('/hooks/agent-clock.js')));
