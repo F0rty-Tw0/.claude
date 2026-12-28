@@ -2372,6 +2372,37 @@ process.kill = () => {
     assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
   });
 
+  for (const [name, prepare, session, hook, newer] of [
+    ['a question that the session writes while it is stopped', () => {}, {}, 'stop-writes', 'blocked Newer question?\n'],
+    ['the first question of a stalled row, written while it is stopped', (report) => rmSync(report), { state: 'done' }, 'stop-writes', 'blocked Newer question?\n'],
+    ['a report that the session writes while the desk lists the sessions', () => {}, {}, 'replaces', 'newer'],
+  ]) {
+    it(`answer does not reach ${name}`, async () => {
+      const w = answerWorld(session);
+      const report = join(w.dir, 'reports', 'abc.md');
+      const seen = w.seen();
+      prepare(report);
+      put(w, hook, report);
+
+      const r = await answer(w);
+
+      const note = 'answer not delivered: its report has changed since';
+      assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: abc: ${note}\n` });
+      assert.deepEqual([w.board()[0].note, resumes(w), w.seen()], [note, [], seen]);
+      assert.deepEqual(reportFiles(w), { 'abc.md': newer });
+    });
+  }
+
+  it('answer that met a newer question leaves its note on the row, and a new answer goes to that question', async () => {
+    const w = answerWorld();
+    put(w, 'stop-writes', join(w.dir, 'reports', 'abc.md'));
+    assert.equal((await answer(w)).status, 1);
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  failed .*  note: answer not delivered: its report has changed since\n/);
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+    assert.equal(w.board()[0].note, null);
+  });
+
   it('wait reports the next question after an answer, not the answer itself', async () => {
     const w = answerWorld();
     assert.equal((await answer(w)).status, 0);
@@ -4001,6 +4032,9 @@ describe('orchestrator role', () => {
     assert.match(rules, /forbids or holds back such a step, or takes a yes back, also the standing one, first run `~\/\.claude\/scripts\/desk answer <slug> --drop` for each kept answer that allows it, before any `desk start`/);
     assert.match(rules, /count as passed on only after `answered <slug>`, not after `kept the answer for`/);
     assert.match(sectionOf('Nothing left to merge'), /^1\. .*, an answer that the desk keeps for it,.*: keep it/m);
+  });
+  it('shows the newer question when an answer failed because the report has changed', () => {
+    assert.match(sectionOf('An answer to a worker'), /^- After `answered <slug>`, .*For the reason `its report has changed since`, don't ask whether to send them again: the words were meant for an older question\. Read the report and lay out what it asks now, with new letters\.$/m);
   });
   it('passes answers on and gives none of its own', () => {
     assert.match(body, /scripts\/desk answer [a-z-]+ <<'DESK_REQUEST_END'/);
