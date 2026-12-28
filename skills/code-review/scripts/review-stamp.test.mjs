@@ -97,7 +97,7 @@ describe('FEATURE: review-stamp', () => {
       assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: false });
     });
 
-    for (const label of ['- Full check:', '**Full check:**', '- **Full check:**', '**Review:**']) {
+    for (const label of ['- Full check:', '**Full check:**', '- **Full check:**', '- **Full check**:', '**Review:**']) {
       it(`WHEN only the ${label} line got its result THEN case 1, unchanged`, () => {
         const dir = repo();
         const { pr, report } = files();
