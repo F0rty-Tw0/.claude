@@ -49,7 +49,7 @@ Open gaps the told arm named: D fits both the PR writeup and pre-merge rows; E o
 
 Re-run after a change to "Tell it in pictures" or to the parts of house.html. Give a fresh `general-purpose` agent a file of 8-10 plain facts and only this: "Read <skill dir>/SKILL.md and write the report page for the facts in <file> to <page>". Don't mention pictures. Screenshot the page with headless Chrome and look at it.
 
-It passes when the tiles (if the facts hold 2 or more numbers that matter) and a main picture come right after the flags, every other section except the options, the claims and `Next` is a picture, each picture has a caption or label for its colors, and nothing overlaps or is cut.
+It passes when the tiles (if the facts hold 2 or more numbers that matter) and a main picture come right after the flags, every other section except the options, the triage list, the claims and `Next` is a picture, each picture has a caption or label for its colors, and nothing overlaps or is cut.
 
 | 2026-12-28 | Skill before | Skill after |
 |---|---|---|

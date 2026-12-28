@@ -39,7 +39,7 @@ Reports live outside the project repo because HTML diffs are noisy; commit one o
 5. If the user must decide anything, show the options (house.html's options and triage components) with your recommendation and label them A, B, C so the AskUserQuestion that follows can refer to them. Don't add radios, selects, textareas, or copy buttons.
 6. Real data only. Render diffs from actual `git diff`, numbers from actual command output, and label claims **confirmed** (with the file:line or command) or **inferred**, same as in the terminal. A pretty page with an invented number is worse than none.
 7. HTML-escape every code snippet, diff, and command output (`&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`). One unescaped `<` in a diff silently swallows the rest of the page.
-8. Before opening: if the page has a `<script>`, copy it to a scratch file and run `node --check` on it. A syntax error kills the tabs without any visible sign. Then look at the page once: take a screenshot with headless Chrome or Edge, Read it, and fix overlapping labels, cut text and arrows that miss their box. The flags are `--headless=new --user-data-dir=<new scratch dir> --window-size=1280,6000 --screenshot=<file> <file URL>`: without its own profile folder it can clash with a browser that is already open, and a page taller than the window is cut. On Windows build the URL with `file:///$(cygpath -m <path>)`; `file:///c/Users/…` does not load.
+8. Before opening: if the page has a `<script>`, copy it to a scratch file and run `node --check` on it. A syntax error kills the tabs without any visible sign. Then look at the page once: take a screenshot with headless Chrome or Edge, Read it, and fix overlapping labels, cut text and arrows that miss their box. The flags are `--headless=new --user-data-dir=<new scratch dir> --window-size=1280,6000 --screenshot=<file> <file URL>`: without its own profile folder it can clash with a browser that is already open, and a page taller than the window is cut. Set the height near the page's own, or crop: Read shrinks a tall shot until small labels blur. A shot shows only the open tab, so for tabs take it from a scratch copy with `hidden` removed from the panels. On Windows build the URL with `file:///$(cygpath -m <path>)`; `file:///c/Users/…` does not load.
 
 ## Tell it in pictures
 
@@ -59,7 +59,7 @@ The user is very visual and wants every report told in pictures as far as possib
 
 3. Text only labels what the picture shows: one or two short lines per picture. Longer reasons, logs and edge cases go into rows that open.
 
-Sections of single facts stay text: the flags at the top, the claims list, `Next`. Options stay cards; when they differ in look or structure, draw each one inside its card.
+Sections of single facts stay text: the flags at the top, the claims list, `Next`. The triage list stays a list. Options stay cards; when they differ in look or structure, draw each one inside its card.
 
 - A list of more than 5 items with detail becomes rows that open (`#rows`), each with a tag for its kind. The triage list is the exception: its reasons stay visible, because the user judges them.
 - Give each picture a caption or label that says what its colors mean. Color is never the only sign: keep the ✓, ✕ or word next to it.
