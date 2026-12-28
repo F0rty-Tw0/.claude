@@ -159,15 +159,20 @@ function gateText(task, head) {
 }
 
 // The first step may have made several commits and returns only its last one, so the list starts where the task's branch did.
-function taskLog(task, head) {
+// Every round reads the whole task: second rounds that read only the fix found 4 real faults where full ones found 7 (28 Dec 2026, 4 pairs).
+// --full-history: with a path, git log else leaves out the side of a merge that did not win.
+// quotePath: git else lists a name with Greek or Russian letters as escapes, and that spelling matches no file.
+// Both paths of a moved file: with the new one alone git shows a new file and hides the lines deleted in the move.
+function commitLines(task, head) {
   const others = ['HEAD', ...(task.needs ?? []).map((need) => branches.get(need))];
+  const range = `${head.commit} --not ${others.join(' ')}`;
 
-  return `git log -p --cc --reverse ${head.commit} --not ${others.join(' ')}`;
+  return `\`git -c core.quotePath=false log --cc --name-status -M --reverse --format='%h %s' ${range}\` lists every commit of this task with its files (the range below can leave earlier ones out). Then read one file at a time: \`git log -p --cc -M --full-history --reverse ${range} -- ':/<file>'\`. A row with an R is a moved file: give both paths, \`':/<old>' ':/<new>'\`, else the lines deleted in the move stay hidden.`;
 }
 
 function reviewText(task, impl, head, gated) {
   const place = isolated
-    ? `Read the branch with \`git show\` and \`git diff\` from the folder you start in; don't change into another folder. \`${taskLog(task, head)}\` shows every commit of this task; the range below can leave earlier ones out. Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named. This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.`
+    ? `Read the branch with \`git show\` and \`git diff\` from the folder you start in; don't change into another folder. ${commitLines(task, head)} Run no gate or test there: that folder holds other code. Judge from the diff and the gate log, if one is named. This replaces the gate rule for reviewers above, and a missing gate log is no proof gap here: the gate runs after the merges.`
     : cdLines(head.workdir);
   const gateLine = gated ? `Gate: exit ${gated.exit}, log ${gated.log}` : 'Gate: none';
   const scope = `Review task ${task.id}: ${task.title ?? ''} on branch ${head.branch}, commits from ${impl.commit} to ${head.commit} (tree ${head.tree}).`;
