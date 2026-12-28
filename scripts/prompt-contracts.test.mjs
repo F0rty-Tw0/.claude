@@ -330,3 +330,13 @@ describe('html-output republish', () => {
     for (const s of ['live version', 'skip the publish', 'get_artifact', 'as the base']) assert.ok(line.includes(s), s);
   });
 });
+
+describe('Read less before working', () => {
+  const flat = (rel) => read(rel).replace(/\s+/g, ' ');
+  it('executor reads the functions it changes, starts by about 100k tokens and keeps notes for after a compaction', () => {
+    const t = flat('agents/executor.md');
+    for (const s of ['then only the functions you will change', 'at most about 10,000 characters', 'about 100k tokens of context', 'read more when an edit needs it',
+      'before your first edit, write `notes.md` in your scratch folder', 'read this file first, not the source']) assert.ok(t.includes(s), s);
+    assert.ok(!t.includes('Read the files you will change first'), 'the old rule without an end');
+  });
+});
