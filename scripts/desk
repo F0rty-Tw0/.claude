@@ -30,7 +30,8 @@
 //   kept parts without the rest.
 //   --hold sends words that hold back a push, a pull request or a merge, whatever the report asks. Until they have reached the
 //   session, holds/<slug>.md stands on the board, and a worker that sees it takes no such step. A request that sleeps over its
-//   question gets them with the answer, in the order in which the two came. --drop --hold removes them.
+//   question gets them with the answer, in the order in which the two came; one that stopped only because of the file gets them
+//   alone. --drop --hold removes them.
 //   --saved sends no text, but tells the session of the standing yes and the deciding words that it does not know yet.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
 //   requests, also those that already run: they read the file before each such step. --end deletes it. Both print the started requests that are not done yet,
@@ -155,7 +156,9 @@ const HELD_BEFORE = 'Before the answer below, the user wrote these words, which 
 const ANSWER_AFTER = 'After that the user answered your report. Where the two differ, this answer is newer and wins:';
 const HELD_AFTER = 'After that answer the user wrote these words, which hold back a step. Where the two differ, they are newer and win:';
 const OPEN_REST = 'The user has not answered the other questions of your report yet: ask them again.';
-const HOLD_FILE ='The user holds back a push, a pull request or a merge of this request. The words are on their way. Take no such step now: write that as a blocked report, and end your turn. This file is no answer and no yes.\n';
+// What a worker reports when it stops because of the hold file. It asks nothing, so the words go out to it alone.
+const HOLD_REPORT = 'The user holds back a step, and the words are on their way';
+const HOLD_FILE = `The user holds back a push, a pull request or a merge of this request. The words are on their way. Take no such step now: write \`blocked ${HOLD_REPORT}\` as your report, and end your turn. This file is no answer and no yes.\n`;
 const SAVED_TEXT = 'The user has saved words for all requests that you do not know yet; they stand at the end. What `agreement.json` and `decide.json` say now counts for you. Go on where they cover what your report asks, and ask again for the rest.';
 const PULL_TIMEOUT_MS = 120_000;
 const PULL_CONFLICT = /Automatic merge failed|Not committing merge/;
@@ -768,7 +771,7 @@ function toYesRules(slug, boardPath) {
   return `Standing yes: the user can give one yes for all requests. It is the \`text\` in \`${boardPath}/agreement.json\`, and what that file holds now counts, also when it was saved or changed after you started. A copy in a prompt or a handoff only says what it was then. For what these words cover, it is the yes that the git rule and the merge rule ask for, so write no question about it. Where this paragraph differs from those two rules, it wins.
 1. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1. When the repo has neither CI for PRs nor a gate file, run all its test files and name them in the report; when it has none, the check cannot run. Green: push the branch that holds the work (this one, or the one you made for this request in another repo that the words name), open its PR, and merge it as merge rules 3 to 5 say, but take only the steps that the words allow. When they don't allow a PR or a merge at all, stop before that step, report \`done\`, and name it in the report as still open. Before the merge, read the rules and checks of GitHub as merge rule 2 says, and use \`--admin\` only when the words name every rule and check that GitHub would skip; a check of GitHub that has not ended counts as missing, so don't wait for it. Red, or a check that cannot run: push nothing, merge nothing, and ask.
 2. You may push that branch again, without force, until its PR is merged; a new commit of your own needs a new check, but no new yes. When the target branch has moved, check again. When it conflicts, merge the target branch into your branch, solve the conflict, have the solution reviewed, and check again.
-3. Right before each push, before you open the PR and right before the merge, read \`${boardPath}/agreement.json\` again, and run \`date\` when its words name an end. When the file is missing, can't be read, its words don't allow the step, or that end has passed (in the user's local time), there is no standing yes for it: go no step further. When you took an earlier step under it, write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says; else report \`done\`, as the git rule says. In the same moment look for the file \`${boardPath}/holds/${slug}.md\`. When it is there, the user holds back a step and the words are still on their way: take no such step, also with a yes, write \`blocked The user holds back a step, and the words are on their way\` as your report, and end your turn. That file is never an answer and never a yes. The repeat at once that the git rule asks for belongs to the same try: read nothing before it.
+3. Right before each push, before you open the PR and right before the merge, read \`${boardPath}/agreement.json\` again, and run \`date\` when its words name an end. When the file is missing, can't be read, its words don't allow the step, or that end has passed (in the user's local time), there is no standing yes for it: go no step further. When you took an earlier step under it, write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says; else report \`done\`, as the git rule says. In the same moment look for the file \`${boardPath}/holds/${slug}.md\`. When it is there, the user holds back a step and the words are still on their way: take no such step, also with a yes, write \`blocked ${HOLD_REPORT}\` as your report, and end your turn. That file is never an answer and never a yes. The repeat at once that the git rule asks for belongs to the same try: read nothing before it.
 4. Ask all the same, with a question that names the steps that follow a yes, and only steps that the words allow, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off, unless the \`text\` in \`agreement.json\` plainly gives this sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap (a sentence that refuses the sign-off or keeps it for the user gives none, and a limit in it holds; after the sign-off, go on at 1); the repo or the target branch is not one that the words name; the PR would bring file changes that were not made for this request; GitHub wants something that the words don't name; or auto mode refuses the step; when it does so because it has not seen the saved yes, say that in the report: the desk can send you the saved words. Commits whose changes the target branch already has are no reason to ask, except in a public repo. A sign-off from the standing yes covers only commits that a review has seen: have later ones reviewed first. After a merge with such a sign-off, the \`done\` report names the files and lines that the review wanted a human to read. "All my repos" names every repo whose owner on GitHub is the user's own account, and no other.
 5. In a public repo, read \`git log -p -m\` of the commits you would push, the branch name and the PR text before each push: they may not hold the user's words, the name or content of a private repo, or personal data. Take these out of the commits themselves, because a later commit leaves them in the history, and check again; ask when you can't.
 6. In the \`done\` report, name in one line which of GitHub's rules and checks the merge skipped. In a handoff, quote the \`text\` of \`agreement.json\` word for word, as the standing yes of the user with its date, because auto mode looks for a yes that is quoted; it is never used up, and it ends only as 3 says.`;
@@ -1546,7 +1549,7 @@ function readWorkLines(text) {
   const find = (pattern) => lines.map((line) => pattern.exec(line)).filter(Boolean);
 
   return {
-    merged: find(/^Merged: (\S+) into `?([^\s`,]+)/).map(([, link, branch]) => ({ link, branch })),
+    merged: find(/^Merged: (\S+) into [`*]*([^\s`,*]+)/).map(([, link, branch]) => ({ link, branch: branch.replace(/[.:;]+$/, '') })),
     left: find(/^Not merged: `?([^\s`,]+)`?(?: in `?([^\s`,]+))?/).map(([, branch, repo]) => ({ branch, repo })),
     holds: find(/^Also holds: `?([a-z0-9-]{3,40})@([0-9a-f]{40})/).map(([, slug, sha]) => ({ slug, sha })),
     isNothing: find(/^Nothing to merge: \S/).length > 0,
@@ -1571,16 +1574,18 @@ function readRepoName(root) {
   return match?.[1].toLowerCase();
 }
 
-// Whether a `Not merged:` line is about this branch of this repo. A repo that is named in another way counts as another one, so
-// that its work never leaves the board unseen.
+// Whether a `Not merged:` line is about this branch of this repo, which reports name by its path, its folder or its remote. A
+// repo that is named in another way counts as another one, so that its work never leaves the board unseen.
 function isOwnBranch({ branch, repo }, reported, root) {
   if (branch !== reported) return false;
   if (repo === undefined) return true;
 
+  const named = repo.replace(/[.:;]+$/, '');
+  const isOwnPath = toPathKey(resolve(root, named.replace(/^~(?=\/)/, homedir()))) === toPathKey(root);
   const name = readRepoName(root);
   const own = ['this', basename(root).toLowerCase(), name, name && basename(name)];
 
-  return own.includes(repo.toLowerCase().replace(/[.:;]+$/, ''));
+  return isOwnPath || own.includes(named.toLowerCase());
 }
 
 // Returns the request that has all the work of this one, by its own report, and is still on the board or merged. When two hold
@@ -1606,14 +1611,16 @@ function pullBranch(branch, root) {
 
   if (current !== branch) return `this folder is on ${current || 'no branch'}, not on ${branch}`;
 
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }; // PULL_CONFLICT reads English
   const options = { cwd: root, encoding: 'utf8', timeout: PULL_TIMEOUT_MS, env };
   const result = spawnSync('git', ['pull', '--no-rebase', '--no-edit', 'origin', branch], options);
 
   if (result.status === 0) return undefined;
   if (PULL_CONFLICT.test(`${result.stdout}${result.stderr}`)) runGit(['merge', '--abort'], root);
 
-  return `the pull of ${branch} failed: ${describeFailure(result)}`;
+  const reason = /^(error|fatal): .*/m.exec(result.stderr ?? '')?.[0]; // git prints what it fetched first
+
+  return `the pull of ${branch} failed: ${reason ?? describeFailure(result)}`;
 }
 
 // The checks are ordered: the first match wins.
@@ -1919,9 +1926,9 @@ function saveDeskNote(row, note, board) {
 }
 
 // An answer takes the words along that hold back a step and are still on their way. The answer is the newer one only when all
-// parts of it came after them; `firstAt` is missing for an answer that the user gave just now.
-function joinHold({ text, firstAt }, { text: heldText, keptAt }) {
-  const isAnswerNewer = firstAt === undefined || firstAt > keptAt;
+// parts of it came after them. An answer that the desk kept before 2026-12-28 has no `firstAt`, only the time it was kept.
+function joinHold({ text, keptAt: answeredAt, firstAt = answeredAt }, { text: heldText, keptAt }) {
+  const isAnswerNewer = firstAt > keptAt;
 
   if (isAnswerNewer) return `${HELD_BEFORE}\n${heldText}\n\n${ANSWER_AFTER}\n${text}`;
 
@@ -2044,8 +2051,11 @@ function dropAnswer(board, slug, isHold) {
 
     if (!isThere) throw new Error(`no words hold back a step of ${slug}`);
 
+    const isStopped = isHoldReport(readReport(slug, board));
+    const hint = isStopped ? `\n${slug} has stopped because of them: it goes on once the user's words reach it as an answer` : '';
+
     clearHold(row, board);
-    process.stdout.write(`dropped the words that hold back a step of ${slug}${lostWords}\n`);
+    process.stdout.write(`dropped the words that hold back a step of ${slug}${lostWords}${hint}\n`);
   } else if (row.answer) {
     dropKept(row, row.note, board);
   } else if (lostNote) {
@@ -2059,6 +2069,7 @@ function dropAnswer(board, slug, isHold) {
 const toHoldPath = (slug, { dir }) => join(dir, 'holds', `${slug}.md`);
 const toHoldKey = (slug) => `hold ${slug}`; // in seen.json, as toAnswerKey
 const hasHoldFile = (slug, board) => existsSync(toHoldPath(slug, board));
+const isHoldReport = (report) => report?.kind === 'blocked' && report.text.replace(/\.$/, '') === HOLD_REPORT;
 
 // The file first: when the desk is killed in between, the words go out again instead of blocking the worker without a sign.
 function clearHold({ slug }, board) {
@@ -2067,7 +2078,8 @@ function clearHold({ slug }, board) {
 }
 
 // Returns why these words cannot go out alone now, undefined when they can. A request that sleeps over its question takes no
-// step, and waking it would throw the question away, so there they wait for the answer.
+// step, and waking it would throw the question away, so there they wait for the answer. One that stopped because of the hold
+// file has no question.
 function findHoldObstacle(row, sessions, board) {
   const session = sessions.get(row.sessionId8);
 
@@ -2078,7 +2090,7 @@ function findHoldObstacle(row, sessions, board) {
 
   if (isAwake) return AWAKE;
   if (row.answer) return 'they go out with its kept answer';
-  if (report?.kind === 'blocked') return 'it sleeps over its question, and they go out with the answer';
+  if (report?.kind === 'blocked' && !isHoldReport(report)) return 'it sleeps over its question, and they go out with the answer';
 
   return findAnswerLimit(row, sessions, board);
 }
@@ -2603,12 +2615,18 @@ function noteBrief(readings, brief) {
   }
 }
 
-// Returns the rows whose kept answer `start` would send or drop now and that no wait has named yet.
+// Returns the rows whose kept answer `start` would send or drop now and that no wait has named yet. With damaged saved words
+// start sends none, so naming them would let wait and start call each other without end.
 function findSendable(sessions, board) {
-  return findKept(board).filter((row) => {
-    const isNamed = board.seen[toAnswerKey(row.slug)] === row.answer.keptAt;
+  const kept = findKept(board);
+  const isDamaged = kept.length > 0 && findDamage(board) !== undefined;
 
-    return !isNamed && !judgeKept(row, sessions, board).waits;
+  return kept.filter((row) => {
+    const isNamed = board.seen[toAnswerKey(row.slug)] === row.answer.keptAt;
+    const { lost, waits } = judgeKept(row, sessions, board);
+    const isStuck = waits !== undefined || (isDamaged && !lost);
+
+    return !isNamed && !isStuck;
   });
 }
 

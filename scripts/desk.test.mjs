@@ -1767,6 +1767,32 @@ process.kill = () => {
     assert.equal(w.board()[0].stored, 'started');
   });
 
+  it('close reads a branch name with a full stop or stars around it, and names the reason of a failed pull', async () => {
+    const w = closeWorld('Merged: https://github.com/F0/shop/pull/3 into **main**.');
+    const other = join(w.fake, 'other');
+    git(w.fake, 'clone', '-q', join(w.fake, 'F0', 'shop.git'), other);
+    writeFileSync(join(other, 'same.txt'), 'theirs');
+    git(other, 'add', 'same.txt');
+    git(other, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '-m', 'theirs');
+    git(other, 'push', '-q', 'origin', 'HEAD:main');
+    writeFileSync(join(w.repo, 'same.txt'), 'untracked');
+    assert.match((await w.close()).stdout, /^kept abc: it is merged, but the pull of main failed: error: .*untracked/);
+
+    rmSync(join(w.repo, 'same.txt'));
+    w.write('Merged: https://github.com/F0/shop/pull/3 into main.');
+    assert.match((await w.close()).stdout, /closed abc: merged into main\n$/);
+  });
+
+  it('close knows its own repo by its path, and asks when commits came after the report', async () => {
+    const w = closeWorld('');
+    w.write(`Not merged: worktree-desk-abc in ${w.repo}`);
+    w.commitOn('worktree-desk-abc');
+    assert.match((await w.close('--merged', 'main')).stdout, /ask abc: commits on worktree-desk-abc that the reported commit of abc does not have: 1\n$/);
+
+    git(w.repo, 'branch', '-f', 'worktree-desk-abc', w.sha);
+    assert.match((await w.close('--merged', 'main')).stdout, /closed abc: merged into main\n$/);
+  });
+
   it('close pulls nothing for a pull request of another repo', async () => {
     const w = closeWorld('Merged: https://github.com/F0/other/pull/3 into develop');
     assert.match((await w.close()).stdout, /closed abc: merged into develop\n$/);
@@ -4138,14 +4164,53 @@ process.kill = () => {
     assert.match(resumes(other)[0].args[3], /^Answer from the user:\ntwo\n\n/);
   });
 
-  it('words that hold back a step stand on the board at once, and go out whatever the report asks', async () => {
+  it('words that hold back a step reach a request that stopped because of them, by the report that its rules name', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['start']);
+    const [row] = w.board();
+    const [, line] = /write `(blocked The user holds back [^`]+)` as your report/.exec(readFileSync(join(w.dir, 'requests', 'abc.md'), 'utf8'));
+    const session = (changes) => w.sessions([{ id: row.sessionId8, name: 'desk-abc', kind: 'background', sessionId: SESSION_ID, pid: spawnIdle().pid, ...changes }]);
+    session({ status: 'busy', state: 'working' });
+    await w.desk(['status']);
+
+    // A real start says which rules the worker has, so there is no warning.
+    assert.equal((await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' })).stdout, 'abc: the words that hold back a step wait: the request is awake\n');
+    assert.ok(readFileSync(join(w.dir, 'holds', 'abc.md'), 'utf8').includes(`write \`${line}\` as your report`));
+
+    w.report('abc', `${line}\n\nThe pull request is open.\n`);
+    session({ status: 'idle', state: 'blocked' });
+    assert.match((await w.desk(['wait'])).stdout, /^abc: the words that hold back a step can go out now$/m);
+    assert.match((await w.desk(['start'])).stdout, /^answered abc /);
+    assert.match(resumes(w)[0].args[3], /:\ndo not merge\n\n/);
+    assert.deepEqual([w.board()[0].hold, existsSync(join(w.dir, 'holds', 'abc.md'))], [undefined, false]);
+  });
+
+  it('--drop --hold says when the request has stopped because of the words', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+    w.report('abc', 'blocked The user holds back a step, and the words are on their way\n');
+
+    assert.match((await w.desk(['answer', 'abc', '--drop', '--hold'])).stdout, /; the words were: do not merge\nabc has stopped because of them: it goes on once /);
+  });
+
+  it('an answer that an older desk kept is older than words that hold back a step and came later', async () => {
+    const w = answerWorld();
+    const kept = { text: 'Yes, merge it', reportHash: createHash('sha256').update(QUESTION).digest('hex'), keptAt: '2026-01-02T03:04:05.000Z' };
+    writeBoard(w, w.board().map((row) => ({ ...row, answer: kept })));
+
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\nYes, merge it\n\nAfter that answer .* they are newer and win:\ndo not merge\n/);
+  });
+
+  it('words that hold back a step stand on the board at once, and go out when the report asks nothing', async () => {
     const w = answerWorld({ status: 'busy', state: 'working' });
     const path = join(w.dir, 'holds', 'abc.md');
     writeBoard(w, w.board().map((row) => ({ ...row, startedAt: '2026-03-04T12:00:00.000Z' })));
 
     const r = await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge yet\n' });
     assert.deepEqual([r.status, r.stdout], [0, 'abc: the words that hold back a step wait: the request is awake\n'], r.stderr);
-    assert.match(readFileSync(path, 'utf8'), /Take no such step now: write that as a blocked report, and end your turn\. This file is no answer and no yes\./);
+    assert.match(readFileSync(path, 'utf8'), /Take no such step now: .* and end your turn\. This file is no answer and no yes\./);
     assert.doesNotMatch(readFileSync(path, 'utf8'), /do not merge yet/);
     assert.match((await w.desk(['status'])).stdout, /words that hold back a step on their way/);
 
@@ -4269,6 +4334,11 @@ process.kill = () => {
     assert.deepEqual([resumes(w), reportNow(w)], [[], QUESTION]);
     assert.equal((await w.desk(['start'])).status, 0);
 
+    // The words already say that they wait for its answer, so a kept one is named as what they go out with.
+    await w.desk(['answer', 'abc', '--report', idOf(QUESTION), '--part'], { input: 'Question 1: 2\n' });
+    assert.match((await w.desk(['start'])).stdout, /^abc: the words that hold back a step wait: they go out with its kept answer$/m);
+    await w.desk(['answer', 'abc', '--drop']);
+
     assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
     assert.match(resumes(w)[0].args[3], /do not push\n\nAfter that .*:\n2\n/);
     assert.equal(w.board()[0].hold, undefined);
@@ -4341,6 +4411,13 @@ process.kill = () => {
 
     assert.match((await w.desk(['start'])).stdout, /^abc: its answer waits: .*decide\.json is not valid JSON/);
     assert.equal(keptOf(w).text, '1');
+
+    // It is not named while start can't send it, else wait and start would call each other without end.
+    writeSeen(w, { abc: { state: 'waiting', sha: null } });
+    const waiting = w.desk(['wait']);
+    await twoRounds(w);
+    rmSync(decisionPath(w));
+    assert.equal((await waiting).stdout, 'abc: its kept answer can go out now\n');
   });
 
   it('deciding words with the same text and another end are new', async () => {
