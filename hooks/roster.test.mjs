@@ -17,7 +17,7 @@ const hits = (files, names) => files.flatMap((f) => {
   const text = read(f);
   return names.filter((n) => new RegExp(`(?<![\\w-])${n}(?![\\w-])`).test(text)).map((n) => `${f}: ${n}`);
 });
-const tieBreaks = () => read('CLAUDE.md').split('\n').find((l) => l.includes('**Tie-breaks:**'));
+const tieBreaks = () => read('MAIN-CHAT.md').split('\n').find((l) => l.includes('**Tie-breaks:**'));
 
 test('archived agents live under archive/agents', () => {
   for (const n of ARCHIVED_AGENTS) {
@@ -34,13 +34,13 @@ test('archived skills live under archive/skills', () => {
 });
 
 test('no live prose names an archived entry', () => {
-  const agentFiles = ['CLAUDE.md', 'AGENTS.md', ...liveFiles('agents')]; // 'verifier' is also an ordinary word in skills
+  const agentFiles = ['CLAUDE.md', 'AGENTS.md', 'MAIN-CHAT.md', ...liveFiles('agents')]; // 'verifier' is also an ordinary word in skills
   const skillFiles = [...agentFiles, 'README.md', ...liveFiles('skills')];
   assert.deepStrictEqual([...hits(agentFiles, ARCHIVED_AGENTS), ...hits(skillFiles, ARCHIVED_SKILLS)], []);
 });
 
 test('recipes name only live agents, and test-engineer is a tie-break, not a recipe step', () => {
-  const lines = read('CLAUDE.md').split('\n');
+  const lines = read('MAIN-CHAT.md').split('\n');
   const recipes = lines.filter((l) => /^\s+- (Feature|Bug|Review panel):/.test(l));
   assert.equal(recipes.length, 3);
   for (const l of recipes) for (const [, raw] of l.matchAll(/`([^`]+)`/g)) {

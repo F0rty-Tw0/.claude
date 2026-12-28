@@ -85,4 +85,4 @@ Sections of single facts stay text: the flags at the top, the claims list, `Next
 | Incident / postmortem | `12-incident-report.html` | Timeline; root cause; impact; action items |
 | Flow or pipeline | `13-flowchart-diagram.html` | Annotated SVG flowchart |
 
-After changing this skill or the AGENTS.md routing line, re-run the routing check in [evals.md](evals.md).
+After changing this skill or the MAIN-CHAT.md routing line, re-run the routing check in [evals.md](evals.md).

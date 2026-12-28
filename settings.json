@@ -28,6 +28,21 @@
   },
   "model": "opus",
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"$HOME/.claude/hooks/main-chat.js\" 0"
+          },
+          {
+            "type": "command",
+            "command": "node \"$HOME/.claude/hooks/main-chat.js\" 1"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash|PowerShell",

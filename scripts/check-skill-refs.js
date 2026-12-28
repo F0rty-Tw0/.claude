@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Reference lint: every skill/agent a prompt points at must exist, so deleting or renaming one can't leave dead links.
-// Checks `skill:X`, `Skill("X")`, `subagent_type="X"` and `skills/X/` in live skills, agents, AGENTS.md, CLAUDE.md.
+// Checks `skill:X`, `Skill("X")`, `subagent_type="X"` and `skills/X/` in live skills, agents, AGENTS.md, CLAUDE.md, MAIN-CHAT.md.
 // Usage: node check-skill-refs.js   (exit 1 on any unresolved reference)
 const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
 const REPO = path.resolve(__dirname, '..');
-const SCAN = ['skills', 'agents', 'AGENTS.md', 'CLAUDE.md', 'scripts/skill-eval-spec.md'];
+const SCAN = ['skills', 'agents', 'AGENTS.md', 'CLAUDE.md', 'MAIN-CHAT.md', 'scripts/skill-eval-spec.md'];
 // Test data and vendored/synced content quote names that are not live references.
 const SKIP = /\/evals\/|\/examples\/|^skills\/synced\//;
 // Built into Claude Code, not files in this repo.

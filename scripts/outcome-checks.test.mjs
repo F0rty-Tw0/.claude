@@ -61,11 +61,11 @@ test('SDD handles every status an implementer can return', () => {
 test('unattended runs log harness problems, and wrap-up reads the log', () => {
   for (const file of ['AGENTS.md', 'workflows/RULES.md', 'skills/wrap-up/SKILL.md']) assert.ok(repoText(file).includes('~/.claude/state/harness-problems.md'), file);
 });
-test('Task 6.4 AGENTS.md: three flat rounds or the stated spend stop open-ended work', () => {
-  const t = repoText('AGENTS.md');
+test('Task 6.4 MAIN-CHAT.md: three flat rounds or the stated spend stop open-ended work', () => {
+  const t = repoText('MAIN-CHAT.md');
   assert.match(t, /3 rounds in a row with no improvement, plus any hours or dollars the user gave/);
   assert.match(t, /Either limit stops the work: report baseline/);
-  assert.match(t, /\n- \*\*\(main session\)\*\* Stall limits: outside an SDD fix loop \(which stops at the first round that leaves the number unchanged or worse\)/);
+  assert.match(t, /\n- Stall limits: outside an SDD fix loop \(which stops at the first round that leaves the number unchanged or worse\)/);
   assert.match(repoText('skills/ralph/SKILL.md'), /open-ended work hits its stall limit/);
 });
 test('Task 6.4 the 3.3 rules survive and SDD still stops at one unchanged round', () => {

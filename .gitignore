@@ -36,6 +36,7 @@
 !mcp-proxy-servers.example.json
 !AGENTS.md
 !CLAUDE.md
+!MAIN-CHAT.md
 !RTK.md
 # Keep gitignore and readme
 !.gitignore
