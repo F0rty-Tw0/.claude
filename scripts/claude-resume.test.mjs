@@ -9,7 +9,7 @@ const SCRIPT = join(import.meta.dirname, 'claude-resume');
 const TZ = 'Europe/Copenhagen';
 const SESSION = 'abcdef12-3456';
 const UNIT = 'claude-resume-abcdef12';
-const SUFFIX = ' Start any gate or build with run_in_background and wait with ~/.claude/scripts/await-exit <log> 260.';
+const SUFFIX = ' Start any gate or build with run_in_background and wait with ~/.claude/scripts/await-exit <log> 240.';
 const BARE_TOOLS = ['bash', 'env', 'date', 'mkdir', 'rm', 'cat', 'stat', 'head', 'cut', 'tr', 'nice', 'touch', 'printf', 'sed'];
 // 2026-12-14 19:00 CET, and the noon before it.
 const AT = 1797271200;

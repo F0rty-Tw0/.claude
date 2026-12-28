@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 # await-exit LOG [MAX_S] — bounded wait for a background run's EXIT=<n> line, then print the log's tail.
 #   Launch idiom (Bash run_in_background): (<cmd>) > <log> 2>&1; echo "EXIT=$?" >> <log>
-#   Call as a foreground Bash call with timeout: 270000; re-call on 124 until the run ends.
-#   MAX_S: 1..270, default 110 (stays under the 120 s Bash call default).
+#   Call as a foreground Bash call with timeout: 270000; re-call on 124, in a new message, until the run ends.
+#   One wait per message: two waits in one message outlast the 5-minute prompt cache. So a repeat that starts
+#   within about a second of a 124 (same session, same log) is refused, with exit 124.
+#   MAX_S: 1..270, waits at most 240, default 110 (stays under the 120 s Bash call default).
 #   Exit 0: EXIT= line found (the run's own code is in the printed tail, not in this exit code).
-#   Exit 124: still running at MAX_S; prints size and last line. Exit 2: usage, no log at MAX_S, or a log
-#   another user owns (its tail is never printed).
-#   Env: AWAIT_POLL_S (poll interval, default 5), AWAIT_TAIL (lines printed, default 40).
+#   Exit 124: still running at the end of the wait (prints size and last line), or a refused repeat.
+#   Exit 2: usage, no log at the end of the wait, or a log another user owns (its tail is never printed).
+#   Env: AWAIT_POLL_S (poll interval, default 5), AWAIT_TAIL (lines printed, default 40),
+#   AWAIT_CAP_S (longest wait, default 240).
 set -uo pipefail
 
 usage() {
-  echo "usage: await-exit <log> [max_s]  (max_s 1..270, default 110: stays under the 120 s Bash call default)" >&2
+  echo "usage: await-exit <log> [max_s]  (max_s 1..270, waits at most 240, default 110: stays under the 120 s Bash call default)" >&2
   exit 2
 }
 
@@ -20,20 +23,70 @@ max_s="${2:-110}"
 [[ "$max_s" =~ ^[0-9]+$ ]] && [ "$max_s" -ge 1 ] && [ "$max_s" -le 270 ] || usage
 poll="${AWAIT_POLL_S:-5}"
 tail_n="${AWAIT_TAIL:-40}"
+cap_s="${AWAIT_CAP_S:-240}"
+[[ "$cap_s" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$cap_s" -le 270 ] || cap_s=240
+wait_s=$((max_s < cap_s ? max_s : cap_s))
+
+# The stamp holds the time of this session's last 124 for this log.
+case "$log" in
+  /*) full_log="$log" ;;
+  *) full_log="$PWD/$log" ;;
+esac
+stamp_dir="${TMPDIR:-/tmp}/await-exit-$EUID"
+stamp="$stamp_dir/$(printf '%s\n%s' "${CLAUDE_CODE_SESSION_ID:-}" "$full_log" | cksum | tr ' ' '-')"
+
+# The temp dir can be shared: never follow a symlink or trust another user's file there.
+stamp_is_safe() {
+  [ -d "$stamp_dir" ] && [ ! -L "$stamp_dir" ] && [ -O "$stamp_dir" ] || return 1
+  [ ! -L "$stamp" ] || return 1
+  [ ! -e "$stamp" ] || { [ -f "$stamp" ] && [ -O "$stamp" ]; }
+}
+
+# Without a safe stamp nothing is written, and the next call waits as usual.
+write_stamp() {
+  mkdir -m 700 "$stamp_dir" 2>/dev/null
+  stamp_is_safe || return 0
+  find "$stamp_dir" -type f -mtime +0 -delete 2>/dev/null
+  { date +%s > "$stamp"; } 2>/dev/null
+}
+
+just_waited() {
+  local at='' age
+  stamp_is_safe && [ -f "$stamp" ] || return 1
+  { read -r at < "$stamp"; } 2>/dev/null
+  [[ "$at" =~ ^[0-9]{1,12}$ ]] || return 1
+  age=$(($(date +%s) - 10#$at))
+  [ "$age" -ge 0 ] && [ "$age" -le 1 ]
+}
 
 # No -e above: grep's exit 1 (no EXIT= line yet) is a normal answer.
-SECONDS=0
-while true; do
+exit_if_ended() {
   [ ! -e "$log" ] || [ -O "$log" ] || { echo "await-exit: not owner: $log" >&2; exit 2; }
   if [ -f "$log" ] && grep -qxE 'EXIT=[0-9]+' "$log"; then
     tail -n "$tail_n" "$log"
     exit 0
   fi
-  left=$((max_s - SECONDS))
+}
+
+SECONDS=0
+exit_if_ended
+
+if just_waited; then
+  # The sleep keeps a shell loop around this script from spinning; the new stamp refuses the next repeat too.
+  sleep 1
+  write_stamp
+  echo "a wait for this log ended less than 2 s ago: call await-exit again in a NEW message, one wait per message"
+  exit 124
+fi
+
+while true; do
+  left=$((wait_s - SECONDS))
   [ "$left" -gt 0 ] || break
   sleep "$((poll < left ? poll : left))"
+  exit_if_ended
 done
 
 [ -f "$log" ] || { echo "no log: $log" >&2; exit 2; }
 echo "still running: $(($(wc -c < "$log"))) bytes, last line: $(tail -n 1 "$log")"
+write_stamp
 exit 124
