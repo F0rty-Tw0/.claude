@@ -44,17 +44,12 @@ describe('what agents start with', () => {
     });
   }
 
-  const BY_NAME = {
-    'AGENTS.md': ['- Skills listed without a description still load by name.', ['playwright-best-practices', 'deflaky', 'angular-developer', 'modern-web-guidance', 'frontend-design', 'pnpm-best-practices', 'dataviz', 'claude-api', 'claude-approvals']],
-    'MAIN-CHAT.md': ['More than the list in AGENTS.md "Code":', ['ralph', 'update-config', 'loop', 'schedule', 'triage', 'prompt-engineer', 'value-realization']],
-  };
-  for (const [file, [start, names]] of Object.entries(BY_NAME)) {
-    it(`WHEN a skill loses its description THEN ${file} says what to load it for`, () => {
-      const line = read(file).split('\n').find((text) => text.startsWith(start));
-      for (const name of names) {
-        assert.ok(line.includes(`\`${name}\``), name);
-        assert.equal(settings.skillOverrides[name], 'name-only', name);
-      }
-    });
-  }
+  // Account skills are left out: their names (docx, pdf, ...) say what they are for.
+  it('WHEN a skill loses its description THEN AGENTS.md or MAIN-CHAT.md says what to load it for', () => {
+    const lineOf = (file, start) => read(file).split('\n').find((text) => text.startsWith(start)) ?? '';
+    const pointers = lineOf('AGENTS.md', '- Skills listed without a description still load by name.') + lineOf('MAIN-CHAT.md', 'More than the list in AGENTS.md "Code":');
+    const trimmed = overrides.filter(([name, value]) => value === 'name-only' && !name.startsWith('anthropic-skills:')).map(([name]) => name);
+    const pointed = [...pointers.matchAll(/→ `([\w-]+)`/g)].map((match) => match[1]);
+    assert.deepEqual(pointed.sort(), trimmed.sort());
+  });
 });

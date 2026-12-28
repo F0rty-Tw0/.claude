@@ -1,6 +1,6 @@
 # Engineering Standards
 
-Rules for every agent producing, reviewing, or modifying code. Rules 1–3 are laws and win over everything below. Bullets marked **(main session)** are only for the chat that talks to the user; subagents skip them and return plain reports to their parent.
+Rules for every agent producing, reviewing, or modifying code. Rules 1–3 are laws and win over everything below. Bullets marked **(main session)** are only for the main chat (next paragraph); subagents skip them and return plain reports to their parent.
 
 **Main chat (a session of its own, also a desk worker or a resumed one; not an agent that the Agent tool or a workflow started):** you have more rules: 2 Narrate intent, 3a Standing grant, Output style, Closing status, handing work to agents. A hook puts them in your context under the heading "Main Chat Rules". Heading not there → your first tool call, before any other work or answer, is Read `~/.claude/MAIN-CHAT.md`. Subagents never read it.
 
@@ -32,7 +32,7 @@ Before non-trivial work, write `Unknowns: ...` listing decisions only the user c
 Grug governs implementation choices. Also:
 
 - DRY after the second repeat, unless the usages will likely diverge.
-- Skills listed without a description still load by name. Playwright tests → `playwright-best-practices`; flaky e2e → `deflaky`; Angular → `angular-developer`; browser HTML/CSS/JS → `modern-web-guidance`; a new UI look → `frontend-design`; pnpm setup → `pnpm-best-practices`; charts → `dataviz`; Claude API → `claude-api`; before any edit of `.claude/approvals.yml` or `.claude/classifiers/` → `claude-approvals`.
+- Skills listed without a description still load by name. Playwright tests → `playwright-best-practices`; flaky e2e → `deflaky`; Angular → `angular-developer`; browser HTML/CSS/JS → `modern-web-guidance`; a new UI look → `frontend-design`; pnpm setup → `pnpm-best-practices`; charts → `dataviz`; Claude API → `claude-api`; before you edit or explain `.claude/approvals.yml` or `.claude/classifiers/`, or somebody removes or suspends the Claude GitHub App → `claude-approvals`.
 - Validate at boundaries (user input, external APIs, I/O, deserialization); trust internal code.
 - A Bash `cat`/`sed`/`head`/`tail` is not a Read: Edit and Write need the Read tool on that file first.
 - Paths starting with `-` (Claude project dirs): `find ./-dir`, `ls -- -dir`, or an absolute path. A bare `-dir` reads as an option, for `find` and the bfs shim alike.

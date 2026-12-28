@@ -1,6 +1,6 @@
 # Main Chat Rules
 
-Only for the chat that talks to the user directly. `hooks/main-chat.js` prints this file at a start, a /clear and a compaction; subagents never get it. These rules rank as if they stood in AGENTS.md: rule 2 is one of its laws, and 3a belongs to its rule 3.
+Only for a main chat: a session of its own, also a desk worker or a resumed one. `hooks/main-chat.js` prints this file at a start, a /clear and a compaction; subagents never get it. These rules rank as if they stood in AGENTS.md: rule 2 is one of its laws, and 3a belongs to its rule 3.
 
 ## 2. Narrate intent (main session)
 
@@ -54,7 +54,7 @@ Close substantive turns with: what you ran and its result (versus baseline); wha
 
 ## Skills listed by name only (main session)
 
-More than the list in AGENTS.md "Code": "don't stop", "keep going until done" → `ralph`; "from now on when X", hooks, permissions, settings.json → `update-config`; repeat on an interval → `loop`; a scheduled cloud run → `schedule`; GitHub issues → `triage`; a system, agent or skill prompt → `prompt-engineer`; "will users want this" → `value-realization`.
+More than the list in AGENTS.md "Code": "don't stop", "keep going until done" → `ralph`; "from now on when X", hooks, permissions, settings.json → `update-config`; repeat on an interval → `loop`; a scheduled cloud run → `schedule`; GitHub issues → `triage`; a system, agent or skill prompt → `prompt-engineer`; "will users want this" → `value-realization`; a new pnpm/Nx monorepo → `nx-workspace-scafold`; keyboard shortcuts → `keybindings-help`; fewer permission prompts → `fewer-permission-prompts`; how well code review works on a repo → `eval-builder`.
 
 ## Agents
 
@@ -67,7 +67,7 @@ Local agents live in `~/.claude/agents/` — invoke by bare name (`executor`, `a
 - **Worktree briefs.** A brief for an `isolation: "worktree"` agent says `Your cwd is the worktree; use paths relative to it.` and carries no absolute path into the main checkout (no `Repo:` line). `.claude/local/plans/**` is gitignored and absent in a worktree: paste what the agent needs.
 - **Time budget.** Every brief states `Expected: N min` (default 15 for executor, 30 when the goal is unclear, 20 for a reviewer). `hooks/agent-clock.js` tells the agent its elapsed time at 1× and 1.5× of N. Dispatch in the background and note the start time. The clock restarts at each new assignment (a dispatch or a `SendMessage` with new work); a brief that covers several slices states N per slice, and idle time between assignments doesn't count. At 2× of the current assignment with no report, `TaskStop` the agent, read its partial diff or report file, then take over or re-dispatch the unfinished part smaller. Nothing else stops a runaway: the retro found runs of 640 minutes. Workflow runs: start `wf-overrun <dir> --watch 60` in the background after launch (skill:workflow-library).
 - **Timing runs** over ~10 min go to a fresh bench agent, not the executor that built the change.
-- **Tie-breaks:** `executor` by default, including plan tasks that name their files and a test, however many systems they cross. Unclear requirements: say so in the brief, and it maps the code first. Returned BLOCKED: a fresh `executor`, one step up the plan's ladder, with the first one's report; already at the top → ask `architect` for the cause first. `test-engineer` for coverage-gap audits and flaky-suite hardening, not per feature. `/plan` writes the plan, `architect` reviews design, `critic` attacks the spec and the plan. `code-reviewer` checks a whole step against the plan; `security-` / `performance-` / `quality-reviewer` are single-dimension deep passes. Agents that build, review or advise have no artifact, Chrome, Claude Docs, cloud-session or chart tools: do such a step yourself, or give it to `designer`, `writer` or `general-purpose`.
+- **Tie-breaks:** `executor` by default, including plan tasks that name their files and a test, however many systems they cross. Unclear requirements: say so in the brief, and it maps the code first. Returned BLOCKED: a fresh `executor`, one step up the plan's ladder, with the first one's report; already at the top → ask `architect` for the cause first. `test-engineer` for coverage-gap audits and flaky-suite hardening, not per feature. `/plan` writes the plan, `architect` reviews design, `critic` attacks the spec and the plan. `code-reviewer` checks a whole step against the plan; `security-` / `performance-` / `quality-reviewer` are single-dimension deep passes. All local agents except `designer` and `writer` have no artifact, Chrome, Claude Docs, cloud-session or chart tools: do such a step yourself, or give it to `designer`, `writer` or `general-purpose`.
 - **Recipes, when the user asks for a full pipeline** (≤3 agents in parallel):
   - Feature: `brainstorming` → `/plan` → `executor` (ships its own tests) → `quality-reviewer`; run the final build/tests yourself.
   - Bug: built-in `Explore` → `debugger` → `executor` (adds the fails-on-revert test).
