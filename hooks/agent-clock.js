@@ -22,11 +22,11 @@ const TAIL_BYTES = 256 * 1024;
 const EDIT_TOOLS = ['Edit', 'Write', 'NotebookEdit'];
 const COMMAND_LIMIT = 20_000;
 // Notes, logs and helper scripts are no change to the work: temp folders, scratchpads, job folders, Claude's own state, and any path in a variable.
-const SCRATCH_FOLDER = String.raw`(?:(?:/private)?/tmp/|/var/folders/|/dev/|\S*(?:scratchpad|/jobs/[^/\s]+/tmp/|/AppData/Local/Temp/|/\.claude/(?:state|local)/)|(?:\S*/)?notes\.md)`;
+const SCRATCH_FOLDER = String.raw`(?:(?:/private)?(?:/tmp/|/var/folders/)|/dev/|\S*(?:scratchpad|/jobs/[^/\s]+/tmp/|/AppData/Local/Temp/|/\.claude/(?:state|local)/)|(?:\S*/)?notes\.md)`;
 const SCRATCH = String.raw`(?:["']?\$|${SCRATCH_FOLDER})`;
 const WRITES_FILE = new RegExp(String.raw`(?:(?:^|[^-=>&\d])>{1,2}|\btee\s(?:\s*-a\s)?)\s*["']?(?!${SCRATCH})[\w./~-]+\.(?!log\b)[A-Za-z]`, 'm');
 // The lookahead lets a call go whose last word is a scratch file. A variable is none here: `sed -i ... "$f"` in a loop edits the source.
-const SED_IN_PLACE = new RegExp(String.raw`\bsed\s+(?:-\w+\s+)*(?:-\w*i|--in-place)(?![^\n;|&]*\s${SCRATCH_FOLDER}\S*[ \t]*(?:$|[\n;|&]))`);
+const SED_IN_PLACE = new RegExp(String.raw`\bsed\s+(?:-\w+\s+)*(?:-\w*i|--in-place)(?![^\n;|&>]*\s${SCRATCH_FOLDER}\S*[ \t]*(?:$|[\n;|&]))`);
 const EDITS_IN_PLACE = /\bperl\s+(?:-\w+\s+)*-(?![MI])\w*i|\bgit\s+(?:-C\s+\S+\s+)?(?:apply(?!\s+--(?:check|stat)\b)|commit|cherry-pick|mv|rm)\b|\bSet-Content\b|\bOut-File\b|\.write_text\(|writeFileSync\(|open\([^)]*["'][wa]\+?["']/;
 const HEREDOC_BODY = /(<<-?[ \t]*(["']?)(\w{1,40})\2[^\n]*)\n[\s\S]*?\n[ \t]*\3\b/g;
 const SEARCH = /\b(?:grep|rg)\s(?:'[^']*'|"[^"]*"|[^|;&\n'">])*/g;
