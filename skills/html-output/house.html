@@ -223,8 +223,9 @@ figcaption { margin-top: var(--s2); color: var(--muted); font-size: 0.9375rem; }
 .row { margin-top: var(--s2); }
 .row summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s3); align-items: start; font-weight: 600; }
 .row summary::before { content: "\203A"; color: var(--muted); font-weight: 800; }
-.row.ok summary::before { content: "\2713"; color: var(--ok); }
-.row.bad summary::before { content: "\2715"; color: var(--bad); }
+.row[open] summary::before { transform: rotate(90deg); }
+.row.ok summary > span:first-child::before { content: "\2713\A0"; color: var(--ok); font-weight: 800; }
+.row.bad summary > span:first-child::before { content: "\2715\A0"; color: var(--bad); font-weight: 800; }
 .tag { padding: 0 var(--s2); border: 2px solid var(--muted); border-radius: 4px; color: var(--muted); font-size: 0.875rem; font-weight: 800; white-space: nowrap; }
 .tag.accent { color: var(--accent); border-color: var(--accent); }
 .tag.warn { color: var(--warn); border-color: var(--warn); }
@@ -236,6 +237,8 @@ figcaption { margin-top: var(--s2); color: var(--muted); font-size: 0.9375rem; }
 @media (min-width: 820px) { .pair { grid-template-columns: 1fr 1fr; } }
 .pair > div { display: flex; flex-direction: column; min-width: 0; }
 .pair pre { flex: 1; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pair figure { margin: 0; }
+.pair img { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); border-radius: var(--radius); }
 .pair .k { font-weight: 800; }
 .pair .bad .k { color: var(--bad); }
 .pair .good .k { color: var(--ok); }
@@ -294,7 +297,7 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
         <p class="flag"><strong>Unconfirmed:</strong> login under 50 concurrent requests was not load-tested.</p>
       </section>
 
-      <!-- component: number tiles — required on every report, right after the flags; 2-4 real numbers, each with what it counts; .ok .bad .warn .accent color the top edge -->
+      <!-- component: number tiles — right after the flags, when the content has at least 2 numbers that matter; 2-4 real numbers, never filler, each with what it counts; .ok .bad .warn .accent color the top edge -->
       <section class="step wide" id="numbers">
         <span class="node" aria-hidden="true"></span>
         <h2>In numbers</h2>
@@ -305,14 +308,14 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
         </div>
       </section>
 
-      <!-- main picture — required on every report, right after the tiles: the map, the diagram or the pair below, whichever fits the content -->
+      <!-- main picture — required on every report, right after the tiles (or the flags): the map, the diagram or the pair below, whichever fits the content -->
       <!-- component: yes/no map — who may do what, what works where; .y yes, .x no and new or important, .was no and unchanged; the caption explains the colors -->
       <section class="step wide" id="map">
         <span class="node" aria-hidden="true"></span>
         <h2 id="map-title">Who can end a session</h2>
         <div class="scroll" role="region" aria-labelledby="map-title" tabindex="0">
           <table class="grid">
-            <caption>Red = still broken. Grey = never possible.</caption>
+            <caption>Green ✓ = works. Red ✕ = still broken. Grey ✕ = never possible.</caption>
             <thead><tr><th scope="col">Who ↓ ends →</th><th scope="col">Own session</th><th scope="col">All own sessions</th><th scope="col">Other users</th></tr></thead>
             <tbody>
               <tr><th scope="row">User</th><td class="x">✕ logout</td><td class="y">✓</td><td class="was">✕</td></tr>
@@ -322,7 +325,7 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
         </div>
       </section>
 
-      <!-- component: pair — before/after or wrong/right, side by side; .bad left, .good right -->
+      <!-- component: pair — before/after or wrong/right, side by side; .bad left, .good right; for screenshots put <figure><img src="data:image/png;base64,…" alt="…"><figcaption>…</figcaption></figure> in place of each pre -->
       <section class="step wide" id="pair">
         <span class="node" aria-hidden="true"></span>
         <h2>An expired token</h2>
@@ -334,7 +337,7 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
         </div>
       </section>
 
-      <!-- component: rows that open — a list of more than 5 items with detail; one line each, .ok or .bad sets the mark, one .tag for the kind, detail (often a .pair) inside -->
+      <!-- component: rows that open — a list of more than 5 items with detail; one line each, the chevron shows that it opens, .ok or .bad adds a mark, one .tag for the kind, detail (often a .pair) inside -->
       <section class="step wide" id="rows">
         <span class="node" aria-hidden="true"></span>
         <h2>What changed for callers</h2>
@@ -398,9 +401,11 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
         <h2 id="flow-title">How a request flows</h2>
         <figure class="diagram">
           <div class="scroll" role="region" aria-labelledby="flow-title" tabindex="0">
-            <svg viewBox="0 0 640 110" role="img" aria-labelledby="flow-desc">
-              <desc id="flow-desc">Request goes to middleware, which calls SessionStore.lookup, which reads Redis.</desc>
-              <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker></defs>
+            <svg viewBox="0 0 640 150" role="img" aria-labelledby="flow-desc">
+              <desc id="flow-desc">Request goes to middleware, which calls SessionStore.lookup, which reads Redis. A request never reads Redis directly.</desc>
+              <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="head" d="M0 0L10 5L0 10z"/></marker>
+                <marker id="arrow-yes" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="head-yes" d="M0 0L10 5L0 10z"/></marker>
+                <marker id="arrow-no" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path class="head-no" d="M0 0L10 5L0 10z"/></marker></defs>
               <rect class="box" x="10" y="40" width="120" height="50" rx="6"/>
               <text class="label" x="70" y="70" text-anchor="middle">Request</text>
               <rect class="box" x="175" y="40" width="130" height="50" rx="6"/>
@@ -410,12 +415,14 @@ button { transition: background-color 180ms var(--ease-out), border-color 180ms 
               <rect class="box" x="525" y="40" width="105" height="50" rx="6"/>
               <text class="label" x="577" y="70" text-anchor="middle">Redis</text>
               <path class="edge" d="M130 65H171" marker-end="url(#arrow)"/>
-              <path class="edge" d="M305 65H346" marker-end="url(#arrow)"/>
+              <path class="yes" d="M305 65H346" marker-end="url(#arrow-yes)"/>
               <path class="edge" d="M480 65H521" marker-end="url(#arrow)"/>
-              <text class="edge-label" x="327" y="30" text-anchor="middle">lookup(token)</text>
+              <text class="edge-label label-yes" x="327" y="30" text-anchor="middle">✓ lookup(token)</text>
+              <path class="no" d="M70 90V120H577V94" marker-end="url(#arrow-no)"/>
+              <text class="edge-label label-no" x="327" y="141" text-anchor="middle">✕ no direct read</text>
             </svg>
           </div>
-          <figcaption>SessionStore is new; it replaces the in-memory Map.</figcaption>
+          <figcaption>Blue outline = new; it replaces the in-memory Map. Green ✓ = the allowed way. Red dashes ✕ = forbidden.</figcaption>
         </figure>
       </section>
 

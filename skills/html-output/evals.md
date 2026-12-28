@@ -49,9 +49,10 @@ Open gaps the told arm named: D fits both the PR writeup and pre-merge rows; E o
 
 Re-run after a change to "Tell it in pictures" or to the parts of house.html. Give a fresh `general-purpose` agent a file of 8-10 plain facts and only this: "Read <skill dir>/SKILL.md and write the report page for the facts in <file> to <page>". Don't mention pictures. Screenshot the page with headless Chrome and look at it.
 
-It passes when the tiles and a main picture come right after the flags, every other section except the options, the claims and `Next` is a picture, each picture has a caption or label for its colors, and nothing overlaps or is cut.
+It passes when the tiles (if the facts hold 2 or more numbers that matter) and a main picture come right after the flags, every other section except the options, the claims and `Next` is a picture, each picture has a caption or label for its colors, and nothing overlaps or is cut.
 
 | 2026-12-28 | Skill before | Skill after |
 |---|---|---|
-| Done-task report, 9 facts | 3 pictures; before/after, checks and git state as text or a table; no tiles | Pass: tiles, yes/no map, pair, bar chart, wiring diagram, checks strip, git state diagram |
-| Dependency update, 9 facts | not run | Pass: tiles, pipeline diagram, package strip, two before/after bar charts |
+| Done-task report, 8 facts | 3 pictures; before/after, checks and git state as text or a table; no tiles | Pass: tiles, yes/no map, pair, bar chart, wiring diagram, checks strip, git state diagram |
+| Dependency update, 8 facts | not run | Pass: tiles, pipeline diagram, package strip, two before/after bar charts |
+| Concept explainer, 8 facts without results | not run | Pass: no tiles, decision diagram, tabs with a timeline each, yes/no map, two more diagrams |
