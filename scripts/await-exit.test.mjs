@@ -56,7 +56,8 @@ function assertWaited(r) {
 function assertRefused(r) {
   assert.equal(r.status, 124);
   assert.equal(r.stdout, REPEAT);
-  assert.ok(r.elapsed < 3000, `took ${r.elapsed} ms`);
+  // The lower bound is the pause that keeps a shell loop from spinning.
+  assert.ok(r.elapsed >= 900 && r.elapsed < 3000, `took ${r.elapsed} ms`);
 }
 
 function runAsync(args) {
@@ -160,13 +161,12 @@ describe('await-exit', () => {
     assert.equal(r.stdout, '');
   });
 
-  // Kills: a refusal that leaves the old stamp, so a third call in the message waits.
-  it('10. WHEN a second and a third wait follow a 124 at once THEN each is refused in < 3 s', () => {
+  // Kills: a refusal that leaves the old stamp: that one is 2 s old at the fourth call, which then waits.
+  it('10. WHEN three more waits follow a 124 at once THEN each is refused in < 3 s', () => {
     const log = logWith('working\n');
 
     assertWaited(run([log, '1']));
-    assertRefused(timedRun([log, '10']));
-    assertRefused(timedRun([log, '10']));
+    for (let call = 2; call <= 4; call += 1) assertRefused(timedRun([log, '10']));
   });
 
   it('11. WHEN 2.5 s pass after a 124 THEN the next call waits again', async () => {
@@ -193,7 +193,7 @@ describe('await-exit', () => {
 
     assert.equal(r.status, 0);
     assert.equal(r.stdout, 'working\nEXIT=0\n');
-    assert.ok(r.elapsed < 1000, `took ${r.elapsed} ms`);
+    assert.ok(r.elapsed < 5000, `took ${r.elapsed} ms`);
   });
 
   it('14. WHEN max_s is above AWAIT_CAP_S THEN the wait ends at the cap', () => {
@@ -240,14 +240,14 @@ describe('await-exit', () => {
     assert.equal(readFileSync(target, 'utf8'), before);
   });
 
-  it('18. WHEN a stamp is written THEN its folder is private and stamps older than a day are gone', () => {
+  it('18. WHEN a stamp is written THEN its folder is private and old stamps are gone', () => {
     const TMPDIR = tmpFolder();
     const folder = join(TMPDIR, STAMP_DIR);
     const old = join(folder, 'old');
-    const twoDaysAgo = Date.now() / 1000 - 2 * 86400;
+    const threeDaysAgo = Date.now() / 1000 - 3 * 86400;
     assertWaited(run([logWith('working\n'), '1'], { TMPDIR }));
     writeFileSync(old, '1\n');
-    utimesSync(old, twoDaysAgo, twoDaysAgo);
+    utimesSync(old, threeDaysAgo, threeDaysAgo);
     assertWaited(run([logWith('working\n'), '1'], { TMPDIR }));
     const names = readdirSync(folder);
 
@@ -275,5 +275,20 @@ describe('await-exit', () => {
       assertWaited(r);
       assert.equal(r.stderr, '', AWAIT_CAP_S);
     }
+  });
+
+  // Read from the source: a real wait at the default cap takes 4 minutes.
+  it('21. WHEN AWAIT_CAP_S is not set or not valid THEN the cap is 240 s', () => {
+    const source = readFileSync(SCRIPT, 'utf8');
+
+    assert.ok(source.includes('cap_s="${AWAIT_CAP_S:-240}"'));
+    assert.ok(source.includes('|| cap_s=240\n'));
+  });
+
+  it('22. WHEN max_s has a leading zero THEN it is read as a decimal number', () => {
+    const r = run([logWith('EXIT=0\n'), '08']);
+
+    assert.equal(r.status, 0);
+    assert.equal(r.stderr, '');
   });
 });

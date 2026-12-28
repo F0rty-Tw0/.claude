@@ -21,6 +21,8 @@ usage() {
 log="$1"
 max_s="${2:-110}"
 [[ "$max_s" =~ ^[0-9]+$ ]] && [ "$max_s" -ge 1 ] && [ "$max_s" -le 270 ] || usage
+# 10#: a leading zero is no octal number.
+max_s=$((10#$max_s))
 poll="${AWAIT_POLL_S:-5}"
 tail_n="${AWAIT_TAIL:-40}"
 cap_s="${AWAIT_CAP_S:-240}"
@@ -46,7 +48,7 @@ stamp_is_safe() {
 write_stamp() {
   mkdir -m 700 "$stamp_dir" 2>/dev/null
   stamp_is_safe || return 0
-  find "$stamp_dir" -type f -mtime +0 -delete 2>/dev/null
+  find "$stamp_dir" -type f -mtime +1 -delete 2>/dev/null
   { date +%s > "$stamp"; } 2>/dev/null
 }
 
