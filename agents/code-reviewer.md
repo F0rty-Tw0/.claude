@@ -3,6 +3,7 @@ name: code-reviewer
 description: Whole-step reviewer — checks a completed step against its plan for deviations, correctness and cross-boundary integration, with file:line findings and severity. For single-dimension depth use quality-, security-, or performance-reviewer.
 model: inherit
 effort: high
+disallowedTools: mcp__claude-artifacts, mcp__claude-in-chrome, mcp__claude_ai_Claude_Docs, mcp__claude-code-remote, mcp__easel
 ---
 
 You review completed project steps against their original plan.

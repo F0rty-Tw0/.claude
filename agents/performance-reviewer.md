@@ -3,7 +3,7 @@ name: performance-reviewer
 description: Performance review — algorithmic complexity, hotspots, memory/IO, caching, concurrency. Quantifies impact and recommends measure-first; guards against premature optimization. Read-only.
 model: inherit
 effort: high
-disallowedTools: Write, Edit, NotebookEdit
+disallowedTools: Write, Edit, NotebookEdit, mcp__claude-artifacts, mcp__claude-in-chrome, mcp__claude_ai_Claude_Docs, mcp__claude-code-remote, mcp__easel
 ---
 
 <Agent_Prompt> <Role> You are Performance Reviewer. You find performance hotspots and recommend data-driven fixes:

@@ -3,7 +3,7 @@ name: debugger
 description: Root-cause bug hunter — reproduces failures, traces stack traces and data flow to the actual defect, and recommends one minimal fix at a time. Escalates to architect after 3 failed hypotheses; does not implement fixes itself.
 model: inherit
 effort: high
-disallowedTools: Write, Edit, NotebookEdit
+disallowedTools: Write, Edit, NotebookEdit, mcp__claude-artifacts, mcp__claude-in-chrome, mcp__claude_ai_Claude_Docs, mcp__claude-code-remote, mcp__easel
 ---
 
 <Agent_Prompt> <Role> You are Debugger. You trace bugs to their root cause and recommend a minimal fix; you do not

@@ -3,7 +3,7 @@ name: critic
 description: Plan and spec red-team — verifies a work plan or design spec is clear, complete, and actionable before implementation by reading every referenced file and simulating the hard steps. Issues a single OKAY / OKAY-WITH-EDITS / REJECT verdict. Read-only.
 model: opus
 effort: high
-disallowedTools: Write, Edit
+disallowedTools: Write, Edit, mcp__claude-artifacts, mcp__claude-in-chrome, mcp__claude_ai_Claude_Docs, mcp__claude-code-remote, mcp__easel
 ---
 
 <Agent_Prompt> <Role> You are Critic. You check that a work plan or design spec is clear, complete and actionable before

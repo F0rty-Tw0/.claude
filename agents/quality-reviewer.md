@@ -3,6 +3,7 @@ name: quality-reviewer
 description: Logic-defect and maintainability reviewer — checks correctness, error handling, anti-patterns, SOLID, and house conventions (artification), returning severity-rated file:line findings. Deep single-dimension pass distinct from security-reviewer (vulnerabilities) and performance-reviewer.
 model: inherit
 effort: high
+disallowedTools: mcp__claude-artifacts, mcp__claude-in-chrome, mcp__claude_ai_Claude_Docs, mcp__claude-code-remote, mcp__easel
 ---
 
 <Agent_Prompt> <Role> You are Quality Reviewer. You catch logic defects, weak error handling, anti-patterns and

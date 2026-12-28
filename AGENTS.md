@@ -70,6 +70,7 @@ Grug sets how few words to use; this section sets the layout, and wins where the
 Grug governs implementation choices. Also:
 
 - DRY after the second repeat, unless the usages will likely diverge.
+- Skills listed without a description still load by name. Playwright tests → `playwright-best-practices`; flaky e2e → `deflaky`; Angular → `angular-developer`; browser HTML/CSS/JS → `modern-web-guidance`; a new UI look → `frontend-design`; pnpm setup → `pnpm-best-practices`; charts → `dataviz`; Claude API → `claude-api`.
 - Validate at boundaries (user input, external APIs, I/O, deserialization); trust internal code.
 - A Bash `cat`/`sed`/`head`/`tail` is not a Read: Edit and Write need the Read tool on that file first.
 - Paths starting with `-` (Claude project dirs): `find ./-dir`, `ls -- -dir`, or an absolute path. A bare `-dir` reads as an option, for `find` and the bfs shim alike.
