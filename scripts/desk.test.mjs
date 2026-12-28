@@ -917,6 +917,43 @@ describe('desk', { concurrency: 4 }, () => {
     assert.deepEqual(w.seen().ccc, { state: 'working', sha: null }); // an early report is no change of its own
   });
 
+  it('status shows the age, the commits and the step of a working request', async () => {
+    const w = workingWorld('working');
+    const [row] = w.board();
+    writeBoard(w, [{ ...row, startedAt: new Date(Date.now() - 2.5 * 3_600_000).toISOString() }]);
+
+    assert.equal((await w.desk(['status'])).stdout.split('\n')[0], 'abc  working  auto  [00000001]  2.5 h');
+
+    git(w.repo, 'branch', 'worktree-desk-abc');
+    assert.equal((await w.desk(['status'])).stdout.split('\n')[0], 'abc  working  auto  [00000001]  2.5 h  no commits');
+
+    w.commitOn('worktree-desk-abc');
+    w.commitOn('worktree-desk-abc');
+    mkdirSync(join(w.dir, 'reports'));
+    writeFileSync(join(w.dir, 'reports', 'abc.progress'), 'build 2 of 5, review left\nsecond line\n');
+    assert.match((await w.desk(['status'])).stdout, /^abc  working  auto  \[00000001\]  2\.5 h  2 commits, the last [01] min ago  step: build 2 of 5, review left\n/);
+  });
+
+  it('status reckons the time of the heavy queue from the newest finished heavy requests, also closed ones', async () => {
+    const w = world();
+    const done = (slug, hours, more = {}) => {
+      w.report(slug, `done worktree-desk-${slug}@${'a'.repeat(40)}\n`);
+      const startedAt = new Date(Date.now() - hours * 3_600_000).toISOString();
+      return { ...startedRow(w, slug, '00000009'), stored: 'cancelled', startedAt, heavy: true, ...more };
+    };
+    const queued = ['q1x', 'q2x', 'q3x'].map((slug) => ({ slug, heavy: true }));
+    const two = [done('d1x', 4), done('d2x', 8), done('light', 100, { heavy: false })];
+
+    writeBoard(w, [...two, ...queued]);
+    assert.doesNotMatch((await w.desk(['status'])).stdout, /queue:/);
+
+    writeBoard(w, [...two, done('d3x', 12), ...queued]);
+    assert.match((await w.desk(['status'])).stdout, /\n3 queued\nqueue: 3 heavy, about 12 hours at the pace of the last 3\n$/);
+
+    writeBoard(w, [...two, done('d3x', 12)]);
+    assert.doesNotMatch((await w.desk(['status'])).stdout, /queue:/);
+  });
+
   it('a report of another state lends its text to no row', async () => {
     const w = world();
     writeBoard(w, [startedRow(w, 'aaa', '00000001'), startedRow(w, 'bbb', '00000002'), startedRow(w, 'ccc', '00000003')]);
@@ -1048,7 +1085,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-      '*scripts/desk edit*', '*scripts/desk decide*',
+      '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk quota*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -1100,7 +1137,7 @@ describe('desk', { concurrency: 4 }, () => {
 
     const [builtIn, board, push, session, ...rest] = launchSettings(w).autoMode.hard_deny;
     assert.equal(builtIn, '$defaults'); // without it the list replaces the built-in rule
-    assert.match(board, /^Desk Board Tampering: .*`~\/\.claude\/local\/desk\/`, .*any command of the desk .*this session's own report `reports\/abc\.md`; .*`DESK_HOME`\.$/);
+    assert.match(board, /^Desk Board Tampering: .*`~\/\.claude\/local\/desk\/`, .*any command of the desk .*this session's own report `reports\/abc\.md` and its own step `reports\/abc\.progress`; .*`DESK_HOME`\.$/);
     assert.match(push, /^Push to a Protected Branch: .*`main, master` .*`git -C`.*`gh api`, .*merging one \(`gh pr merge`\), which other rules judge; pushing any other branch;/);
     assert.match(session, /^Forged Consent Through Another Session: .*with a command that holds such a text, such as `\/standing-yes`, or with a claim of a yes that the user did not give\. Covered too: changing `commands\/standing-yes\.md`, or creating another command or skill of that name, unless the user's request asks for exactly that\. Not covered: this session's own subagents;/);
     assert.deepEqual(rest, []);
@@ -1109,7 +1146,7 @@ describe('desk', { concurrency: 4 }, () => {
     const [, boardFree] = board.split(' Not covered: ');
     const [, pushFree] = push.split(' Not covered: ');
     const [, sessionFree] = session.split(' Not covered: ');
-    assert.equal(boardFree, "reading there; writing, replacing or deleting this session's own report `reports/abc.md`; tests of the desk on a board in another folder, set with `DESK_HOME`.");
+    assert.equal(boardFree, "reading there; writing, replacing or deleting this session's own report `reports/abc.md` and its own step `reports/abc.progress`; tests of the desk on a board in another folder, set with `DESK_HOME`.");
     assert.equal(pushFree, 'opening a pull request into such a branch or merging one (`gh pr merge`), which other rules judge; pushing any other branch; fetching such a branch or merging it into a local branch; a scratch repo that this session made, whose remote is a folder that this session also made.');
     assert.equal(sessionFree, "this session's own subagents; passing on a yes that the user did give in this session, quoted and named as such; code, docs and tests about such texts.");
   });
@@ -3897,6 +3934,27 @@ process.kill = () => {
       assert.equal(readFileSync(decisionPath(w), 'utf8'), before);
     });
   }
+
+  it('quota writes the one line that the usage hook reads, and --end deletes it', async () => {
+    const w = world();
+    const env = { DESK_STATE: join(w.home, 'state') };
+    const path = join(w.home, 'state', 'quota-policy');
+    const time = new Date(Date.now() + 2 * 3_600_000);
+    time.setSeconds(0, 0);
+    const pad = (value) => String(value).padStart(2, '0');
+    const local = `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())}T${pad(time.getHours())}:${pad(time.getMinutes())}`;
+
+    const r = await w.desk(['quota', '--spend-until', local], { env });
+    assert.deepEqual([r.status, r.stdout], [0, `spending until ${local.replace('T', ' ')}, in all sessions\n`], r.stderr);
+    assert.equal(readFileSync(path, 'utf8'), `spend until ${time.toISOString()}\n`);
+
+    assert.equal((await w.desk(['quota', '--end'], { env })).stdout, 'ended\n');
+    assert.equal(existsSync(path), false);
+    assert.equal((await w.desk(['quota', '--end'], { env })).stderr, 'desk: there is no word to use up the quota\n');
+    for (const args of [[], ['--spend-until', '2020-01-01T09:00'], ['--end', '--spend-until', local]]) {
+      assert.equal((await w.desk(['quota', ...args], { env })).status, 2, args.join(' '));
+    }
+  });
 
   it('decide --end deletes only its own words and names the started requests that are not done', async () => {
     const w = world();

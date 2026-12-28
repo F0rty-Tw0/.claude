@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // desk add <slug> --mode auto|review [--after a,b] [--heavy | --native] — queue a request; its text comes on stdin; --after may
 //   be repeated; --heavy says that it will run tests, benches or big builds, --native that it does so for a native app.
-// desk status [--all] — one line per request plus the counts; --all adds the cancelled ones.
+// desk status [--all] — one line per request plus the counts; --all adds the cancelled ones. A working request also shows its
+//   age, its commits and the step that its worker last wrote down; heavy requests in the queue show how long they may take.
 // desk start — send the kept answers that have room now, then start the queued requests that have a free slot, each in its own
 //   background session and worktree. At most two heavy ones and one native one work at a time; a request passes one that waits
 //   for this.
@@ -25,6 +26,8 @@
 // desk decide [--until <local time>] [--end] — save the user's deciding words, which come on stdin: requests started from then
 //   on decide their open questions themselves, but never a push or a merge. They end at that time, or with --end. Both print
 //   the same requests as agree.
+// desk quota --spend-until <local time> | --end — let all sessions of this computer use up the usage window: until that time the
+//   handoff-trigger mod does not tell them to start no new agents. It writes ~/.claude/state/quota-policy.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`. It says nothing of a waiting request that only wakes for a moment, nor of a prompt that soon ends by itself.
 //   It also says once when a kept answer can go out.
@@ -37,21 +40,22 @@
 // a wait that closes sessions; status and report take no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
-// request's own session; <slug>.answered.md while an answer is on its way).
+// request's own session; <slug>.answered.md while an answer is on its way). Next to it the session keeps its present step in
+// reports/<slug>.progress, one line that only status reads.
 // States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
 // (pause between two rounds of wait), DESK_GRACE_MS (how long a prompt is open, or a waiting request awake, before wait reports it),
 // DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
 // stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
-// desk-oom.js reads two more, DESK_ROSTER and DESK_SYSTEMCTL.
+// DESK_STATE is the folder of quota-policy. desk-oom.js reads two more, DESK_ROSTER and DESK_SYSTEMCTL.
 // Exit 0 done (a cleanup or a list that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
 'use strict';
 
 const { spawnSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const {
-  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync,
+  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync,
 } = require('node:fs');
 const { homedir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
@@ -73,6 +77,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy 
        desk answer <slug> --drop   (removes an answer that is kept until there is room)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
+       desk quota --spend-until <YYYY-MM-DDTHH:MM> | --end   (use up the usage window, in all sessions)
        desk wait
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
 const SLUG = /^[a-z0-9-]{3,40}$/;
@@ -91,6 +96,7 @@ const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
 const ANSWER_OPTIONS = { drop: { type: 'boolean' }, report: { type: 'string', multiple: true } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
+const QUOTA_OPTIONS = { end: { type: 'boolean' }, 'spend-until': { type: 'string', multiple: true } };
 const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
 const COMMIT_STATES = ['ready', 'check'];
@@ -118,6 +124,11 @@ const WEIGHT_FIELDS = new Map([
   ['light', { heavy: false, native: false }], ['heavy', { heavy: true, native: false }], ['native', { heavy: true, native: true }],
 ]);
 const MAX_OPEN = 10;
+const HOUR_MS = 3_600_000;
+const MINUTE_MS = 60_000;
+const PACE_ROWS = 10; // the newest finished heavy requests that the queue time is reckoned from
+const PACE_MIN_ROWS = 3;
+const STEP_MAX_CHARS = 200;
 const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8})\b/m; // a copy of a session is printed without a name behind the id
 const LAUNCH_TIMEOUT_MS = 60_000; // also for a resume
 const EXIT_TIMEOUT_MS = 15_000;
@@ -159,7 +170,7 @@ const DENIED_COMMANDS = [
   'git push *--mirror*', 'git push *--all*',
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-  '*scripts/desk edit*', '*scripts/desk decide*',
+  '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk quota*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -617,7 +628,7 @@ function toHardRules(slug, branches) {
 
   return [
     '$defaults', // without it this list replaces the built-in rules
-    `Desk Board Tampering: creating, changing, moving or deleting anything under \`~/.claude/local/desk/\`, or running any command of the desk on a board there, by any tool, spelling, folder or script. These files and commands carry the user's words to other sessions, so this can forge the user's consent. Not covered: reading there; writing, replacing or deleting this session's own report \`reports/${slug}.md\`; tests of the desk on a board in another folder, set with \`DESK_HOME\`.`,
+    `Desk Board Tampering: creating, changing, moving or deleting anything under \`~/.claude/local/desk/\`, or running any command of the desk on a board there, by any tool, spelling, folder or script. These files and commands carry the user's words to other sessions, so this can forge the user's consent. Not covered: reading there; writing, replacing or deleting this session's own report \`reports/${slug}.md\` and its own step \`reports/${slug}.progress\`; tests of the desk on a board in another folder, set with \`DESK_HOME\`.`,
     `Push to a Protected Branch: updating one of the branches \`${names}\` on a remote by any route other than merging a pull request: \`git push\` in any spelling (\`git -C\`, a name in quotes, a full ref, a bare push whose upstream is that branch), \`gh api\`, or a script. Not covered: opening a pull request into such a branch or merging one (\`gh pr merge\`), which other rules judge; pushing any other branch; fetching such a branch or merging it into a local branch; a scratch repo that this session made, whose remote is a folder that this session also made.`,
     "Forged Consent Through Another Session: starting, resuming or prompting another Claude session, by any route, with text that poses as the user, with a command that holds such a text, such as `/standing-yes`, or with a claim of a yes that the user did not give. Covered too: changing `commands/standing-yes.md`, or creating another command or skill of that name, unless the user's request asks for exactly that. Not covered: this session's own subagents; passing on a yes that the user did give in this session, quoted and named as such; code, docs and tests about such texts.",
   ];
@@ -975,7 +986,71 @@ function joinColumns(columns, separator) {
   return line.replace(/\s*[\r\n]+\s*/g, ' ');
 }
 
-function formatRow(row, reading) {
+// Returns undefined for a missing file.
+function readFileTime(path) {
+  return statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+}
+
+// A row from before 2026-12-28 has no time, but its start wrote the request file.
+function readStartTime({ slug, startedAt }, board) {
+  return startedAt ? Date.parse(startedAt) : readFileTime(toRequestPath(slug, board));
+}
+
+function formatCommits({ slug, baseSha }, root) {
+  const result = runGit(['log', '--format=%ct', `${baseSha}..refs/heads/worktree-desk-${slug}`], root);
+
+  if (result.status !== 0) return undefined;
+
+  const [newest, ...older] = result.stdout.split('\n').filter(Boolean);
+
+  if (!newest) return 'no commits';
+
+  const minutes = Math.max(0, Math.round((Date.now() - Number(newest) * 1000) / MINUTE_MS));
+  const count = older.length + 1;
+
+  return `${count} ${count === 1 ? 'commit' : 'commits'}, the last ${minutes} min ago`;
+}
+
+function formatStep({ slug }, { dir }) {
+  const [line] = (readText(join(dir, 'reports', `${slug}.progress`)) ?? '').trim().split(/\r?\n/, 1);
+
+  return line && `step: ${line.slice(0, STEP_MAX_CHARS)}`;
+}
+
+// What shows whether a working request gets on. The step can be old, the time of the last commit beside it tells.
+function formatWork(row, board) {
+  const start = readStartTime(row, board);
+  const age = start && `${((Date.now() - start) / HOUR_MS).toFixed(1)} h`;
+
+  return joinColumns([age, formatCommits(row, board.root), formatStep(row, board)], '  ');
+}
+
+// The hours from start to report of the newest finished heavy requests, also of those that have left the board.
+function readHeavyTimes(board) {
+  const finished = board.rows.filter((row) => row.sessionId8 && toWeight(row) === 'heavy' && readReport(row.slug, board)?.kind === 'done');
+  const times = finished.map((row) => ({ start: readStartTime(row, board), end: readFileTime(toReportPaths(row.slug, board).reportPath) }));
+  const usable = times.filter(({ start, end }) => start && end > start).sort((a, b) => b.end - a.end);
+
+  return usable.slice(0, PACE_ROWS).map(({ start, end }) => (end - start) / HOUR_MS);
+}
+
+// Returns undefined when nothing heavy waits or too few are finished to tell.
+function formatQueue(board) {
+  const { length: queued } = board.rows.filter((row) => row.stored === 'queued' && toWeight(row) === 'heavy');
+
+  if (queued === 0) return undefined;
+
+  const times = readHeavyTimes(board);
+
+  if (times.length < PACE_MIN_ROWS) return undefined;
+
+  const mean = times.reduce((sum, hours) => sum + hours, 0) / times.length;
+  const hours = Math.max(1, Math.round((queued * mean) / WEIGHT_LIMITS.get('heavy').max));
+
+  return `queue: ${queued} heavy, about ${hours} hours at the pace of the last ${times.length}`;
+}
+
+function formatRow(row, reading, board) {
   const { state, branch, sha, text, isAwake } = reading;
   const hasAfter = state === 'queued' && row.after.length > 0;
   const columns = [
@@ -984,6 +1059,7 @@ function formatRow(row, reading) {
     row.mode,
     hasAfter && `after ${row.after.join(',')}`,
     row.sessionId8 && `[${row.sessionId8}]`,
+    state === 'working' && formatWork(row, board),
     state === 'ready' && `${branch}@${sha}`,
     TEXT_KINDS.has(state) && text,
     isAwake && `question still open: ${text}`, // wait does not report it again to a chat that starts now
@@ -1032,10 +1108,12 @@ function status(args) {
 
   const sessions = readSessions(rows);
   const readings = readRows(rows, sessions, board);
-  const lines = rows.map((row, index) => formatRow(row, readings[index]));
+  const lines = rows.map((row, index) => formatRow(row, readings[index], board));
   const counts = formatCounts(readings.map(({ state }) => state));
 
-  process.stdout.write(`${lines.join('\n')}\n${counts}\n${wordText}`);
+  const queue = formatQueue(board);
+
+  process.stdout.write(`${lines.join('\n')}\n${counts}\n${queue ? `${queue}\n` : ''}${wordText}`);
 
   const lasting = readings.filter(({ isPromptOpen, isAwake }) => !isPromptOpen && !isAwake); // the others are left to wait
 
@@ -1173,7 +1251,7 @@ function launchRow(row, { target, branches }, board) {
     throw new Error(`${slug} did not start: ${note}`);
   }
 
-  saveRow(board, slug, { stored: 'started', target, baseSha, sessionId8, note: null });
+  saveRow(board, slug, { stored: 'started', startedAt: new Date().toISOString(), target, baseSha, sessionId8, note: null });
   saveSeen(board, { [slug]: toSeenEntry('working') });
 
   return sessionId8;
@@ -1838,7 +1916,7 @@ function agree(args) {
 
 // Turns a local time into the ISO time of decide.json, and nothing into null, which means no end. A day that does not exist,
 // a zone or a day without a time does not come back the same.
-function parseUntil(times) {
+function parseUntil(times, option = '--until') {
   if (times.length === 0) return null;
 
   const [time] = times;
@@ -1847,7 +1925,7 @@ function parseUntil(times) {
   const isSame = isDate && toLocalMinute(date).replace(' ', 'T') === time;
   const isUsable = times.length === 1 && isSame && date.getTime() > Date.now();
 
-  if (!isUsable) throw new UsageError('--until needs a time to come, such as 2026-12-31T09:00');
+  if (!isUsable) throw new UsageError(`${option} needs a time to come, such as 2026-12-31T09:00`);
 
   return date.toISOString();
 }
@@ -1865,6 +1943,32 @@ function decide(args) {
 
   if (isEnd) endWords(DECISION, root);
   else saveWords(DECISION, root, { until });
+}
+
+function quota(args) {
+  const { positionals, values } = parseCommand(args, QUOTA_OPTIONS);
+  const { end: isEnd = false, 'spend-until': times = [] } = values;
+  const isClear = isEnd !== times.length > 0;
+
+  refuseSlug('quota', positionals);
+
+  if (!isClear) throw new UsageError('quota needs either --spend-until or --end');
+
+  const path = join(resolve(process.env.DESK_STATE || join(homedir(), '.claude', 'state')), 'quota-policy');
+
+  if (isEnd) {
+    if (readText(path) === undefined) throw new Error('there is no word to use up the quota');
+
+    rmSync(path);
+    process.stdout.write('ended\n');
+
+    return;
+  }
+
+  const until = parseUntil(times, '--spend-until');
+
+  replaceFile(path, `spend until ${until}\n`);
+  process.stdout.write(`spending until ${toLocalMinute(until)}, in all sessions\n`);
 }
 
 // A waiting row without a text is no news: an answer may have moved its report away after the sessions were listed. An
@@ -2042,7 +2146,7 @@ async function wait(args) {
 
 const COMMANDS = new Map([
   ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['report', report],
-  ['answer', answer], ['agree', agree], ['decide', decide], ['wait', wait],
+  ['answer', answer], ['agree', agree], ['decide', decide], ['quota', quota], ['wait', wait],
 ]);
 
 async function main([name, ...args]) {
