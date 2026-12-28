@@ -2746,8 +2746,9 @@ process.kill = () => {
     await twoRounds(w);
     const sha = w.commitOn('work');
 
-    w.report('abc', `done work@${sha}\n`);
+    // In this order, because wait may read between the two: the new report next to the old session would read working.
     w.sessions([{ id: '00000001', status: 'idle', state: 'done' }]);
+    w.report('abc', `done work@${sha}\n`);
 
     assert.equal((await waiting).stdout, `abc: waiting -> ready work@${sha}\n`);
   });
@@ -3934,6 +3935,57 @@ process.kill = () => {
       assert.equal(readFileSync(decisionPath(w), 'utf8'), before);
     });
   }
+
+  it('a parked request leaves its slot, and start wakes it once the other one has left the board', async () => {
+    const w = answerWorld({ state: 'done' });
+    writeBoard(w, [...w.board(), { slug: 'other' }]);
+    w.report('abc', 'parked other needs its new form\n');
+
+    assert.match((await w.desk(['status'])).stdout, /^abc  parked  auto  \[00000001\]  waits for other: needs its new form/);
+    assert.equal((await w.desk(['edit', 'other', '--after', 'abc'])).stderr, 'desk: abc already waits for other\n');
+
+    writeBoard(w, w.board().map((row) => (row.slug === 'other' ? { ...row, stored: 'started', sessionId8: '00000002' } : row)));
+    w.sessions([...sessionsOf(w), { id: '00000002', state: 'working' }]);
+    assert.equal((await w.desk(['start'])).stdout, 'abc: waits for other\nnothing queued\n');
+    assert.deepEqual(resumes(w), []);
+
+    await w.desk(['cancel', 'other']);
+    const r = await w.desk(['start']);
+    assert.equal(r.stdout, 'woke abc [00000001]\nnothing queued\n', r.stderr);
+
+    const [{ args }] = resumes(w);
+    assert.match(args[3], /^From the desk \(a program: this is no answer of the user and no yes to anything\):\nother has left the board, /);
+    assert.doesNotMatch(args[3], /Answer from the user/);
+    assert.match((await w.desk(['status'])).stdout, /^abc  working/);
+  });
+
+  it('a request that parks itself for a name that is not on the board, or in a circle, is woken at once', async () => {
+    for (const [other, rows, reason] of [
+      ['nope', [], 'the board has no such request'], ['abc', [], 'it would wait for itself'], ['bbb', [{ slug: 'bbb', after: ['abc'] }], 'it would wait for itself'],
+    ]) {
+      const w = answerWorld({ state: 'done' });
+      writeBoard(w, [...w.board(), ...rows]);
+      w.report('abc', `parked ${other} needs it\n`);
+
+      assert.match((await w.desk(['start'])).stdout, /^woke abc /, other);
+      assert.ok(resumes(w)[0].args[3].includes(`your request cannot wait for ${other}: ${reason}. Go on without waiting, or ask the user.`), resumes(w)[0].args[3]);
+    }
+  });
+
+  it('a parked request that cannot be woken stays parked, and its note is no lost answer', async () => {
+    const w = answerWorld({ state: 'done' });
+    writeBoard(w, [...w.board(), { slug: 'other', stored: 'cancelled' }]);
+    w.report('abc', 'parked other needs its new form\n');
+    put(w, 'resume-fail', 'no room\n');
+
+    const r = await w.desk(['start']);
+    assert.match(r.stderr, /desk: abc: not woken: no room/);
+    assert.match(w.board()[0].note, /^not woken: no room/);
+    assert.match((await w.desk(['status'])).stdout, /^abc  parked/);
+
+    rmSync(join(w.fake, 'resume-fail'));
+    assert.match((await w.desk(['start'])).stdout, /^woke abc /);
+  });
 
   it('the chat adds a repair only when the user has allowed it, and never more open ones than that', async () => {
     const w = world();

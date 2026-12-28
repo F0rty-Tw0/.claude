@@ -37,6 +37,19 @@ describe('deriveState', () => {
   }
 });
 
+describe('parked', () => {
+  const report = { kind: 'parked', slug: 'abc', text: 't' };
+  const read = (session, more = {}) => deriveState({ stored: 'started', session, isPromptOpen: false, report, isCommitGood: false, ...more });
+
+  it('reads parked once the turn has ended, also after the desk has closed the process', () => {
+    assert.deepEqual(['done', 'stopped', 'blocked'].map((session) => read(session)), ['parked', 'parked', 'parked']);
+    assert.deepEqual([read('working'), read(undefined), read('done', { isPromptOpen: true })], ['working', 'failed', 'waiting']);
+  });
+  it('takes no working slot, but counts as open', () => {
+    assert.deepEqual(countSlots(['parked', 'working']), { busy: 1, open: 2 });
+  });
+});
+
 describe('toTurnState', () => {
   const question = { kind: 'blocked', text: 'q' };
 
@@ -68,6 +81,7 @@ describe('isFinished', () => {
     [{ state: 'done' }, done, false], // closed already
     [{ status: 'idle', state: 'done' }, done, false],
     [undefined, done, false],
+    [idle, { kind: 'parked', slug: 'abc', text: 't' }, true], // nothing to do until the desk wakes it
     [idle, { kind: 'blocked', text: 'q' }, false],
     [idle, { kind: 'failed', text: 'r' }, false],
     [idle, { kind: 'unusable' }, false],
@@ -84,7 +98,8 @@ describe('parseReport', () => {
     assert.deepEqual(parseReport(`done worktree-desk-x@${SHA}\r\nsummary`), { kind: 'done', branch: 'worktree-desk-x', sha: SHA });
     assert.deepEqual(parseReport('\uFEFFblocked Which provider?\n'), { kind: 'blocked', text: 'Which provider?' });
     assert.deepEqual(parseReport('failed tests red'), { kind: 'failed', text: 'tests red' });
-    for (const bad of ['', 'done', 'done b@abc', `done b@${SHA} extra`, 'blocked', 'Done b', ` done b@${SHA}`, 'All good!']) {
+    assert.deepEqual(parseReport('parked login-fix needs its new form'), { kind: 'parked', slug: 'login-fix', text: 'waits for login-fix: needs its new form' });
+    for (const bad of ['', 'parked', 'parked login-fix', 'parked Login needs it', 'done', 'done b@abc', `done b@${SHA} extra`, 'blocked', 'Done b', ` done b@${SHA}`, 'All good!']) {
       assert.equal(parseReport(bad), undefined, JSON.stringify(bad));
     }
   });

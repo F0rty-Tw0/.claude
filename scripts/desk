@@ -5,7 +5,7 @@
 //   user's word, see repairs, and fails while as many repairs are open as that allows.
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones. A working request also shows its
 //   age, its commits and the step that its worker last wrote down; heavy requests in the queue show how long they may take.
-// desk start — send the kept answers that have room now, then start the queued requests that have a free slot, each in its own
+// desk start — send the kept answers that have room now, wake the parked requests whose wait is over, then start the queued requests that have a free slot, each in its own
 //   background session and worktree. At most two heavy ones and one native one work at a time; a request passes one that waits
 //   for this.
 // desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note] — change what a
@@ -106,13 +106,13 @@ const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const REPAIRS_OPTIONS = { end: { type: 'boolean' }, limit: { type: 'string', multiple: true } };
 const QUOTA_OPTIONS = { end: { type: 'boolean' }, 'spend-until': { type: 'string', multiple: true } };
 const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
-const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
+const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'parked', 'ready', 'failed', 'queued', 'cancelled'];
 const COMMIT_STATES = ['ready', 'check'];
 const COMMIT = /^[0-9a-f]{40}$/;
 const REPORT_ID = /^[0-9a-f]{12}$/; // the start of the hash of a report
 const MERGE_LINE = /^(Merged|Not merged):/m; // a report without one says that there is nothing to merge
 // The states printed with a text, each with the report kind that text may come from.
-const TEXT_KINDS = new Map([['waiting', 'blocked'], ['failed', 'failed']]);
+const TEXT_KINDS = new Map([['waiting', 'blocked'], ['failed', 'failed'], ['parked', 'parked']]);
 const LIVE_SESSIONS = ['working', 'blocked'];
 // A session's turn also ends for a moment during a handoff, so wait reports these only when two rounds in a row read them.
 const BRIEF_STATES = ['stalled', 'failed'];
@@ -132,6 +132,7 @@ const WEIGHT_FIELDS = new Map([
   ['light', { heavy: false, native: false }], ['heavy', { heavy: true, native: false }], ['native', { heavy: true, native: true }],
 ]);
 const MAX_OPEN = 10;
+const FROM_DESK = 'From the desk (a program: this is no answer of the user and no yes to anything):';
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
 const PACE_ROWS = 10; // the newest finished heavy requests that the queue time is reckoned from
@@ -964,17 +965,29 @@ function parseEdit(args) {
   return edited;
 }
 
-// Whether a queued request waits for the other one, directly or through other queued requests.
+// The requests that this one waits for: a queued one by its order, a started one by a report that parks it.
+function findWaits({ slug, stored, after }, board) {
+  if (stored === 'queued') return after;
+  if (stored !== 'started') return [];
+
+  const report = readReport(slug, board);
+
+  return report?.kind === 'parked' ? [report.slug] : [];
+}
+
+// Whether a request waits for the other one, directly or through other requests.
 function isBehind(slug, other, board, visited = new Set()) {
   const row = board.rows.find((item) => item.slug === slug);
-  const isOpen = row.stored === 'queued' && !visited.has(slug);
 
-  if (!isOpen) return false;
-  if (row.after.includes(other)) return true;
+  if (!row || visited.has(slug)) return false;
+
+  const waits = findWaits(row, board);
+
+  if (waits.includes(other)) return true;
 
   visited.add(slug);
 
-  return row.after.some((name) => isBehind(name, other, board, visited));
+  return waits.some((name) => isBehind(name, other, board, visited));
 }
 
 function refuseOrder(slug, after, board) {
@@ -1343,6 +1356,7 @@ function start(args) {
   refuseSlug('start', positionals);
   withBoard(findRoot(), (board) => {
     sendKept(board); // first: these requests are further than the queued ones
+    wakeParked(board);
     startQueued(board);
   });
 }
@@ -1596,9 +1610,10 @@ function describeResume(result, id) {
 }
 
 // Returns undefined when the row's own session took the text. Any option besides these two would make a copy of it.
-function resumeSession({ slug, sessionId8 }, sessionId, text, board) {
+function resumeSession({ slug, sessionId8 }, sessionId, { text, isFromDesk = false }, board) {
   const folder = `${toSlashes(board.root)}/${toWorktreeFolder(slug)}`;
-  const prompt = `Answer from the user:\n${text}\n\nWork folder of this request: ${folder}. When you are in another folder, enter it with EnterWorktree before anything else.`;
+  const head = isFromDesk ? FROM_DESK : 'Answer from the user:';
+  const prompt = `${head}\n${text}\n\nWork folder of this request: ${folder}. When you are in another folder, enter it with EnterWorktree before anything else.`;
   const timeout = Number(process.env.DESK_RESUME_TIMEOUT_MS || LAUNCH_TIMEOUT_MS);
   const result = runClaude(['--bg', '--resume', sessionId, prompt], board.root, timeout);
   const id = readSessionId(result);
@@ -1660,7 +1675,7 @@ function judgeKept(row, sessions, board) {
 
 // Returns undefined when the answer was delivered, else why not and what there is to undo. A kept answer leaves the row
 // before the resume, so that it is never sent twice.
-function deliverAnswer(row, pid, { text, reportHash }, board) {
+function deliverAnswer(row, pid, { text, reportHash, isFromDesk }, board) {
   const { slug } = row;
   const done = { hadReport: false };
 
@@ -1678,7 +1693,7 @@ function deliverAnswer(row, pid, { text, reportHash }, board) {
 
     saveRow(board, slug, { note, answer: undefined });
 
-    const failure = resumeSession(row, sessionId, text, board);
+    const failure = resumeSession(row, sessionId, { text, isFromDesk }, board);
 
     return failure && { ...done, ...failure };
   } catch (error) {
@@ -1741,7 +1756,7 @@ function sendAnswer(row, session, answer, board) {
   tryStep(() => saveRow(board, slug, { note: null }));
   tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
   spareDaemon();
-  process.stdout.write(`answered ${slug} [${sessionId8}]\n`);
+  process.stdout.write(`${answer.isFromDesk ? 'woke' : 'answered'} ${slug} [${sessionId8}]\n`);
 
   return undefined;
 }
@@ -1842,6 +1857,68 @@ function sendKept(board) {
 
     saveRow(board, slug, { note, answer: undefined });
     process.stderr.write(`desk: ${slug}: ${note}\n`);
+  }
+}
+
+// Returns why the parked request still waits, undefined when it can go on. A wait for a name that is not on the board, or in
+// a circle, would never end, so the worker hears of it at once.
+function findParkObstacle(row, report, sessions, board) {
+  const { slug } = row;
+  const other = board.rows.find((item) => item.slug === report.slug);
+  const isEndless = !other || report.slug === slug || isBehind(report.slug, slug, board);
+  const isPending = !isEndless && other.stored !== 'cancelled';
+
+  return isPending ? `waits for ${report.slug}` : findAnswerLimit(row, sessions, board);
+}
+
+function toWakeText({ slug }, { slug: otherSlug }, board) {
+  const other = board.rows.find((item) => item.slug === otherSlug);
+  const isOver = otherSlug !== slug && other?.stored === 'cancelled';
+
+  if (isOver) return `${otherSlug} has left the board, so your request no longer waits for it. Look at what it left, such as its report and the newest target branch, and go on.`;
+
+  return `your request cannot wait for ${otherSlug}: ${other ? 'it would wait for itself' : 'the board has no such request'}. Go on without waiting, or ask the user.`;
+}
+
+function wakeParked(board) {
+  const rows = board.rows.filter(({ slug, stored }) => stored === 'started' && readReport(slug, board)?.kind === 'parked');
+
+  for (const row of rows) {
+    const { slug, sessionId8, answer: kept } = row;
+    const reportHash = hashReport(slug, board); // before the report is read, so that a newer one is noticed
+    const report = readReport(slug, board);
+    const sessions = listSessions(); // again for each one, because the one before may have woken a session
+    const session = sessions.get(sessionId8);
+    const isAsleep = session !== undefined && session.status !== 'waiting' && !isAtWork(session, report);
+
+    if (kept || !isAsleep || report?.kind !== 'parked') continue;
+
+    const obstacle = findParkObstacle(row, report, sessions, board);
+
+    if (obstacle) {
+      process.stdout.write(`${slug}: ${obstacle}\n`);
+      continue;
+    }
+
+    const text = toWakeText(row, report, board);
+    const note = tryWake(row, session, { text, reportHash, isFromDesk: true }, board);
+
+    if (!note) continue;
+
+    saveRow(board, slug, { note });
+    process.stderr.write(`desk: ${slug}: ${note}\n`);
+  }
+}
+
+// Returns why the request was not woken. It stays parked, and the next start tries again. The chat takes a note that starts
+// with `answer not` for lost words of the user, so this one has another start.
+function tryWake(row, session, message, board) {
+  try {
+    const note = sendAnswer(row, session, message, board);
+
+    return note?.replace(/^answer not delivered/, 'not woken');
+  } catch (error) {
+    return `not woken: ${error.message}`;
   }
 }
 
