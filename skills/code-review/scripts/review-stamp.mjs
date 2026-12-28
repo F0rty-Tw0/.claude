@@ -34,12 +34,13 @@ const isDirtyLine = (line) => {
 
 const hasDirt = (porcelain) => porcelain.split('\n').filter((line) => line !== '').some(isDirtyLine);
 
-// The PR body's `- Review:` line records this review's own verdict, written after the stamp.
-const REVIEW_LINE = /^- Review:.*$/gm;
+// The Review and Full check lines (`- Review:` in a PR body, `**Review:**` in the proof template) record results that
+// come after the review, so after the stamp.
+const LATER_LINE = /^(?:- (?:\*\*)?|\*\*)(Review|Full check)(?:\*\*)?:.*$/gm;
 
 const digestOf = (materials) => {
   const existing = materials.filter((file) => existsSync(file));
-  const hashes = existing.map((file) => sha256(readFileSync(file, 'utf8').replace(REVIEW_LINE, '- Review:')));
+  const hashes = existing.map((file) => sha256(readFileSync(file, 'utf8').replace(LATER_LINE, '- $1:')));
 
   return sha256(hashes.join('\n'));
 };

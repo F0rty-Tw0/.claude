@@ -97,9 +97,8 @@ describe('batched merges and gate reuse (H)', () => {
     assert.ok(sdd.includes('Their branches return after review and integrate through one `merge-batch`.'));
   });
 
-  test('flow batches merges at FINISH, gates EXECUTE on gate full, and keeps Batched merges before Handoff chain', () => {
+  test('flow batches merges at FINISH and keeps Batched merges before Handoff chain', () => {
     assert.ok(flow.includes('Several authorized branches from one run (lanes, parallel agents) → one `merge-batch` call, not one merge and gate each.'));
-    assert.match(flow, /^\| EXECUTE .*a repo with `\.claude\/gate\.json`: `gate full` green/m);
     const at = flow.indexOf('\n## Batched merges\n');
     assert.ok(at > 0 && at < flow.indexOf('\n## Handoff chain\n'));
     const section = flow.slice(at, flow.indexOf('\n## Handoff chain\n'));
@@ -109,6 +108,64 @@ describe('batched merges and gate reuse (H)', () => {
   test('finishing and proof.md reuse a cached gate', () => {
     assert.ok(read('skills/finishing-a-development-branch/SKILL.md').includes('`~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once)'));
     assert.ok(read('skills/code-review/references/proof.md').includes('that hit counts as the re-run'));
+  });
+});
+
+describe('review first, full check once after it', () => {
+  const openPr = read('skills/open-pr/SKILL.md');
+  const gate = openPr.match(/^### Step 0: Proof Gate$([\s\S]*?)^### Step 1/m)[1];
+  const item = (n) => gate.match(new RegExp(`^${n}\\. [\\s\\S]*?(?=^\\d\\. |^Updating a PR)`, 'm'))[0];
+  const pending = 'Full check: runs after this review';
+
+  test('open-pr reviews on touched tests, lint and guard tests; the full check is the one line that may wait', () => {
+    const review = item(2);
+    assert.match(review, /^2\. \*\*Independent review\*\*/);
+    for (const word of ['before/after pair', 'the tests the change touches', 'lint', 'guard tests', 'HEAD sha', 'every number printed this turn', `\`${pending}\``, 'no proof gap', '16 of 20 BLOCKs']) assert.ok(review.includes(word), word);
+    assert.doesNotMatch(review, /local CI done/);
+  });
+
+  test('open-pr runs the full check once, after the verdict and the last fix, on the merged tree', () => {
+    const full = item(4);
+    assert.match(full, /^4\. \*\*Full check, once\*\*/);
+    for (const word of ['APPROVE', 'skipped review', 'the last fix', '`gate full`', 'newest target branch', 'same tree', 'delta review of the fix', 'scratch worktree', 'under `flow --stacked`', 'no PR on red', 'needs no new review', 'the build, lint and all test files', 'Red on the target alone too', 'dismissed with evidence']) assert.ok(full.includes(word), word);
+    assert.match(item(5), /^5\. \*\*Trim for the body\*\*/);
+    assert.match(gate, /re-run Step 0 \(1–4\)/);
+    assert.match(openPr, /^- Full check: `<cmd>` → <result> @ <head sha> \+ <target sha>/m);
+    const stacked = read('skills/flow/references/stacked.md');
+    assert.doesNotMatch(stacked, /Step 0 \(1-3\)/);
+    assert.equal(stacked.split("open-pr Step 0 (1–4; the green slice gate is item 4's full check").length, 3);
+  });
+
+  test('the reviewer takes the waiting full check as complete, and nothing else', () => {
+    const sentence = `The line "${pending}" is no proof gap in a PR text sent for review, for a new PR or for new commits on an open one; in the body published on GitHub it must hold a result. All other proof of a PR text is still needed: the touched tests, lint and guard tests with a result.`;
+    const step = read('skills/code-review/references/proof.md').split('\n').find((line) => line.startsWith('3. **Re-run**'));
+    assert.ok(step.includes(sentence));
+    const rule = read('skills/code-review/SKILL.md').split('\n').find((line) => line.startsWith('- **Proof is re-run, not read.**'));
+    assert.ok(rule.includes(`"${pending}" is not one in a PR text sent for review`));
+    assert.match(read('skills/code-review/templates/pr-proof.md'), /^\*\*Full check:\*\* runs after this review \| /m);
+  });
+
+  test('flow gates EXECUTE on the touched tests and REVIEW on the full check', () => {
+    const lines = read('skills/flow/SKILL.md').split('\n');
+    const execute = lines.find((line) => line.startsWith('| EXECUTE'));
+    const review = lines.find((line) => line.startsWith('| REVIEW'));
+    assert.match(execute, /`build` exit 0/);
+    assert.match(execute, /the tests the change touches, lint and the guard tests/);
+    assert.match(execute, /a repo with `\.claude\/gate\.json`: `gate task` green/);
+    assert.doesNotMatch(execute, /gate full|full project test suite/);
+    assert.match(review, /after the last fix, the full check green once, as open-pr Step 0 item 4 runs it/);
+  });
+});
+
+describe('no second full check elsewhere', () => {
+  test('a plan has no full-suite task, and finishing leaves the full check to the option chosen', () => {
+    assert.ok(read('skills/plan/references/task-format.md').includes('The full suite is in no task: it runs once, after the final review and the last fix (skill:open-pr Step 0 item 4)'));
+    const finishing = read('skills/finishing-a-development-branch/SKILL.md');
+    assert.ok(finishing.includes('A green full check of this HEAD from this session, alone or merged with the newest base, counts: go on.'));
+    assert.ok(finishing.includes('The full check then runs once, inside the option chosen in step 4, as skill:open-pr Step 0 item 4 defines it'));
+    assert.ok(finishing.includes('no merge or PR on a red suite'));
+    assert.ok(finishing.includes('Once its Step 0 holds (review, then the full check), `git push -u origin <feature>`'));
+    assert.doesNotMatch(read('skills/dispatching-parallel-agents/SKILL.md'), /Run the full suite/);
   });
 });
 

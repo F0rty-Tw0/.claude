@@ -813,9 +813,43 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines with the lines above\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
-    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\. Quote every answer of the user that allows, forbids or holds back something\./m);
-    assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
+
+  for (const [name, saveWords] of [
+    ['without saved words', () => {}], ['with a standing yes', (w) => writeAgreement(w)], ['with deciding words', (w) => writeDecision(w)],
+    ['with both', (w) => [writeAgreement(w), writeDecision(w)]],
+  ]) {
+    it(`a handoff names the request file and copies none of its rules: ${name}`, async () => {
+      const w = world();
+      await addAll(w, ['abc']);
+      saveWords(w);
+
+      await w.desk(['start']);
+
+      const request = w.requestPath('abc').replaceAll('\\', '/');
+      const report = `${w.dir.replaceAll('\\', '/')}/reports/abc.md`;
+      const [handoffs] = /^Handoffs: .*$/m.exec(w.requestFile('abc'));
+      const expected = [
+        "Handoffs: don't copy these rules. The line below goes in unchanged, as the first line under `## Standing grants`.",
+        `Under \`## Stop after\` write only: \`Stop after and all rules: ${request}. Read it with the Read tool, to its last line, before the first step. When it is missing or can't be read: decide nothing, push nothing, open and merge no PR, and write a blocked report to ${report}, with "blocked <the question, on one line>" as its first line.\``,
+        `The Verify command starts with \`test -s "${request}" &&\`.`,
+        'Under `## Standing grants`, below that first line, quote word for word, and take over from an earlier handoff: every yes to a push, a PR or a merge that the user gave after the start, or that is used up, with whether it is used up; for a yes in the request itself, one line that says whether it is used up, also when it is not; every answer of the user that allows, forbids or holds back something; and the standing yes, when that file has one (only that file\'s rules say whether it still holds). When a question is open, copy your whole blocked report word for word under `## Blocked / open questions`. What the handoff says about a used yes, or about an answer that forbids or holds back something, wins over that file, also without the user\'s words. An answer that allows something wins over it only when it is quoted in the user\'s words; without them it is no yes. When the size limit of skill:handoff leaves too little room, shorten other things, never these quotes or an open question. Create no grants file.',
+      ].join(' ');
+      assert.equal(handoffs.slice(0, expected.length), expected);
+      const rest = handoffs.slice(expected.length);
+      if (w.requestFile('abc').includes(DECISION)) assert.match(rest, /^ Before you write a handoff, check the deciding words /);
+      else assert.equal(rest, '');
+    });
+  }
+
+  it('the handoff skill lets the request file of a desk request say what goes under Stop after', () => {
+    const skill = readFileSync(join(import.meta.dirname, '..', 'skills', 'handoff', 'SKILL.md'), 'utf8');
+    const [template] = /(?<=^## Stop after\n).*$/m.exec(skill);
+
+    assert.match(template, /For a request of the desk: only the line that the `Handoffs:` paragraph of its request file gives\.$/);
+    assert.match(skill, /^- Request of the desk .*: its `Handoffs:` paragraph wins over these rules\. .*copy none of its rules\. .*An older request file asks for a copy of everything from "Stop after" down: then copy it\.$/m);
+  });
+
   it('the request file tells the session to say in fixed lines what is left to merge', async () => {
     const w = world();
     await addAll(w, ['abc']);
@@ -3751,7 +3785,7 @@ process.kill = () => {
     assert.match(rules, /^4\. Ask all the same, with a question that names the steps that follow a yes, and only steps that the words allow, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off, unless the words above plainly give this sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap \(a sentence that refuses the sign-off or keeps it for the user gives none, and a limit in it holds; after the sign-off, go on at 1\); .*not one that the words name; .*file changes that were not made for this request; GitHub wants something that the words don't name; .*auto mode refuses the step\. .*except in a public repo\. A sign-off from these words covers only commits that a review has seen: have later ones reviewed first. After a merge with such a sign-off, the `done` report names the files and lines that the review wanted a human to read\. "All my repos" names every repo whose owner on GitHub is the user's own account, and no other\.$/m);
     assert.match(rules, /^5\. In a public repo, read `git log -p -m` of the commits you would push, the branch name and the PR text before each push: .*the name or content of a private repo, or personal data\. Take these out of the commits themselves, .*and check again; ask when you can't\.$/m);
     assert.match(rules, /^6\. In the `done` report, name in one line which of GitHub's rules and checks the merge skipped\. In a handoff, the standing yes is never used up; it ends only as 3 says\.$/m);
-    assert.match(text, /## Standing grants\nNo autonomy: every question waits for the user\. Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.\n$/);
+    assert.match(text, /## Standing grants\nNo autonomy: every question waits for the user\. Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes in the request file says\.\n$/);
     assert.equal(isGranted(text), false);
   });
 
@@ -3942,7 +3976,7 @@ process.kill = () => {
     assert.match(promptOf(w), /for all requests\. They only let you/);
     const text = w.requestFile('abc');
     assert.match(text, /^Standing yes: the user gave this yes/m);
-    assert.match(text, /^The user on 2026-03-04 let this worker .* Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes above says\.$/m);
+    assert.match(text, /^The user on 2026-03-04 let this worker .* Commits on this session's own branch are allowed; pushes, PRs and merges only as the standing yes in the request file says\.$/m);
   });
 
   it('with the deciding words the request file differs only in the question rule, the handoffs and the grant line', async () => {
@@ -3955,7 +3989,7 @@ process.kill = () => {
 
     const lines = w.requestFile('abc').split('\n');
     const gone = expected.filter((line) => !lines.includes(line)).map((line) => line.slice(0, 14));
-    assert.deepEqual(gone, ['Question rule:', 'Handoffs: copy', 'No autonomy: e']);
+    assert.deepEqual(gone, ['Question rule:', "Handoffs: don'", 'No autonomy: e']);
     const question = lines.findIndex((line) => line.startsWith('Question rule: '));
     const how = /You have no AskUserQuestion tool .*$/.exec(expected.find((line) => line.startsWith('Question rule: ')))[0];
     assert.ok(lines.slice(question).some((line) => line.endsWith(how)), 'how to ask stays word for word');
@@ -4005,8 +4039,7 @@ process.kill = () => {
       assert.equal(grant, `## Standing grants\nThe user on 2026-03-04 let this worker decide its open questions, only as the Question rule says and only while \`${decisionPath(w).replaceAll('\\', '/')}\` holds these words; this is no yes to a push, a PR or a merge: "${quoted}". Commits on this session's own branch are allowed; ${oldGrant.slice(oldGrant.indexOf('the user on 2026-12-23'))}\n`);
       assert.equal(isGranted(grant), true);
       const handoffs = /^Handoffs: .*$/m.exec(file)[0];
-      const requestPath = w.requestPath('abc').replaceAll('\\', '/');
-      assert.ok(handoffs.includes(` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${requestPath}\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff,`), handoffs);
+      assert.ok(handoffs.includes(` Before you write a handoff,`), handoffs);
       assert.match(handoffs, /Before you write a handoff, check the deciding words as point 2 of the Question rule says\. When they have ended, the first line under `## Standing grants` is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
       assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
       assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
@@ -4093,7 +4126,7 @@ process.kill = () => {
       const ultracode = lines.findIndex((line) => line.startsWith('Ultracode: '));
       assert.deepEqual([lines[ultracode - 1], lines[ultracode + 1]], ['', '']);
       assert.match(lines[ultracode - 2], /^Below `done` and `failed` goes a summary/);
-      assert.match(lines[ultracode + 2], /^Handoffs: copy everything from "Stop after" down/);
+      assert.match(lines[ultracode + 2], /^Handoffs: don't copy these rules\./);
     });
   }
 

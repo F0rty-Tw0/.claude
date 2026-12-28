@@ -39,6 +39,20 @@ const cases = [
   ['inline body opening with the heading', 'gh pr create --draft --title x --body "## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\nblockers: ..."', ALLOW],
   ['edit body with proof', 'gh pr edit 5 --body "x\n## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\nok"', ALLOW],
   ['--body= form with proof', 'gh pr create --body="x\n## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\nok"', ALLOW],
+  ['full check with its result', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: `make test` → 12 passed'), ALLOW],
+  ['full check not run on a draft', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: not run'), ALLOW],
+  ['prose that names the waiting line', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: the line "Full check: runs after this review" is gone'), ALLOW],
+  ['full check still waiting', heredocBody('## Proof\nNo screenshots: cli\n- Before: a\n- After: b\n- Full check: runs after this review'), BLOCK],
+  ['full check still waiting, bold', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n**Full check:** runs after this review'), BLOCK],
+  ['full check still waiting, bold word, colon outside', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- **Full check**: runs after this review'), BLOCK],
+  ['full check still waiting, value in backticks', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: `runs after this review`'), BLOCK],
+  ['full check still waiting, bold value', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: **runs after this review**'), BLOCK],
+  ['full check still waiting, checkbox', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- [ ] Full check: runs after this review'), BLOCK],
+  ['full check still waiting, table row', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n| Full check | runs after this review |'), BLOCK],
+  ['full check still waiting, whole line in backticks', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- `Full check: runs after this review`'), BLOCK],
+  ['full check still waiting, command named after it', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: runs after this review (`gate full` on HEAD)'), BLOCK],
+  ['full check still waiting, words after the quoted value', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: `runs after this review` once approved'), BLOCK],
+  ['full check still waiting in an edit', 'gh pr edit 5 --body "## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: runs after this review"', BLOCK],
   ['body file with proof', `gh pr create -t x --body-file ${okBody}`, ALLOW],
   ['--body-file= form', `gh pr create --body-file=${okBody}`, ALLOW],
   ['body file under ~', 'gh pr create --body-file ~/ok.md', ALLOW],
@@ -150,8 +164,10 @@ writeFileSync(join(dir, 'nopair.md'), '# t\n\n## Proof\nNo screenshots: cli\n- T
 // The proof template's text pair must pass on its own: screenshot table rows stripped so they can't carry it, and the
 // opt-out line a non-UI PR adds in their place.
 const template = readFileSync(new URL('../skills/code-review/templates/pr-proof.md', import.meta.url), 'utf8');
-const templateText = template.split('\n').filter((line) => !line.startsWith('|')).join('\n');
-writeFileSync(join(dir, 'template.md'), templateText.replace('## Proof\n', '## Proof\nNo screenshots: cli\n'));
+const templateText = template.split('\n').filter((line) => !line.startsWith('|')).join('\n').replace('## Proof\n', '## Proof\nNo screenshots: cli\n');
+writeFileSync(join(dir, 'waiting.md'), templateText);
+// A finished body: the full check has its result.
+writeFileSync(join(dir, 'template.md'), templateText.replace(/^(\*\*Full check:\*\*) .*$/m, '$1 `make test` → 12 passed'));
 const pairCases = [
   ['bullet lines', 'gh pr create --body "x\n## Proof\nNo screenshots: cli\n- Before: `cli x` → error\n- After: `cli x` → ok"', ALLOW],
   ['bold labels', 'gh pr create --body "x\n## Proof\nNo screenshots: cli\n**Before:** shot\n**After:** shot"', ALLOW],
@@ -179,6 +195,11 @@ const pairCases = [
   ['here-string without a pair', "gh pr create -F - <<< '## Proof'", BLOCK],
   ['printf without a pair', "printf '## Proof\\nNo screenshots: cli\\nok' | gh pr create -F -", BLOCK],
 ];
+test('the proof template with its waiting full check is refused', () => {
+  const { status, stderr } = run('gh pr create -F waiting.md');
+  assert.strictEqual(status, BLOCK, stderr);
+  assert.match(stderr, /Full check/);
+});
 for (const [name, command, expected] of pairCases) {
   test(`pair: ${expected === ALLOW ? 'allows' : 'blocks'}: ${name}`, () => {
     const { status, stderr } = run(command);

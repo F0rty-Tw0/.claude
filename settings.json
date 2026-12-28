@@ -52,15 +52,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"$HOME/.claude/hooks/read-hint.js\""
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
             "command": "node \"$HOME/.claude/hooks/pr-proof-guard.js\""
           }
         ]

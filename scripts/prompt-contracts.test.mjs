@@ -232,12 +232,49 @@ describe('Task 3.2 PR size cap', () => {
 describe('Retro A wait and gate reuse in agents', () => {
   it('executor waits with await-exit and leaves the gate to the lane', () => {
     const t = read('agents/executor.md');
-    for (const s of ['~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`', 'Never end your turn while the run is going',
+    for (const s of ['~/.claude/scripts/await-exit <log> 240', '`timeout: 270000`', 'again on exit 124, one wait per message', 'Never end your turn while the run is going',
       '`Gate: lane`', '`Check:`', "don't run `gate` yourself"]) assert.ok(t.includes(s), s);
   });
   it('code-reviewer reuses gate task as the proof re-run and waits with await-exit', () => {
     const t = read('agents/code-reviewer.md');
-    for (const s of ['`.claude/gate.json`', '`~/.claude/scripts/gate task`', 'cache hit', 'tree hash', '~/.claude/scripts/await-exit <log> 260']) assert.ok(t.includes(s), s);
+    for (const s of ['`.claude/gate.json`', '`~/.claude/scripts/gate task`', 'cache hit', 'tree hash', '~/.claude/scripts/await-exit <log> 240',
+      'again on exit 124, one wait per message']) assert.ok(t.includes(s), s);
+  });
+});
+
+describe('Review before the full check, and a scratch folder per agent', () => {
+  it('code-reviewer takes a full check that runs after the review as no proof gap', () => {
+    const line = read('agents/code-reviewer.md').split('\n').find((l) => l.startsWith('**Proof re-run.**'));
+    assert.ok(line.includes('The line "Full check: runs after this review" is no proof gap in a PR text sent for review, for a new PR or for new commits on an open one; in the body published on GitHub it must hold a result. All other proof of a PR text is still needed: the touched tests, lint and guard tests with a result.'));
+  });
+  for (const name of ['executor', 'code-reviewer']) {
+    it(`agents/${name}.md makes its own scratch folder and keeps the shared root clean`, () => {
+      const t = read(`agents/${name}.md`);
+      for (const s of ['`mktemp -d <scratchpad>/<name>-XXXX`', '`Scratch folder name:`', 'else the OS temp dir', 'put nothing there but your report in `reports/`']) assert.ok(t.includes(s), s);
+    });
+  }
+});
+
+describe('One guide for Rust style', () => {
+  const RUST = '~/.claude/skills/artification/references/rust.md';
+  for (const name of ['executor', 'designer', 'test-engineer']) {
+    it(`agents/${name}.md reads only rust.md for Rust`, () => {
+      assert.ok(read(`agents/${name}.md`).includes(`Rust: read only \`${RUST}\`. Skip for other languages.`));
+    });
+  }
+  it('quality-reviewer takes its Rust checklist from rust.md', () => {
+    assert.ok(read('agents/quality-reviewer.md').replace(/\s+/g, ' ').includes(`For Rust the checklist is the bullets of \`${RUST}\`, in order`));
+  });
+  it('rust.md stays short and lets the repo, rustfmt and clippy win', () => {
+    const t = read('skills/artification/references/rust.md');
+    assert.ok(t.length < 2600, `${t.length} characters`);
+    assert.match(t, /^# Rust Style\n\nThe repo's own rules, rustfmt and clippy win/);
+  });
+  it('artification sends Rust to rust.md alone', () => {
+    const t = read('skills/artification/SKILL.md');
+    assert.match(t.split('---')[1], /Rust.*references\/rust\.md/);
+    assert.match(t, /^\| Any Rust file\b.*`references\/rust\.md` alone/m);
+    assert.match(t, /^## Other languages \(C#, Lua, JS\)$/m);
   });
 });
 
