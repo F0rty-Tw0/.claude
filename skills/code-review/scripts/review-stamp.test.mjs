@@ -97,6 +97,18 @@ describe('FEATURE: review-stamp', () => {
       assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: false });
     });
 
+    it('WHEN only the Full check line got its result THEN case 1, unchanged', () => {
+      const dir = repo();
+      const { pr, report } = files();
+      writeFileSync(pr, 'body\n- Full check: runs after this review\n');
+      stamp(dir, head(dir), 'full', report, pr);
+      writeFileSync(pr, 'body\n- Full check: `gate full` → green\n');
+
+      const result = lookup(dir, 'main', pr);
+
+      assert.deepStrictEqual(pick(result, ['case', 'materialChanged']), { case: 1, materialChanged: false });
+    });
+
     it('WHEN a line after the Review line changed THEN case 1, changed', () => {
       const dir = repo();
       const { pr, report } = files();

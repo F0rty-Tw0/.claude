@@ -93,7 +93,7 @@ Review effort follows **blast radius**, not line count; claims are replaced by *
   - the rollback path (flag flip / revert / data repair)
   - the telemetry metric that would spike in a canary
   - the exact lines a human must deep-read — the agent cannot sign off on trunk alone
-- **Proof is re-run, not read.** A claim with no artifact, or one that fails to reproduce, is a proof gap (verdict row 2).
+- **Proof is re-run, not read.** A claim with no artifact, or one that fails to reproduce, is a proof gap (verdict row 2). "Full check: runs after this review" is not one before the PR is open (`references/proof.md` step 3).
 
 ## Output format
 

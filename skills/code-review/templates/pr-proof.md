@@ -1,5 +1,5 @@
 <!-- Full proof bundle for AI-assisted PRs. Every line needs real output, not adjectives. See references/proof.md.
-     In a PR body, open-pr (Step 3) puts only the compact Proof (before/after, verified, not verified, review); the rest of this stays out of the body. -->
+     In a PR body, open-pr (Step 3) puts only the compact Proof (before/after, verified, not verified, review, full check); the rest of this stays out of the body. -->
 
 
 ## Proof
@@ -8,6 +8,7 @@
 **Gate:** <flag name, default OFF, checked at file:line> | <none — why>
 **Rollback:** <flag OFF | revert deploy | needs data repair: …>
 **Review:** <verdict> — independent reviewer @ <head sha>. Human must deep-read: <file:line ranges | none (Leaf)>
+**Full check:** runs after this review | `<cmd>` → <result> (open-pr Step 0 item 4)
 
 ### Tests
 ```
