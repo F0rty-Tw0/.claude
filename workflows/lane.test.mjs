@@ -243,11 +243,12 @@ describe('FEATURE: lane.js', () => {
   it('11. WHEN a parallel lane asks for a review or a commit THEN the review gets every commit of the task and the commit is asked for as a hash only', async () => {
     const tasks = [t('A'), t('B', ['A'])];
     const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
-    const list = (label) => /`(git log [^`]*)`/.exec(roleText(calls, label))?.[1];
+    const lists = (label) => [...roleText(calls, label).matchAll(/`(git log [^`]*)`/g)].map((m) => m[1]);
+    const both = (range) => [`git log --cc --name-only --reverse --format='%h %s' ${range}`, `git log -p --cc --full-history --reverse ${range} -- <file>`];
 
-    assert.equal(list('review:A'), 'git log -p --cc --reverse c-A --not HEAD');
-    assert.equal(list('review:A#1'), 'git log -p --cc --reverse c2-A --not HEAD');
-    assert.equal(list('review:B'), 'git log -p --cc --reverse c-B --not HEAD b-A-fix1');
+    assert.deepEqual(lists('review:A'), both('c-A --not HEAD'));
+    assert.deepEqual(lists('review:A#1'), both('c2-A --not HEAD'));
+    assert.deepEqual(lists('review:B'), both('c-B --not HEAD b-A-fix1'));
     for (const label of ['impl:A', 'fix:A#1']) assert.ok(roleText(calls, label).includes('commit (`git rev-parse HEAD`, the hash only)'), roleText(calls, label));
   });
 
