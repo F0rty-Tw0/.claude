@@ -2,7 +2,7 @@ import type { EngineInterface, On, SessionRateLimit } from 'claude-code'
 
 import { grantsPointer, isGranted } from './boundary'
 import { activity } from './idle'
-import { DRAIN_AT, drainKinds, drainText, isResumable, isSpending, resetText, resumeText } from './limit'
+import { DRAIN_AT, drainKinds, drainText, isResumable, resetText, resumeText, spendingUntil, spendText } from './limit'
 
 // After the reset, so the window has refilled when the resume lands.
 const RESUME_DELAY_MS = 2 * 60_000
@@ -45,10 +45,15 @@ export function quota(on: On): void {
   on('session.measure', async ($, e, next) => {
     forgetRefilled(e.rateLimits)
     const now = await $.clock.now()
-    const unwarned = drainKinds(e.rateLimits, now).filter((window) => !warned.has(window.kind))
-    // Not marked as warned: the text still comes once the policy has ended.
-    const isHeldBack = unwarned.length > 0 && isSpending(await readPolicy($), now)
-    if (isHeldBack) return next(e)
+    const draining = drainKinds(e.rateLimits, now)
+    const isConcerned = draining.length > 0 || warned.size > 0
+    const spendUntil = isConcerned ? spendingUntil(await readPolicy($), now) : undefined
+    if (spendUntil !== undefined) {
+      takeDrainBack(spendUntil, now)
+      return next(e)
+    }
+
+    const unwarned = draining.filter((window) => !warned.has(window.kind))
 
     for (const window of unwarned) {
       warned.set(window.kind, window.resetsAt)
@@ -85,6 +90,15 @@ export function quota(on: On): void {
 
     return next(e)
   })
+}
+
+// The user wants the quota used up, so a drain text that has gone out or still waits no longer holds. No kind stays marked as
+// warned: the drain comes again once the policy has ended.
+function takeDrainBack(untilMs: number, nowMs: number): void {
+  const isTold = warned.size > 0 && queued === undefined
+  if (warned.size > 0) queued = isTold ? spendText(untilMs, nowMs) : undefined
+
+  warned.clear()
 }
 
 // A file that is missing or cannot be read is no policy.

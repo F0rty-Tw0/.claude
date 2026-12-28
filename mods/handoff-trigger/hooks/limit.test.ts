@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { drainKinds, isResumable, isSpending, resetText } from './limit'
+import { drainKinds, isResumable, resetText, spendingUntil } from './limit'
 
 // Real limit texts from ~/.claude/projects transcripts (`"isApiErrorMessage":true`
 // lines), as the session shows them.
@@ -41,10 +41,10 @@ test('drainKinds waits for 97% when the reset is less than 3 hours away', () => 
   expect(at(90, 'soon')).toBe(1)
 })
 
-test('isSpending holds only for the one known line with a time to come', () => {
-  expect(isSpending('spend until 2026-12-14T12:00:01Z\n', NOW)).toBe(true)
-  expect(isSpending('spend until 2026-12-14T12:00:01.000Z', NOW)).toBe(true)
+test('spendingUntil holds only for the one known line with a time to come', () => {
+  expect(spendingUntil('spend until 2026-12-14T12:00:01Z\n', NOW)).toBe(NOW + 1000)
+  expect(spendingUntil('spend until 2026-12-14T12:00:01.000Z', NOW)).toBe(NOW + 1000)
   for (const text of [undefined, '', 'spend', 'spend until 2026-12-14T12:00:00Z', 'spend until tomorrow', 'spend until 2026-12-14T19:00', 'do not spend until 2026-12-14T19:00:00Z', 'drain\nspend until 2026-12-14T19:00:00Z']) {
-    expect(isSpending(text, NOW)).toBe(false)
+    expect(spendingUntil(text, NOW)).toBeUndefined()
   }
 })

@@ -152,6 +152,30 @@ test('the quota policy holds the drain back until it ends', async ($, on) => {
   expect((await tool())?.[0]).toMatch(DRAIN)
 })
 
+test('the quota policy takes back a drain that the session was told, once, and the drain comes again after its end', async ($, on) => {
+  const { clock, seen, measure, tool } = world($, on)
+
+  await measure('seven_day', 91, RESETS_AT)
+  await tool()
+  seen.texts.set(POLICY_FILE, 'spend until 2026-12-14T13:00:00Z\n')
+  await measure('seven_day', 92, RESETS_AT)
+  expect((await tool())?.[0]).toMatch(/^The user wants the usage window used up, until \d\d:\d\d\. The drain no longer holds: /)
+  await measure('seven_day', 93, RESETS_AT)
+  expect(await tool()).toBeUndefined()
+  await clock.advance(61 * 60_000)
+  await measure('seven_day', 94, RESETS_AT)
+  expect((await tool())?.[0]).toMatch(/Drain: start no new agents/)
+})
+
+test('the quota policy removes a drain text that has not gone out yet', async ($, on) => {
+  const { seen, measure, tool } = world($, on)
+
+  await measure('seven_day', 91, RESETS_AT)
+  seen.texts.set(POLICY_FILE, 'spend until 2026-12-14T13:00:00Z\n')
+  await measure('seven_day', 92, RESETS_AT)
+  expect(await tool()).toBeUndefined()
+})
+
 test('granted: a rate limit arms the durable resume at the full window reset', async ($, on) => {
   const { seen, grant, full, limit } = world($, on)
 
