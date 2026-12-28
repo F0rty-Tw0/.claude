@@ -4370,9 +4370,9 @@ process.kill = () => {
     const w = answerWorld({ status: 'busy', state: 'working' });
     holdLock(w);
     const yes = answer(w, { input: 'yes, merge it\n' });
-    await delay(400); // both have to wait for the lock, in this order
+    await delay(1500); // both have to wait for the lock, in this order, and a waiting answer leaves no sign
     const no = w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
-    await delay(400);
+    await until(() => existsSync(join(w.dir, 'holds', 'abc.md')));
     rmSync(join(w.dir, 'lock'));
     await Promise.all([yes, no]);
 
@@ -4402,7 +4402,7 @@ process.kill = () => {
     w.report('abc', 'failed no way on\n');
     holdLock(w);
     const older = w.desk(['answer', 'abc', '--hold'], { input: 'wait with the merge\n' });
-    await delay(400);
+    await until(() => existsSync(path));
     await w.desk(['answer', 'abc', '--hold'], { input: 'no push at all\n', env: holdLock(w) });
     const newer = readFileSync(path, 'utf8');
     rmSync(join(w.dir, 'lock'));
