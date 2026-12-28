@@ -92,8 +92,8 @@ describe('tool-friction', () => {
     assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, undefined);
   });
 
-  it('settings.json, hooks.json, AGENTS.md and CLAUDE.md name only hook scripts that exist', () => {
-    for (const file of ['settings.json', 'hooks/hooks.json', 'AGENTS.md', 'CLAUDE.md']) {
+  it('settings.json, hooks.json, AGENTS.md, CLAUDE.md and MAIN-CHAT.md name only hook scripts that exist', () => {
+    for (const file of ['settings.json', 'hooks/hooks.json', 'AGENTS.md', 'CLAUDE.md', 'MAIN-CHAT.md']) {
       const named = read(file).match(/hooks\/[\w.-]+\.m?js\b/g) ?? [];
       assert.ok(named.length > 0, `${file} names no hook: the pattern is stale`);
       for (const hook of named) assert.ok(existsSync(join(here, '..', hook)), `${file} names ${hook}`);

@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 
-const claude = readFileSync(new URL('../CLAUDE.md', import.meta.url), 'utf8');
+const mainChat = readFileSync(new URL('../MAIN-CHAT.md', import.meta.url), 'utf8');
 
-test('Task 6.2 CLAUDE.md: agents are spawned without name', () => {
-  const bullet = claude.split('\n').find((l) => l.includes('**Agent lifecycle.**'));
+test('Task 6.2 MAIN-CHAT.md: agents are spawned without name', () => {
+  const bullet = mainChat.split('\n').find((l) => l.includes('**Agent lifecycle.**'));
   assert.match(bullet, /Spawn agents without `name`/);
   assert.match(bullet, /idle_notification/);
   assert.match(bullet, /SendMessage` reaches an unnamed agent by id/);

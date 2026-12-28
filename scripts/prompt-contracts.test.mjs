@@ -64,8 +64,8 @@ describe('2.2 long reports go to the scratchpad', () => {
     assert.ok(!agents.includes('No report files'));
     assert.ok(!agents.includes('SendMessage parts'));
   });
-  it('CLAUDE.md tells the caller what a path reply means', () => {
-    assert.ok(read('CLAUDE.md').includes('reports/<agent>-<slug>.md'));
+  it('MAIN-CHAT.md tells the caller what a path reply means', () => {
+    assert.ok(read('MAIN-CHAT.md').includes('reports/<agent>-<slug>.md'));
   });
   it('code-review reviewer prompt passes the scratchpad dir', () => {
     const prompt = read('skills/code-review/references/reviewer-prompt.md');
@@ -88,8 +88,8 @@ describe('2.2 long reports go to the scratchpad', () => {
 
 describe('2.3 worktree-safe briefs', () => {
   const RULE = 'Your cwd is the worktree; use paths relative to it';
-  it('CLAUDE.md and the parallel-dispatch skill state the rule', () => {
-    assert.ok(read('CLAUDE.md').includes(RULE));
+  it('MAIN-CHAT.md and the parallel-dispatch skill state the rule', () => {
+    assert.ok(read('MAIN-CHAT.md').includes(RULE));
     assert.ok(read('skills/dispatching-parallel-agents/SKILL.md').includes(RULE));
   });
   it('implementer prompt no longer hands out a bare directory', () => {
@@ -116,11 +116,11 @@ describe('2.3 worktree-safe briefs', () => {
 });
 
 describe('2.4 subagent time budget', () => {
-  it('CLAUDE.md states the budget and the 2x stop', () => {
-    const claude = read('CLAUDE.md');
-    assert.match(claude, /Expected: N min/);
-    assert.match(claude, /2×.*TaskStop|TaskStop.*2×/s);
-    assert.match(claude, /restarts.*assignment/s);
+  it('MAIN-CHAT.md states the budget and the 2x stop', () => {
+    const mainChat = read('MAIN-CHAT.md');
+    assert.match(mainChat, /Expected: N min/);
+    assert.match(mainChat, /2×.*TaskStop|TaskStop.*2×/s);
+    assert.match(mainChat, /restarts.*assignment/s);
   });
   it('SDD loop dispatches with a budget and stops at 2x', () => {
     const sdd = read('skills/subagent-driven-development/SKILL.md');
@@ -160,7 +160,7 @@ describe('2.5 cold-reader agent', () => {
     assert.ok(read('skills/flow/SKILL.md').includes('`cold-reader` agent'));
   });
   it('touched prompts carry no machine-specific path', () => {
-    const files = ['agents/cold-reader.md', 'agents/executor.md', 'AGENTS.md', 'CLAUDE.md',
+    const files = ['agents/cold-reader.md', 'agents/executor.md', 'AGENTS.md', 'CLAUDE.md', 'MAIN-CHAT.md',
       'skills/brainstorming/SKILL.md', 'skills/dispatching-parallel-agents/SKILL.md', 'skills/code-review/references/reviewer-prompt.md'];
     for (const f of files) assert.doesNotMatch(read(f), /(?<![\w.-])\/home\/[a-z0-9_-]+\/|[A-Z]:\\+Users\\/i);
   });
@@ -279,16 +279,16 @@ describe('One guide for Rust style', () => {
 });
 
 describe('Retro M critic pin', () => {
-  it('critic frontmatter pins model: opus and CLAUDE.md lists it with the opus agents', () => {
+  it('critic frontmatter pins model: opus and MAIN-CHAT.md lists it with the opus agents', () => {
     assert.match(read('agents/critic.md').split('---')[1], /^model: opus$/m);
-    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Model is per-agent.**'));
+    const line = read('MAIN-CHAT.md').split('\n').find((l) => l.includes('**Model is per-agent.**'));
     assert.match(line.split('`inherit`')[0], /critic/);
   });
 });
 
 describe('Retro G workflow library', () => {
-  it('CLAUDE.md Time budget starts the wf-overrun watcher after a Workflow launch', () => {
-    const line = read('CLAUDE.md').split('\n').find((l) => l.includes('**Time budget.**'));
+  it('MAIN-CHAT.md Time budget starts the wf-overrun watcher after a Workflow launch', () => {
+    const line = read('MAIN-CHAT.md').split('\n').find((l) => l.includes('**Time budget.**'));
     assert.ok(line.includes('Workflow runs: start `wf-overrun <dir> --watch 60` in the background after launch (skill:workflow-library).'));
   });
   it('workflow-library points at the tracked library in ≤ 40 lines, with a README and no machine path', () => {

@@ -52,7 +52,7 @@ Scan for:
 - **Navigation**: a file or fact that took long to find. A one-line pointer in the project `CLAUDE.md` fixes it.
 - **Tool economy**: an expensive or repeated tool call that a script, flag, or narrower query would replace.
 - **Information access**: a log, service, or doc the agent needed and could not reach (dev server output, read-only third-party access).
-- **No-ops**: steering lines in `CLAUDE.md`, `AGENTS.md`, or a skill that the agent ignored when their trigger occurred, or that restate default behavior. Never propose deleting a rule only because its trigger did not occur this session.
+- **No-ops**: steering lines in `CLAUDE.md`, `AGENTS.md`, `~/.claude/MAIN-CHAT.md`, or a skill that the agent ignored when their trigger occurred, or that restate default behavior. Never propose deleting a rule only because its trigger did not occur this session.
 
 Route each mistake or review comment by kind:
 

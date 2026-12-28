@@ -476,6 +476,10 @@ Rewrites:
 
 Uses word-boundary matching (`\bnul\b`) so it won't affect `null`, `nulcheck.log`, etc.
 
+### Main Chat Rules (`hooks/main-chat.js`)
+
+A `SessionStart` hook that puts `MAIN-CHAT.md` in the context of the chat that talks to you, at a start, a `/clear` and a compaction. Subagents don't get it, so they start about 3,300 tokens lighter. Rules every agent needs go in `AGENTS.md`; rules only the main chat can use go in `MAIN-CHAT.md`. The text is split into parts under 9,000 characters, one hook command per part; `hooks/main-chat.test.mjs` fails when a part is missing from `settings.json`.
+
 ### RTK
 
 No hook rewrites commands through `rtk` any more (removed 2026-11-15, see Step 2). Write `rtk <cmd>` yourself for noisy output; `hooks/cpu-guard.js` puts rtk's form inside its lock for heavy builds and tests when `rtk` is on PATH.
@@ -672,7 +676,7 @@ rustup component add rust-analyzer     # Rust (.rs)
 
 The `~/.claude` directory is a git repo. The `.gitignore` uses an invert pattern (ignore everything, then whitelist):
 
-**Tracked**: `agents/`, `commands/`, `profiles/`, `skills/`, `hooks/`, `scripts/`, `settings.json`, `settings.local.json`, `.ignore`, `mcp-proxy-servers.example.json`, `.gitignore`, `README.md`, `CLAUDE.md`
+**Tracked**: `agents/`, `commands/`, `profiles/`, `skills/`, `hooks/`, `scripts/`, `settings.json`, `settings.local.json`, `.ignore`, `mcp-proxy-servers.example.json`, `.gitignore`, `README.md`, `CLAUDE.md`, `AGENTS.md`, `MAIN-CHAT.md`
 
 **Not tracked** (secrets/ephemeral): `mcp-proxy-servers.json` (contains API keys), `debug/`, `transcripts/`, `projects/`, `cache/`, `plugins/`, etc.
 

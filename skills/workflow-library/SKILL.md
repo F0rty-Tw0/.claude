@@ -21,5 +21,6 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
   - On a row: `TaskStop <agentId>` (probe 2026-12-13: TaskStop works on a workflow agent id and the script gets `null`; lane marks the task stopped and skips its dependents), then restart the watcher.
   - The watcher ends by itself (exit 1, reason on stderr): 10 min after the run's last journal write once no agent is open, or after 60 quiet min when no row can come (no journal, or no open agent with a readable `Expected:`). No `TaskStop` needed. If the run is resumed after that, start a new one.
   - After a /clear the journal stays in the old session's dir; a resume can also copy it to the new session's dir and go on there. Use the dir whose `journal.jsonl` was written last, and restart a watcher left on the other one; wf-overrun reads the sibling sessions' transcripts itself.
+- **Agent type:** name an `agentType` on every `agent()` call (`executor` builds, `code-reviewer` or `critic` checks). The default workflow agent also carries the artifact, browser and docs tools; leave the type out only for a step that needs them.
 - **Models:** `opus` on every routine role (impl, gate, review, fix), never `fable`; gate `effort: 'low'`.
 - Edit the library in git (`~/.claude/workflows/`); never copy it into `/tmp` or `~/.cache`.

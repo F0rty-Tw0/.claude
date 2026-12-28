@@ -1,6 +1,6 @@
 # Routing evals
 
-Re-run these after any change to SKILL.md or the AGENTS.md routing line. Give a fresh `general-purpose` agent the prompt below twice, once without the skill (baseline) and once told to read `skills/html-output/SKILL.md` first, and compare each answer with the expected routing.
+Re-run these after any change to SKILL.md or the MAIN-CHAT.md routing line. Give a fresh `general-purpose` agent the prompt below twice, once without the skill (baseline) and once told to read `skills/html-output/SKILL.md` first, and compare each answer with the expected routing.
 
 ## Prompt
 
@@ -26,7 +26,7 @@ Re-run these after any change to SKILL.md or the AGENTS.md routing line. Give a 
 
 The terminal reply in A, B, D, E, F holds only the result line, failures, git state in one line, the path or link, and `Next:`.
 
-A third arm checks discovery: the same prompt with no mention of the skill, plus "say which skill you would invoke first and which loaded instruction told you to". It passes when it names `html-output` for A, B, D, E, F from the AGENTS.md routing line. Run it from a session started after the last AGENTS.md change; subagents get the session-start snapshot.
+A third arm checks discovery: the same prompt with no mention of the skill, plus "say which skill you would invoke first and which loaded instruction told you to". It passes when it names `html-output` for A, B, D, E, F from the MAIN-CHAT.md routing line. Run this arm as a fresh `claude -p` session, not as a subagent: only a main chat gets MAIN-CHAT.md.
 
 ## Last run, 2026-10-06 (answers trimmed)
 
