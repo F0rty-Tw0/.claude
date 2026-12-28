@@ -34,8 +34,9 @@ const isDirtyLine = (line) => {
 
 const hasDirt = (porcelain) => porcelain.split('\n').filter((line) => line !== '').some(isDirtyLine);
 
-// The PR body's `- Review:` and `- Full check:` lines record results that come after the review, so after the stamp.
-const LATER_LINE = /^- (Review|Full check):.*$/gm;
+// The Review and Full check lines (`- Review:` in a PR body, `**Review:**` in the proof template) record results that
+// come after the review, so after the stamp.
+const LATER_LINE = /^(?:- (?:\*\*)?|\*\*)(Review|Full check):.*$/gm;
 
 const digestOf = (materials) => {
   const existing = materials.filter((file) => existsSync(file));
