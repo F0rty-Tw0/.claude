@@ -3513,7 +3513,7 @@ process.kill = () => {
     const refused = await w.desk(['edit', 'ccc', '--heavy', '--no-heavy']);
 
     assert.deepEqual([refused.status, refused.stdout], [2, '']);
-    assert.ok(refused.stderr.includes('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy\nusage'), refused.stderr);
+    assert.ok(refused.stderr.includes('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy, or --mode, or --note\nusage'), refused.stderr);
     assert.deepEqual(w.board(), [aaa, bbb, { ...ccc, after: [], heavy: true, native: false }]);
   });
 
@@ -3546,6 +3546,46 @@ process.kill = () => {
       assert.deepEqual(w.board(), before);
     });
   }
+
+  it('edit --note adds text below the words of a queued request, and --mode changes its mode; slug and place stay', async () => {
+    const w = world();
+    await w.desk(['add', 'abc', '--mode', 'auto'], { input: 'Fix the login.\n' });
+    await w.desk(['add', 'bbb', '--mode', 'auto', '--after', 'abc'], { input: 'x' });
+
+    const r = await w.desk(['edit', 'abc', '--note', '--mode', 'review'], { input: 'Context from the chat: see notes.md\n' });
+    assert.deepEqual([r.status, r.stdout], [0, 'edited abc: mode review, note added\n'], r.stderr);
+
+    const [first, second] = w.board();
+    assert.deepEqual([first.slug, first.mode, first.text], ['abc', 'review', 'Fix the login.\nContext from the chat: see notes.md']);
+    assert.deepEqual([second.slug, second.after], ['bbb', ['abc']]);
+    assert.ok(w.requestFile('abc').includes('\nFix the login.\nContext from the chat: see notes.md\n'));
+
+    await w.desk(['start']);
+    assert.ok(readFileSync(join(w.fake, 'request-at-launch'), 'utf8').includes('\nFix the login.\nContext from the chat: see notes.md\n'));
+  });
+
+  it('edit --note keeps the words of a request from before the text was kept', async () => {
+    const w = world();
+    await w.desk(['add', 'abc', '--mode', 'auto'], { input: 'Old words' });
+    writeBoard(w, w.board().map(({ text, ...row }) => row));
+
+    assert.equal((await w.desk(['edit', 'abc', '--note'], { input: 'more' })).status, 0);
+    assert.equal(w.board()[0].text, 'Old words\nmore');
+  });
+
+  it('edit refuses a note or a mode for a started request, an empty note and an unknown mode', async () => {
+    const w = workingWorld('working');
+    const before = w.board();
+
+    for (const args of [['--note'], ['--mode', 'auto'], ['--heavy', '--note']]) {
+      const r = await w.desk(['edit', 'abc', ...args], { input: 'more' });
+      assert.deepEqual([r.status, r.stderr], [1, 'desk: abc is started, not queued\n'], args.join(' '));
+    }
+
+    assert.equal((await w.desk(['edit', 'abc', '--note'], { input: ' \n' })).stderr, 'desk: empty note: the text comes on stdin\n');
+    assert.equal((await w.desk(['edit', 'abc', '--mode', 'fast'])).status, 2);
+    assert.deepEqual(w.board(), before);
+  });
 
   it('edit waits for a start that is still launching, and then finds the request started', async () => {
     const w = world();

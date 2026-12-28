@@ -5,8 +5,9 @@
 // desk start — send the kept answers that have room now, then start the queued requests that have a free slot, each in its own
 //   background session and worktree. At most two heavy ones and one native one work at a time; a request passes one that waits
 //   for this.
-// desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] — change what a queued request waits for, its
-//   weight, or both; everything else about it stays. The weight alone can also change while the request is started.
+// desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note] — change what a
+//   queued request waits for, its weight, its mode, or several at once; everything else about it stays, also its place. --note
+//   adds the text on stdin below the words of the request. The weight alone can also change while the request is started.
 // desk cancel <slug> [--finished <commit>] — drop a request; stops its session and keeps its worktree and branch. With the
 //   commit of the report that the caller read, it refuses while work may be left: the request is not done, its report is a
 //   newer one, a branch of the request has commits that the reported one lacks or cannot be read, or the report names no
@@ -64,7 +65,8 @@ const { countSlots, deriveState, isFinished, parseReport, toTurnState } = requir
 const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy | --native]   (request text on stdin)
        desk status [--all]
        desk start
-       desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy]   (a started one: only the weight)
+       desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note]
+                 (--note adds the text on stdin to the request; a started request: only the weight)
        desk cancel <slug> [--finished <commit>]   (the 40 characters of the report; refuses while work may be left)
        desk report <slug>   (prints the report below its id)
        desk answer <slug> [--report <id>]   (the user's text on stdin; the id of the report that the user saw, if there is one)
@@ -83,6 +85,7 @@ const ADD_OPTIONS = {
 const EDIT_OPTIONS = {
   after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' },
   heavy: { type: 'boolean' }, native: { type: 'boolean' }, 'no-heavy': { type: 'boolean' },
+  mode: { type: 'string', multiple: true }, note: { type: 'boolean' },
 };
 const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
@@ -883,21 +886,24 @@ function add(args) {
 // An option that was not given is undefined in the result.
 function parseEdit(args) {
   const { positionals, values } = parseCommand(args, EDIT_OPTIONS);
-  const { after: lists = [], 'no-after': isFreed = false } = values;
+  const { after: lists = [], 'no-after': isFreed = false, mode: modes = [], note: hasNote = false } = values;
+  const [mode] = modes;
   const weights = readWeights(values);
   const [weight] = weights;
   const [slug, ...otherSlugs] = positionals;
   const hasAfter = lists.length > 0;
   const hasOrder = hasAfter || isFreed;
-  const isClear = !(hasAfter && isFreed) && weights.length < 2;
+  const isModeGood = modes.length < 2 && modes.every((name) => MODES.includes(name));
+  const isClear = !(hasAfter && isFreed) && weights.length < 2 && isModeGood;
   const isOneSlug = slug !== undefined && otherSlugs.length === 0;
-  const isUsable = isOneSlug && isClear && (hasOrder || weight !== undefined);
+  const hasChange = hasOrder || hasNote || weight !== undefined || mode !== undefined;
+  const isUsable = isOneSlug && isClear && hasChange;
 
-  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy');
+  if (!isUsable) throw new UsageError('edit needs one slug and either --after or --no-after, or one of --heavy, --native and --no-heavy, or --mode, or --note');
 
   const names = lists.flatMap((list) => list.split(','));
   const after = hasOrder ? [...new Set(names)] : undefined;
-  const edited = { slug, after, weight };
+  const edited = { slug, after, weight, mode, hasNote };
 
   return edited;
 }
@@ -926,19 +932,26 @@ function refuseOrder(slug, after, board) {
 }
 
 // The weight of a started request counts for as long as it works, so a wrong one can still be put right.
-function editRow(board, { slug, after, weight }) {
+function editRow(board, { slug, after, weight, mode }, note) {
   refuseUnknown([slug], board);
 
   const row = board.rows.find((item) => item.slug === slug);
   const { stored } = row;
-  const allowed = after ? ['queued'] : ['queued', 'started'];
+  const isWeightOnly = !after && !mode && note === undefined;
+  const allowed = isWeightOnly ? ['queued', 'started'] : ['queued'];
 
   if (!allowed.includes(stored)) throw new Error(`${slug} is ${stored}, not ${allowed.join(' or ')}`);
   if (after) refuseOrder(slug, after, board);
 
-  const changes = { after: after ?? row.after, ...WEIGHT_FIELDS.get(weight) };
+  const changes = { after: after ?? row.after, mode: mode ?? row.mode, ...WEIGHT_FIELDS.get(weight) };
   const order = after && `after ${after.join(',') || 'nothing'}`;
-  const shown = [order, weight === 'light' ? 'not heavy' : weight].filter(Boolean).join(', ');
+  const added = note === undefined ? undefined : 'note added';
+  const shown = [order, weight === 'light' ? 'not heavy' : weight, mode && `mode ${mode}`, added].filter(Boolean).join(', ');
+
+  if (note !== undefined) {
+    changes.text = `${readRequestText(row, board).trimEnd()}\n${note}`;
+    writeRequest({ slug, text: changes.text, base: 'set by desk start' }, board);
+  }
 
   saveRow(board, slug, changes);
   process.stdout.write(`edited ${slug}: ${shown}\n`);
@@ -946,8 +959,12 @@ function editRow(board, { slug, after, weight }) {
 
 function edit(args) {
   const edited = parseEdit(args);
+  const root = findRoot();
+  const note = edited.hasNote ? readFileSync(0, 'utf8').trim() : undefined; // before the lock, because stdin may stay open for long
 
-  withBoard(findRoot(), (board) => editRow(board, edited));
+  if (note === '') throw new Error('empty note: the text comes on stdin');
+
+  withBoard(root, (board) => editRow(board, edited, note));
 }
 
 function joinColumns(columns, separator) {
