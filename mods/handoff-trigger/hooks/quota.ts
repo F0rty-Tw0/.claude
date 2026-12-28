@@ -2,12 +2,13 @@ import type { EngineInterface, On, SessionRateLimit } from 'claude-code'
 
 import { grantsPointer, isGranted } from './boundary'
 import { activity } from './idle'
-import { DRAIN_AT, drainKinds, drainText, isResumable, resetText, resumeText } from './limit'
+import { DRAIN_AT, drainKinds, drainText, isResumable, isSpending, resetText, resumeText } from './limit'
 
 // After the reset, so the window has refilled when the resume lands.
 const RESUME_DELAY_MS = 2 * 60_000
 const SCRIPT = '/.claude/scripts/claude-resume'
 const OFF_FILE = '~/.claude/state/auto-resume.off'
+const POLICY_FILE = '~/.claude/state/quota-policy'
 
 // The session's state at the limit: a later turn or person prompt means the
 // engine's own continue or the person got there first.
@@ -29,8 +30,8 @@ let armedReset: number | undefined
 let limited: Limited | undefined
 let cancelTimer: (() => void) | undefined
 
-// Usage windows: at DRAIN_AT the main session is told to drain (start no new
-// fan-out); at the limit, a rate limit with a reset time is resumed in process
+// Usage windows: at DRAIN_AT, later when the reset is near, the main session is told
+// to drain (start no new fan-out), unless the quota-policy file says to spend; at the limit, a rate limit with a reset time is resumed in process
 // after the reset, and under a standing grant also by a durable systemd timer
 // (claude-resume) that outlives this process. The timer resumes without the
 // session's --settings, so scripts/desk sets DURABLE_RESUME=off for its workers.
@@ -44,10 +45,12 @@ export function quota(on: On): void {
   on('session.measure', async ($, e, next) => {
     forgetRefilled(e.rateLimits)
     const now = await $.clock.now()
-    for (const window of drainKinds(e.rateLimits)) {
-      const isWarned = warned.has(window.kind)
-      if (isWarned) continue
+    const unwarned = drainKinds(e.rateLimits, now).filter((window) => !warned.has(window.kind))
+    // Not marked as warned: the text still comes once the policy has ended.
+    const isHeldBack = unwarned.length > 0 && isSpending(await readPolicy($), now)
+    if (isHeldBack) return next(e)
 
+    for (const window of unwarned) {
       warned.set(window.kind, window.resetsAt)
       const text = drainText(window.kind, window.percentUsed, window.resetsAt, now)
       $.ui.toast(text)
@@ -82,6 +85,15 @@ export function quota(on: On): void {
 
     return next(e)
   })
+}
+
+// A file that is missing or cannot be read is no policy.
+async function readPolicy($: EngineInterface): Promise<string | undefined> {
+  try {
+    return await $.fs.read(await expandHome($, POLICY_FILE))
+  } catch {
+    return undefined
+  }
 }
 
 // A window back under DRAIN_AT, or one with a new reset, may warn again.

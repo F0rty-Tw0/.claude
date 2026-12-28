@@ -10,6 +10,7 @@ const RESETS_AT = '2026-12-14T18:00:00Z'
 const AT = String(Date.parse(RESETS_AT) / 1000)
 const CR = `${HOME}/.claude/scripts/claude-resume`
 const OFF_FILE = `${HOME}/.claude/state/auto-resume.off`
+const POLICY_FILE = `${HOME}/.claude/state/quota-policy`
 const SESSION = 'abcdef12-3456'
 // From the reset until the in-process resume fires (reset + 2 min).
 const UNTIL_FIRE = Date.parse(RESETS_AT) + 2 * 60_000 - NOW
@@ -136,6 +137,19 @@ test('a higher reading warns no more; a drop below DRAIN_AT and back warns again
   await measure('seven_day', 10, RESETS_AT)
   await measure('seven_day', 91, RESETS_AT)
   expect(seen.toasts.length).toBe(2)
+})
+
+test('the quota policy holds the drain back until it ends', async ($, on) => {
+  const { clock, seen, measure, tool } = world($, on)
+
+  seen.texts.set(POLICY_FILE, 'spend until 2026-12-14T13:00:00Z\n')
+  await measure('seven_day', 91, RESETS_AT)
+  expect(seen.toasts.length).toBe(0)
+  expect(await tool()).toBeUndefined()
+  await clock.advance(61 * 60_000)
+  await measure('seven_day', 91, RESETS_AT)
+  expect(seen.toasts.length).toBe(1)
+  expect((await tool())?.[0]).toMatch(DRAIN)
 })
 
 test('granted: a rate limit arms the durable resume at the full window reset', async ($, on) => {

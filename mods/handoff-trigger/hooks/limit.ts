@@ -5,6 +5,11 @@ import type { SessionRateLimit } from 'claude-code'
 
 // At or past this share of a usage window, new fan-out stops.
 export const DRAIN_AT = 90
+// Usage that is left at the reset is lost, so shortly before it the drain starts later.
+const LATE_DRAIN_AT = 97
+const LATE_MS = 3 * 60 * 60_000
+// The one line of the quota-policy file, written by `desk quota` when the user wants to use the quota up.
+const SPEND = /^spend until (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s*$/
 // The 5 h window resets within hours: only the longer windows drain.
 const SHORT_KIND = 'five_hour'
 const RESETS = /· resets /
@@ -26,8 +31,23 @@ export function resetText(text: string): string | undefined {
   return match?.[0]
 }
 
-export function drainKinds(limits: SessionRateLimit[]): SessionRateLimit[] {
-  return limits.filter((limit) => limit.kind !== SHORT_KIND && limit.percentUsed >= DRAIN_AT)
+export function drainKinds(limits: SessionRateLimit[], nowMs: number): SessionRateLimit[] {
+  return limits.filter((limit) => limit.kind !== SHORT_KIND && limit.percentUsed >= drainAt(limit.resetsAt, nowMs))
+}
+
+function drainAt(resetsAt: string | undefined, nowMs: number): number {
+  const leftMs = resetsAt === undefined ? NaN : Date.parse(resetsAt) - nowMs
+  const isLate = leftMs > 0 && leftMs < LATE_MS
+
+  return isLate ? LATE_DRAIN_AT : DRAIN_AT
+}
+
+// Whether the user's word to use the quota up still holds. A text of any other form is no such word.
+export function isSpending(policy: string | undefined, nowMs: number): boolean {
+  const match = SPEND.exec(policy ?? '')
+  const untilMs = match === null ? NaN : Date.parse(match[1] ?? '')
+
+  return untilMs > nowMs
 }
 
 // Local 24 h `HH:MM`.
