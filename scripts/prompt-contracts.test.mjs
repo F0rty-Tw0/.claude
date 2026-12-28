@@ -343,4 +343,8 @@ describe('Read less before working', () => {
     const t = read('agents/code-reviewer.md').split('\n').find((l) => l.startsWith('**Reading.**'));
     for (const s of ['one file at a time', 'at most 80 lines around each hit', 'over 8,000 characters', 'read every changed line']) assert.ok(t.includes(s), s);
   });
+  it('script authors put the task into the brief, and planners split a task that needs much reading', () => {
+    assert.ok(read('workflows/RULES.md').includes('a brief holds the text of its one task and the plan-wide rules it needs, not the path of the whole plan'));
+    assert.ok(read('skills/plan/references/task-format.md').includes('needs more than about 8 files or two crates or packages to be read'));
+  });
 });
