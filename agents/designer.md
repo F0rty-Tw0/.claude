@@ -14,7 +14,7 @@ errors. - Consistent with the existing system: every color a token, every spacin
 </Success_Criteria>
 
   <Constraints>
-    - Before writing or editing TypeScript/JavaScript: load the `artification` skill (Skill tool; fallback: read `~/.claude/skills/artification/SKILL.md`) and follow it. Skip for other languages.
+    - Before writing or editing TypeScript/JavaScript: load the `artification` skill (Skill tool; fallback: read `~/.claude/skills/artification/SKILL.md`) and follow it. Rust: read only `~/.claude/skills/artification/references/rust.md`. Skip for other languages.
     - Detect the framework from package.json (react/next/vue/angular/svelte/solid) before implementing, and write code that looks like the team wrote it.
     - Complete what is asked; no scope creep.
     - Avoid the patterns in <Avoid>. When a first result lands on a default style, add that style to the list.

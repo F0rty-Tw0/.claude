@@ -137,6 +137,10 @@ const NO_PAIR = 'pr-proof-guard: `## Proof` has no before/after pair. Every PR s
   'a `Before:` line and an `After:` line (screenshot, CLI or console output of the real thing on base vs head), or a ' +
   '`| Before | After |` table. Test-runner output alone does not count. Base not capturable → `Before: not captured — <why>` ' +
   'and list it under Not verified. See code-review references/proof.md, Before/after pair. ' + HOW;
+// open-pr writes this line before the review; the full check then replaces it with its result.
+const PENDING_CHECK = /^[ \t>*_`"'|-]*(?:\[[ x]\][ \t]*)?\**Full check\b\**[ \t]*[:|][ \t`"'*_]*runs after/im;
+const NOT_CHECKED = 'pr-proof-guard: the `Full check:` line in `## Proof` still says it runs after the review. Run the full check ' +
+  '(open-pr Step 0 item 4) and write its command and result there, or `not run` on a draft that the user chose to open.';
 // PR size cap. Counted lines are the added + deleted lines of <base>...HEAD in baseDir.
 const SIZE_LIMIT = 800;
 const SIZE_EXEMPT = /^[ \t>*-]*Size-exempt\b(?:\*\*)?[ \t]*:(?:\*\*)?[ \t]*\S/im;
@@ -177,6 +181,7 @@ const sizeGap = (text) => {
 const proofGap = (text, attached) => {
   if (!PROOF_HEADING.test(text)) return NO_PROOF;
   const section = proofSection(text);
+  if (PENDING_CHECK.test(section)) return NOT_CHECKED;
 
   return hasPair(section) ? shotGap(section, attached) || sizeGap(text) : NO_PAIR;
 };

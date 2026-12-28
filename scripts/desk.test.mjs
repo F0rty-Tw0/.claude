@@ -813,9 +813,43 @@ describe('desk', { concurrency: 4 }, () => {
     assert.match(text, /You have no AskUserQuestion tool and no plan mode/);
     assert.match(text, /below the line `Answer from the user:`/);
     assert.match(text, /^Below `done` and `failed` goes a summary for the user, at most 15 lines with the lines above\. Below `blocked` goes everything the user needs to decide, at most 40 lines/m);
-    assert.match(text, /^Handoffs: .*Quote every yes to a push, a PR or a merge, and say whether it is used up\. Quote every answer of the user that allows, forbids or holds back something\./m);
-    assert.match(text, /^Handoffs: .*copy your whole blocked report word for word under `## Blocked \/ open questions`/m);
   });
+
+  for (const [name, saveWords] of [
+    ['without saved words', () => {}], ['with a standing yes', (w) => writeAgreement(w)], ['with deciding words', (w) => writeDecision(w)],
+    ['with both', (w) => [writeAgreement(w), writeDecision(w)]],
+  ]) {
+    it(`a handoff names the request file and copies none of its rules: ${name}`, async () => {
+      const w = world();
+      await addAll(w, ['abc']);
+      saveWords(w);
+
+      await w.desk(['start']);
+
+      const agreement = `${w.dir.replaceAll('\\', '/')}/agreement.json`;
+      const request = w.requestPath('abc').replaceAll('\\', '/');
+      const report = `${w.dir.replaceAll('\\', '/')}/reports/abc.md`;
+      const [handoffs] = /^Handoffs: .*$/m.exec(w.requestFile('abc'));
+      const expected = [
+        "Handoffs: don't copy these rules. The line below goes in unchanged, as the first line under `## Standing grants`.",
+        `Under \`## Stop after\` write only: \`Stop after and all rules: ${request}. Read it with the Read tool, to its last line, before the first step. When it is missing or can't be read: decide nothing, push nothing, open and merge no PR, and write a blocked report to ${report}, with "blocked <the question, on one line>" as its first line.\``,
+        `The Verify command starts with \`test -s "${request}" &&\`.`,
+        'Under `## Standing grants`, below that first line, quote word for word, and take over from an earlier handoff: every yes to a push, a PR or a merge that the user gave after the start, or that is used up, with whether it is used up; for a yes in the request itself, one line that says whether it is used up, also when it is not; every answer of the user that allows, forbids or holds back something; and the `text` of `' + agreement + '`, the standing yes, when there is one (only the rules of the request file say whether it still holds). When a question is open, copy your whole blocked report word for word under `## Blocked / open questions`. What the handoff says about a used yes, or about an answer that forbids or holds back something, wins over that file, also without the user\'s words. An answer that allows something wins over it only when it is quoted in the user\'s words; without them it is no yes. When the size limit of skill:handoff leaves too little room, shorten other things, never these quotes or an open question. Create no grants file.',
+      ].join(' ');
+      assert.equal(handoffs.slice(0, expected.length), expected);
+      const rest = handoffs.slice(expected.length);
+      assert.match(rest, /^ Before you write a handoff, read the deciding words /);
+    });
+  }
+
+  it('the handoff skill lets the request file of a desk request say what goes under Stop after', () => {
+    const skill = readFileSync(join(import.meta.dirname, '..', 'skills', 'handoff', 'SKILL.md'), 'utf8');
+    const [template] = /(?<=^## Stop after\n).*$/m.exec(skill);
+
+    assert.match(template, /For a request of the desk: only the line that the `Handoffs:` paragraph of its request file gives\.$/);
+    assert.match(skill, /^- Request of the desk .*: its `Handoffs:` paragraph wins over these rules\. .*copy none of its rules\. .*An older request file asks for a copy of everything from "Stop after" down: then copy it\.$/m);
+  });
+
   it('the request file tells the session to say in fixed lines what is left to merge', async () => {
     const w = world();
     await addAll(w, ['abc']);
@@ -4800,7 +4834,10 @@ process.kill = () => {
 
     const lines = w.requestFile('abc').split('\n');
     const gone = expected.filter((line) => !lines.includes(line)).map((line) => line.slice(0, 14));
-    assert.deepEqual(gone, ['No autonomy: e']);
+    assert.deepEqual(gone, ["Handoffs: don'", 'No autonomy: e']);
+    const question = lines.findIndex((line) => line.startsWith('Question rule: '));
+    const how = /You have no AskUserQuestion tool .*$/.exec(expected.find((line) => line.startsWith('Question rule: ')))[0];
+    assert.ok(lines.slice(question).some((line) => line.endsWith(how)), 'how to ask stays word for word');
   });
 
   it('the question rule with the deciding words says what the worker decides, when they end and what it always asks', async () => {
@@ -4848,8 +4885,7 @@ process.kill = () => {
       assert.equal(grant, `## Standing grants\nThe user on 2026-03-04 let this worker decide its open questions, only as the Question rule says and only while \`${decisionPath(w).replaceAll('\\', '/')}\` holds such words; this is no yes to a push, a PR or a merge: "${quoted}". ${oldGrant.slice(oldGrant.indexOf('Commits on'))}\n`);
       assert.equal(isGranted(grant), true);
       const handoffs = /^Handoffs: .*$/m.exec(file)[0];
-      const requestPath = w.requestPath('abc').replaceAll('\\', '/');
-      assert.ok(handoffs.includes(` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${requestPath}\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff,`), handoffs);
+      assert.ok(handoffs.includes(` Before you write a handoff,`), handoffs);
       assert.match(handoffs, /Before you write a handoff, read the deciding words as point 2 of the Question rule says\. Quote every limit in them .* When they hold, the first line under `## Standing grants` is this one, .*: The user on <date> let this worker .*: "<text>"\. .* When there are none, it is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: /);
       assert.ok(handoffs.endsWith(`: ${oldGrant}`), handoffs);
       assert.equal(isGranted(`## Standing grants\n${oldGrant}\n`), false);
@@ -4956,7 +4992,7 @@ process.kill = () => {
       const ultracode = lines.findIndex((line) => line.startsWith('Ultracode: '));
       assert.deepEqual([lines[ultracode - 1], lines[ultracode + 1]], ['', '']);
       assert.match(lines[ultracode - 2], /^Below `done` and `failed` goes a summary/);
-      assert.match(lines[ultracode + 2], /^Handoffs: copy everything from "Stop after" down/);
+      assert.match(lines[ultracode + 2], /^Handoffs: don't copy these rules\./);
     });
   }
 

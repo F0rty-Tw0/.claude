@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 
 const LANE = join(import.meta.dirname, 'lane.js');
 const RULES = join(import.meta.dirname, 'RULES.md');
+const LIBRARY = join(import.meta.dirname, '..', 'skills', 'workflow-library');
 const AsyncFunction = (async () => {}).constructor;
 const GATE = { cmd: '~/.claude/scripts/gate task', expectedMin: 10 };
 
@@ -60,7 +61,10 @@ const labels = (calls) => calls.map((c) => c.opts.label);
 
 const call = (calls, label) => calls.find((c) => c.opts.label === label);
 
-const roleText = (calls, label) => call(calls, label).prompt.split('\n').slice(2).join('\n');
+// The first three lines are the rules, the budget and the scratch folder name.
+const roleText = (calls, label) => call(calls, label).prompt.split('\n').slice(3).join('\n');
+
+const scratchName = (calls, label) => /^Scratch folder name: (.*)$/m.exec(call(calls, label).prompt)?.[1];
 
 const CHANGES = { verdict: 'CHANGES', findings: ['x'] };
 
@@ -333,7 +337,7 @@ describe('FEATURE: lane.js', () => {
     assert.ok(labels(calls).every((l) => /^(impl|gate|review|fix):A(#\d+)?$/.test(l)), labels(calls).join(' '));
   });
 
-  it('15. WHEN RULES.md is read THEN it is ≤ 40 lines and carries the budget, wait, check, commit, plan-review and model rules, with no machine path', () => {
+  it('15. WHEN RULES.md is read THEN it is ≤ 40 lines and carries the budget, wait, scratch, check, commit, plan-review and model rules, with no machine path', () => {
     const text = readFileSync(RULES, 'utf8');
     const lines = text.trimEnd().split('\n');
 
@@ -341,8 +345,11 @@ describe('FEATURE: lane.js', () => {
     for (const key of [
       'Expected: <N> min',
       '2×N',
-      '~/.claude/scripts/await-exit <log> 260',
+      '~/.claude/scripts/await-exit <log> 240',
       '`timeout: 270000`',
+      'again on exit 124, one wait per message',
+      '`mktemp -d <scratchpad>/<name>-XXXX`',
+      '`Scratch folder name:`',
       'gate full',
       'Commit: yes',
       "agentType: 'critic'",
@@ -385,5 +392,57 @@ describe('FEATURE: lane.js', () => {
     const { result } = await runLane(base(), { 'impl:A': impl });
 
     assert.equal(result.done.length, 1);
+  });
+
+  it('18. WHEN prompts are built THEN each names a scratch folder of its own by task, role and round, and the gate log goes there', async () => {
+    const tasks = [t('A'), t('B')];
+    const { calls } = await runLane(base({ tasks }), { 'gate:A': red(), 'review:B': CHANGES });
+    const names = calls.map((c) => scratchName(calls, c.opts.label));
+
+    assert.equal(scratchName(calls, 'impl:A'), 'A-impl-0');
+    assert.equal(scratchName(calls, 'gate:A'), 'A-gate-0');
+    assert.equal(scratchName(calls, 'fix:A#1'), 'A-fix-1');
+    assert.equal(scratchName(calls, 'gate:A#1'), 'A-gate-1');
+    assert.equal(scratchName(calls, 'review:A#1'), 'A-review-1');
+    assert.equal(scratchName(calls, 'review:B'), 'B-review-0');
+    assert.equal(new Set(names).size, calls.length, names.join(' '));
+    assert.ok(call(calls, 'gate:A').prompt.includes('<log> a new file in your scratch folder'), call(calls, 'gate:A').prompt);
+  });
+
+  it('18. WHEN a task id has other characters than letters, digits, dot, underscore and dash THEN the folder name has a dash for each', async () => {
+    const id = '../R3 a;$(b)_1.x';
+    const { calls } = await runLane(base({ tasks: [t(id)] }));
+
+    assert.equal(scratchName(calls, `impl:${id}`), '..-R3-a---b-_1.x-impl-0');
+  });
+});
+
+describe('FEATURE: skill workflow-library', () => {
+  const skill = () => readFileSync(join(LIBRARY, 'SKILL.md'), 'utf8');
+
+  for (const name of ['SKILL.md', 'README.md']) {
+    it(`1. WHEN ${name} is read THEN it starts the lane by name, never by scriptPath, and says what maxParallel does to the checkout`, () => {
+      const text = readFileSync(join(LIBRARY, name), 'utf8');
+
+      assert.ok(text.includes("Workflow({name: 'lane', args})"));
+      assert.doesNotMatch(text, /scriptPath\s*:/);
+      assert.ok(text.includes("A `scriptPath` is refused unless the Workflow tool returned it or it lies in the working directory or an added one."));
+      assert.ok(text.includes("`maxParallel` 1 works in this session's own checkout; 2 or more gives each task its own worktree."));
+    });
+  }
+
+  it('2. WHEN SKILL.md is read THEN merged lanes are built and guard-tested before a reviewer or the next lane starts, in 40 lines or fewer', () => {
+    const text = skill();
+    const rule = text.split('\n').find((line) => line.startsWith('  - After merging lanes')) ?? '';
+
+    assert.ok(text.trimEnd().split('\n').length <= 40);
+    for (const key of [
+      'before any reviewer of the merged tree or the next lane starts',
+      "`~/.claude/scripts/cpu-lock gate <the repo's typecheck>`",
+      '`cargo check --workspace --all-targets`',
+      'guard tests',
+      'Red: repair it in the main session first.',
+    ]) assert.ok(rule.includes(key), `${key} in: ${rule}`);
+    assert.ok(text.indexOf('  - After merging lanes') > text.indexOf('  - `gate.cmd` is'));
   });
 });

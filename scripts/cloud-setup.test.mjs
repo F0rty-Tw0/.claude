@@ -67,7 +67,7 @@ describe('cloud-setup', () => {
   it('WHEN run THEN it exits 0', () => assert.equal(result.status, 0, result.stderr));
 
   it('WHEN run THEN memory files, agents and skills land in ~/.claude and harness files stay', () => {
-    for (const file of ['CLAUDE.md', 'AGENTS.md', 'agents/executor.md', 'skills/grug/SKILL.md', 'hooks/read-hint.js']) {
+    for (const file of ['CLAUDE.md', 'AGENTS.md', 'agents/executor.md', 'skills/grug/SKILL.md', 'hooks/nul-guard.js']) {
       assert.ok(existsSync(join(dst, file)), file);
     }
     assert.ok(!existsSync(join(dst, '.git')));
@@ -86,7 +86,7 @@ describe('cloud-setup', () => {
 
   it('WHEN rtk is missing THEN the rtk and cpu-guard hooks are dropped and the rest kept', () => {
     assert.ok(!commands.some((command) => /^rtk |cpu-guard/.test(command)), commands.join('\n'));
-    assert.ok(commands.some((command) => command.includes('read-hint.js')));
+    assert.ok(commands.some((command) => command.includes('nul-guard.js')));
     assert.ok(commands.some((command) => command.includes('commit-attribution-guard.js')));
   });
 

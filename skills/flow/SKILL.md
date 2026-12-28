@@ -39,7 +39,7 @@ flow --stacked --tick <plan folder>     # internal: the stacked loop's wake prom
    - **Supervised** -> `Skill("subagent-driven-development")` with the plan (fresh subagent + spec check per task).
    - **Stacked** (`--stacked`) -> the per-slice loop in `references/stacked.md`, running either mode above in Slice mode.
    - Workers (subagents from SDD or ralph, and any teammate messages) report into the orchestrator's context, so read verdicts and summaries, not diffs.
-4. **REVIEW** — first build the proof bundle (`code-review` `proof` mode) and pass it as the PR text; then `Skill("code-review")`. Triage feedback with `code-review-receiving`.
+4. **REVIEW** — first build the proof bundle (`code-review` `proof` mode) and pass it as the PR text, with the line `Full check: runs after this review`; then `Skill("code-review")`. Triage feedback with `code-review-receiving`. The full check runs once, after the last fix (Stage Gates).
 5. **FINISH** — `Skill("finishing-a-development-branch")` to integrate, merge, and clean up the branch/worktree. Several authorized branches from one run (lanes, parallel agents) → one `merge-batch` call, not one merge and gate each.
 
 ## Mode Selection (EXECUTE stage)
@@ -62,8 +62,8 @@ Do not advance a stage until its gate holds; if a gate can't be met, stop and re
 | -------- | -------------------------------------------------------------------------- |
 | IDEATE   | A spec that passed brainstorming's `cold-reader` agent and critic checks exists (typo, config, bump, format, or bug fix -> skip); interactive mode waits for the user's spec review, `--auto` continues |
 | PLAN     | Plan folder under `.claude/local/plans/` with testable acceptance criteria; interactive mode links the saved plan and waits for the user to review it (approving the idea or scope doesn't approve an unseen plan); `--auto` continues without the pause |
-| EXECUTE  | All plan tasks done; `build` exit 0 and the full project test suite passes (real output); a repo with `.claude/gate.json`: `gate full` green; every task whose **Real use** is not none ran it on the real app, and the orchestrator Read its screenshot or output (skill:run); a failure goes back to EXECUTE |
-| REVIEW   | `code-review` verdict is not BLOCK; findings fixed or dismissed; every acceptance criterion mapped to the proof bundle; a TRUNK verdict stops for human sign-off, even in `--auto`, unless the user's standing yes, as the desk's `agreement.json` holds it, plainly gives the sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap |
+| EXECUTE  | All plan tasks done; `build` exit 0; the tests the change touches, lint and the guard tests (tests that scan all code) pass (real output); a repo with `.claude/gate.json`: `gate task` green; every task whose **Real use** is not none ran it on the real app, and the orchestrator Read its screenshot or output (skill:run); a failure goes back to EXECUTE |
+| REVIEW   | `code-review` verdict is not BLOCK; findings fixed or dismissed; after the last fix, the full check green once, as open-pr Step 0 item 4 runs it (branches that go to `merge-batch` in local mode: its `gate full` is this check); every acceptance criterion mapped to the proof bundle; a TRUNK verdict stops for human sign-off, even in `--auto`, unless the user's standing yes, as the desk's `agreement.json` holds it, plainly gives the sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap |
 | FINISH   | Branch merged/PR opened and workspace/worktree cleaned up                  |
 
 Under `flow --stacked`, the EXECUTE, REVIEW and FINISH gates run per slice, as defined in `references/stacked.md`; the Real use check runs per slice too.

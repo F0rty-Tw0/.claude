@@ -126,7 +126,9 @@ const failed = [];
 const stopped = [];
 const skipped = [];
 
-const prompt = (minutes, role) => `${args.rules}\nExpected: ${minutes} min\n${role}`;
+const scratchName = (id, role, round) => `${id.replace(/[^A-Za-z0-9._-]/g, '-')}-${role}-${round}`;
+
+const prompt = (minutes, scratch, text) => `${args.rules}\nExpected: ${minutes} min\nScratch folder name: ${scratch}\n${text}`;
 
 const cdLines = (workdir) => `cd ${workdir}\nRun every command from there (\`cd ${workdir} && …\`): the shell may reset between calls.`;
 
@@ -150,7 +152,7 @@ function implText(task) {
 }
 
 function gateText(task, head) {
-  const launch = `Launch \`${gate.cmd}\` alone (no cpu-lock) with run_in_background as \`(${gate.cmd}) > <log> 2>&1; echo "EXIT=$?" >> <log>\`, <log> a new file under the OS temp dir, and wait with await-exit per the rules.`;
+  const launch = `Launch \`${gate.cmd}\` alone (no cpu-lock) with run_in_background as \`(${gate.cmd}) > <log> 2>&1; echo "EXIT=$?" >> <log>\`, <log> a new file in your scratch folder, and wait with await-exit per the rules.`;
   const ask = 'Fix nothing. Return exit (the EXIT= value), log (the log= path of the last GATE line, else <log>) and tree (`git rev-parse HEAD^{tree}`).';
 
   return `${cdLines(head.workdir)}\nGate for task ${task.id} at commit ${head.commit} (tree ${head.tree}).\n${launch}\n${ask}`;
@@ -219,7 +221,7 @@ async function runTask(task, at) {
   at.stage = 'impl';
   const implOpts = { label: `impl:${id}`, phase: 'impl', schema: IMPL_SCHEMA, model: models.impl, agentType: 'executor' };
   if (isolated) implOpts.isolation = 'worktree';
-  const impl = await agent(prompt(task.expectedMin, implText(task)), implOpts);
+  const impl = await agent(prompt(task.expectedMin, scratchName(id, 'impl', 0), implText(task)), implOpts);
   if (impl === null) return stop('impl');
   if (impl.status !== 'DONE') return failure('impl', `impl returned ${impl.status}: ${impl.summary}`, null);
   const unsafe = unsafeImpl(impl);
@@ -232,14 +234,14 @@ async function runTask(task, at) {
     if (gate) {
       at.stage = 'gate';
       const gateOpts = { label: `gate:${tag}`, phase: 'gate', schema: GATE_SCHEMA, model: models.gate, effort: 'low' };
-      gated = await agent(prompt(gate.expectedMin, gateText(task, head)), gateOpts);
+      gated = await agent(prompt(gate.expectedMin, scratchName(id, 'gate', round), gateText(task, head)), gateOpts);
       if (gated === null) return stop('gate');
       if (gated.exit !== 0) trouble = { stage: 'gate', reason: `gate exit ${gated.exit}`, text: gateTrouble(gated) };
     }
     if (!trouble) {
       at.stage = 'review';
       const reviewOpts = { label: `review:${tag}`, phase: 'review', schema: REVIEW_SCHEMA, model: models.review, agentType: 'code-reviewer' };
-      const review = await agent(prompt(task.expectedMin, reviewText(task, impl, head, gated)), reviewOpts);
+      const review = await agent(prompt(task.expectedMin, scratchName(id, 'review', round), reviewText(task, impl, head, gated)), reviewOpts);
       if (review === null) return stop('review');
       if (review.verdict === 'APPROVE') return { kind: 'done', branch: head.branch, commit: head.commit, tree: head.tree };
       const reason = `review ${review.verdict}: ${review.findings.join('; ')}`;
@@ -251,7 +253,7 @@ async function runTask(task, at) {
     const fixSchema = isolated ? ISOLATED_FIX_SCHEMA : FIX_SCHEMA;
     const fixOpts = { label: `fix:${id}#${round + 1}`, phase: 'fix', schema: fixSchema, model: models.fix, agentType: 'executor' };
     if (isolated) fixOpts.isolation = 'worktree';
-    const fixed = await agent(prompt(task.expectedMin, fixText(task, head, trouble.text, round + 1)), fixOpts);
+    const fixed = await agent(prompt(task.expectedMin, scratchName(id, 'fix', round + 1), fixText(task, head, trouble.text, round + 1)), fixOpts);
     if (fixed === null) return stop('fix');
     if (fixed.status !== 'DONE') return failure('fix', `fix returned ${fixed.status}`, null);
     const next = isolated ? fixed : { ...fixed, branch: head.branch, workdir: head.workdir };

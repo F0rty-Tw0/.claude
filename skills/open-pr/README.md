@@ -11,11 +11,11 @@ Every PR gets the same compact body:
 | Summary | 1–3 sentences: what changed, why if not obvious, one non-obvious impact |
 | Sketch | Optional single fenced block: pseudocode, call tree, file tree, Mermaid, or a `diff` of one of those |
 | `## Stack` | Only for stacked PRs: one line per PR + a merge-order line |
-| `## Proof` | Before/after pair of the change running (screenshot or CLI/console output), verified / not verified, review verdict |
+| `## Proof` | Before/after pair of the change running (screenshot or CLI/console output), verified / not verified, review verdict, full check result |
 
 Blast radius, test counts, ticket numbers, and branch details orient the agent while it builds proof; they stay out of the body.
 
-Process: Proof gate (code-review) > Gather changes > Scan repo context > Write body > Write title (<60 chars, lowercase) > Write summary > Polish (Red Flags, then humanizer on title and prose) > Present.
+Process: Proof gate (touched tests, code-review, then the full check once) > Gather changes > Scan repo context > Write body > Write title (<60 chars, lowercase) > Write summary > Polish (Red Flags, then humanizer on title and prose) > Present.
 
 ---
 

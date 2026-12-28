@@ -17,7 +17,7 @@ Write PR titles and descriptions that are concise, honest about impact, and soun
 ## The Process
 
 ```
-0. Proof gate        → proof bundle + fresh adversarial review (code-review skill); BLOCK → stop and ask
+0. Proof gate        → proof bundle, fresh adversarial review (code-review skill), then the full check once; BLOCK → stop and ask
 1. Gather changes    → git diff, git log against base branch
 2. Scan repo context → understand what areas the changes touch and what depends on them
 3. Write body        → compact template, same for every PR
@@ -49,16 +49,17 @@ Split → follow `references/stacking.md`. It builds the slices, then runs Steps
 Run skill:code-review. Every PR body carries a `## Proof` section — a hook (`hooks/pr-proof-guard.js`) blocks `gh pr create` without it, or without a `Before:`/`After:` pair (or `| Before | After |` table) under it.
 
 1. **Build proof** — `code-review` `proof` mode (`references/proof.md`, `templates/pr-proof.md`). Re-run tests **fresh**; reuse executor `Proof` blocks only as leads, never as output. Bug fix → base-failure check. Every PR → before/after pair of the change running: screenshot for UI, CLI/console/HTTP output otherwise. Test output or the diff never counts as the pair (`references/proof.md`, Before/after pair). UI PR → the After screenshot comes from a real run (skill:run) that performed the changed interaction. Non-UI PR → the After runs the changed path itself; docs or prompt-only → the smallest observable effect (proof.md).
-2. **Independent review** — only once item 1 is finished at HEAD: no "pending" line in the proof, local CI done and naming the HEAD sha, every number printed this turn. A reviewer sent earlier blocks on the gap, not the code (16 of 20 BLOCKs in 1–15 Nov 2026 were proof gaps on code that was right). Then `code-review` review mode on `<base>...HEAD`. It dispatches an independent reviewer; do not review your own work in this session. code-review reuses a stamp on HEAD and delta-reviews fix commits on top of one (code-review Step 1).
+2. **Independent review** — only once item 1 is finished at HEAD: the before/after pair, plus green runs of the tests the change touches, lint and the repo's guard tests (tests that scan all code), naming the HEAD sha, every number printed this turn. No "pending" line in the proof except `Full check: runs after this review` (item 4), which is no proof gap. A reviewer sent earlier blocks on the gap, not the code (16 of 20 BLOCKs in 1–15 Nov 2026 were proof gaps on code that was right). Then `code-review` review mode on `<base>...HEAD`. It dispatches an independent reviewer; do not review your own work in this session. code-review reuses a stamp on HEAD and delta-reviews fix commits on top of one (code-review Step 1).
 3. **Verdict gate:**
    - `BLOCK — …` → **do not open the PR.** Show the blockers, then AskUserQuestion: *fix first (Recommended)* / *open as draft with blockers listed in Proof*. Only open (draft, `gh pr create --draft`) on the user's explicit choice.
    - `APPROVE — …` → continue.
    - `Review skipped: convention-only diff` → continue as APPROVE; item 1 (proof) still applies.
    - No before/after pair (the reviewer reports it as a proof gap) → same as BLOCK: say why it's missing and ask *capture first (Recommended)* / *open as draft with `Before: not captured — <why>` and the gap in Not verified*. PRs used to ship with proof that code was written, not that it worked.
    - Fixes applied after the verdict (blockers or accepted should-fixes) → commit them if the user authorized commits (skill:meaningful-commits), else ask first; then re-run item 1 for the touched proof and item 2 (a delta review) before `gh pr create`. At most 2 delta rounds (code-review Delta budget). Anything above P3 left after delta round 2 (a BLOCK, or CHANGES with a P0-P2 finding) stops for the user: ask, no round 3. Leftover P3/Note findings from any delta round go in one fix pass whose executor report carries its `Fails on revert:` lines, with no further delta round.
-4. **Trim for the body** — the full proof bundle (blast radius, test counts, gate, invariants) stays with you. Only the compact `## Proof` from Step 3 goes in the body.
+4. **Full check, once** — after APPROVE, a skipped review, or a CHANGES whose findings are all fixed (and delta-reviewed as item 3 says) or dismissed with evidence, run what the repo's CI runs (`gate full` where the repo has `.claude/gate.json`; neither of the two: the build, lint and all test files) after the last fix on HEAD merged with the newest target branch (stacked PR: its parent). The target has commits HEAD lacks → merge them in a scratch worktree, so the branch stays at the reviewed commit; a conflict, or a red that only the merged tree shows → merge the target into the branch, fix it there, and start again at item 1. A green run of the same tree counts; under `flow --stacked` the slice gate, green on this HEAD, is this check. Red → fix, re-run the touched proof, delta review of the fix (name the red command and tests in the PR text you send; item 3's limit holds), run it again; no PR on red. Red on the target alone too → not from this change: name those tests under Not verified and ask before you open the PR. Then replace the `Full check:` line in the proof with the command, its result and the two commits it ran on; that edit needs no new review.
+5. **Trim for the body** — the full proof bundle (blast radius, test counts, gate, invariants) stays with you. Only the compact `## Proof` from Step 3 goes in the body.
 
-Updating a PR after new commits → re-run Step 0 (1–3) and replace the `## Proof` section; stale proof is no proof.
+Updating a PR after new commits → re-run Step 0 (1–4) and replace the `## Proof` section; stale proof is no proof.
 
 Screenshots go in with `gh pr create --attach <path>`, one flag per file, and the body references the same paths. Every later create or edit that sends a body (`--body`, `--body-file`) repeats the same `--attach` flags: the body still holds local paths, and without them it overwrites the hosted URLs and the images break. No screen changed → a `No screenshots: <why>` line in `## Proof`; `hooks/pr-proof-guard.js` blocks a body with neither, or with a local image not passed to `--attach`.
 
@@ -108,6 +109,7 @@ Every PR gets the same compact body, because long bodies go unread and bury the 
 - Verified: <one line>
 - Not verified: <one line>
 - Review: <verdict> @ <short sha>
+- Full check: `<cmd>` → <result> @ <head sha> + <target sha>   ← "runs after this review" until Step 0 item 4; "not run" on a draft opened despite BLOCK
 - Blockers: <one line each>   ← only on a draft opened despite BLOCK
 
 <before/after screenshot table for UI changes, or fenced output when one line can't show it; the blank line above keeps GitHub from rendering it as text inside the last bullet>
@@ -210,7 +212,7 @@ EOF
 
 `--attach` only for UI PRs, one flag per image path in the body. A `--body-file` path may use `~` or an inherited env var, but not one the same command sets or the shell owns: `pr-proof-guard.js` refuses `P=/tmp; gh pr create --body-file "$P/body.md"` and `$PWD/body.md`. Write such paths literally, in drive form on Windows (`C:/…`, not Git Bash's `/c/…`). The guard reads the body file before the command runs, so write it in an earlier tool call: `sed … > body.md && gh pr create --body-file body.md` in one call is refused.
 
-Inside an approved split, skip the wait: create each PR after its Step 0 APPROVE (`references/mechanics.md`, Push + open).
+Inside an approved split, skip the wait: create each PR once its Step 0 holds, full check included (`references/mechanics.md`, Push + open).
 
 Once the PR (or the last PR of a split) is created, offer skill:wrap-up in one line: "Run a retro to turn this session's mistakes into checks or rules?" Run it on a yes. `code-review-receiving` offers it again after human review.
 

@@ -1,7 +1,7 @@
 // Run: node --test scripts/tool-friction.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -92,9 +92,17 @@ describe('tool-friction', () => {
     assert.equal(env.BASH_DEFAULT_TIMEOUT_MS, undefined);
   });
 
+  it('settings.json, hooks.json, AGENTS.md and CLAUDE.md name only hook scripts that exist', () => {
+    for (const file of ['settings.json', 'hooks/hooks.json', 'AGENTS.md', 'CLAUDE.md']) {
+      const named = read(file).match(/hooks\/[\w.-]+\.m?js\b/g) ?? [];
+      assert.ok(named.length > 0, `${file} names no hook: the pattern is stale`);
+      for (const hook of named) assert.ok(existsSync(join(here, '..', hook)), `${file} names ${hook}`);
+    }
+  });
+
   it('retro A AGENTS.md: 270 s cap, EXIT= launch, subagents wait with await-exit', () => {
     const line = read('AGENTS.md').split('\n').find((l) => l.startsWith('- Waiting:'));
-    for (const s of ['past 270 s', 'echo "EXIT=$?" >> <log>', '~/.claude/scripts/await-exit <log> 260', '`timeout: 270000`',
-      'again on exit 124', 'never wrapped in `cpu-lock`', 'Main session: wait for the notification', 'Why:']) assert.ok(line.includes(s), s);
+    for (const s of ['past 270 s', 'echo "EXIT=$?" >> <log>', '~/.claude/scripts/await-exit <log> 240', '`timeout: 270000`',
+      'again on exit 124, in a new message', 'never wrapped in `cpu-lock`', 'Main session: wait for the notification', 'Why:']) assert.ok(line.includes(s), s);
   });
 });
