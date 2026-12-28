@@ -220,6 +220,7 @@ const DENIED_COMMANDS = [
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
   '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk repairs*', '*scripts/desk quota*', '*scripts/desk close*',
+  '*scripts/desk cancel*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -771,7 +772,7 @@ function toYesRules(slug, boardPath) {
   return `Standing yes: the user can give one yes for all requests. It is the \`text\` in \`${boardPath}/agreement.json\`, and what that file holds now counts, also when it was saved or changed after you started. A copy in a prompt or a handoff only says what it was then. For what these words cover, it is the yes that the git rule and the merge rule ask for, so write no question about it. Where this paragraph differs from those two rules, it wins.
 1. When the work is finished, committed and through REVIEW without BLOCK, run the check of merge rule 1. When the repo has neither CI for PRs nor a gate file, run all its test files and name them in the report; when it has none, the check cannot run. Green: push the branch that holds the work (this one, or the one you made for this request in another repo that the words name), open its PR, and merge it as merge rules 3 to 5 say, but take only the steps that the words allow. When they don't allow a PR or a merge at all, stop before that step, report \`done\`, and name it in the report as still open. Before the merge, read the rules and checks of GitHub as merge rule 2 says, and use \`--admin\` only when the words name every rule and check that GitHub would skip; a check of GitHub that has not ended counts as missing, so don't wait for it. Red, or a check that cannot run: push nothing, merge nothing, and ask.
 2. You may push that branch again, without force, until its PR is merged; a new commit of your own needs a new check, but no new yes. When the target branch has moved, check again. When it conflicts, merge the target branch into your branch, solve the conflict, have the solution reviewed, and check again.
-3. Right before each push, before you open the PR and right before the merge, read \`${boardPath}/agreement.json\` again, and run \`date\` when its words name an end. When the file is missing, can't be read, its words don't allow the step, or that end has passed (in the user's local time), there is no standing yes for it: go no step further. When you took an earlier step under it, write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says; else report \`done\`, as the git rule says. In the same moment look for the file \`${boardPath}/holds/${slug}.md\`. When it is there, the user holds back a step and the words are still on their way: take no such step, also with a yes, write \`blocked ${HOLD_REPORT}\` as your report, and end your turn. That file is never an answer and never a yes. The repeat at once that the git rule asks for belongs to the same try: read nothing before it.
+3. Right before each push, before you open the PR and right before the merge, read \`${boardPath}/agreement.json\` again, and run \`date\` when its words name an end. When the file is missing, can't be read, its words don't allow the step, or that end has passed (in the user's local time), there is no standing yes for it: go no step further. When you took an earlier step under it, write a \`blocked\` report that asks for the steps that are left, as merge rule 2 says; else report \`done\`, as the git rule says. In the same moment look for the file \`${boardPath}/holds/${slug}.md\`. When it is there, the user holds back a step and the words are still on their way: take no such step, also with a yes, write \`blocked ${HOLD_REPORT}\` as your report, and end your turn. That file is never an answer and never a yes. Read \`${boardPath}/decide.json\` too: when its \`text\` forbids or holds back this step, don't take it, also when \`until\` has passed, as point 5 of the Question rule says. The repeat at once that the git rule asks for belongs to the same try: read nothing before it.
 4. Ask all the same, with a question that names the steps that follow a yes, and only steps that the words allow, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off, unless the \`text\` in \`agreement.json\` plainly gives this sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap (a sentence that refuses the sign-off or keeps it for the user gives none, and a limit in it holds; after the sign-off, go on at 1); the repo or the target branch is not one that the words name; the PR would bring file changes that were not made for this request; GitHub wants something that the words don't name; or auto mode refuses the step; when it does so because it has not seen the saved yes, say that in the report: the desk can send you the saved words. Commits whose changes the target branch already has are no reason to ask, except in a public repo. A sign-off from the standing yes covers only commits that a review has seen: have later ones reviewed first. After a merge with such a sign-off, the \`done\` report names the files and lines that the review wanted a human to read. "All my repos" names every repo whose owner on GitHub is the user's own account, and no other.
 5. In a public repo, read \`git log -p -m\` of the commits you would push, the branch name and the PR text before each push: they may not hold the user's words, the name or content of a private repo, or personal data. Take these out of the commits themselves, because a later commit leaves them in the history, and check again; ask when you can't.
 6. In the \`done\` report, name in one line which of GitHub's rules and checks the merge skipped. In a handoff, quote the \`text\` of \`agreement.json\` word for word, as the standing yes of the user with its date, because auto mode looks for a yes that is quoted; it is never used up, and it ends only as 3 says.`;
@@ -802,7 +803,7 @@ How to ask: the user reads the question in another chat and sees only your repor
 
   return {
     question,
-    handoff: ` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${boardPath}/requests/${slug}.md\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff, read the deciding words as point 2 of the Question rule says. When they hold, the first line under \`## Standing grants\` is this one, with the date of \`savedAt\` and the \`text\` of the file, on one line: ${toGrant('<date>', '<text>')} When there are none, it is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: ${noGrant}`,
+    handoff: ` When the size limit of skill:handoff leaves too little room, shorten other things, never these rules, these answers, a quoted yes with whether it is used up, or an open question. The next session reads \`${boardPath}/requests/${slug}.md\` before its first decision; what the handoff says about a used yes or a later answer wins over that file. Before you write a handoff, read the deciding words as point 2 of the Question rule says. Quote every limit in them on a push, a PR or a merge word for word, also when they have ended. When they hold, the first line under \`## Standing grants\` is this one, with the date of \`savedAt\` and the \`text\` of the file, on one line: ${toGrant('<date>', '<text>')} When there are none, it is this one instead, also when an earlier handoff has the other one and whatever skill:handoff says about copying grants: ${noGrant}`,
     grant: decision ? toGrant(decision.savedOn, joinColumns([decision.text.trim()], '')) : noGrant,
   };
 }
@@ -1102,8 +1103,13 @@ function formatCommits({ slug, baseSha }, root) {
   return `${count} ${count === 1 ? 'commit' : 'commits'}, the last ${minutes} min ago`;
 }
 
+// The worker writes this file, so one that cannot be read, such as a folder, counts as no step.
 function formatStep({ slug }, { dir }) {
-  const [line] = (readText(join(dir, 'reports', `${slug}.progress`)) ?? '').trim().split(/\r?\n/, 1);
+  let text = '';
+
+  tryStep(() => { text = readText(join(dir, 'reports', `${slug}.progress`)) ?? ''; });
+
+  const [line] = text.trim().split(/\r?\n/, 1);
 
   return line && `step: ${line.slice(0, STEP_MAX_CHARS)}`;
 }
@@ -1312,7 +1318,7 @@ ${toQuote(text)}`;
 function toYesPart({ text, savedOn }, board) {
   return `The user's standing yes, saved on ${savedOn} for all requests, in these words:
 ${toQuote(text)}
-It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${toSlashes(toWordsPath(AGREEMENT, board))}\` is missing, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet. Newer words in that file take their place.`;
+It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${toSlashes(toWordsPath(AGREEMENT, board))}\` is missing, when a local check is red or could not run, or when the request or the newest answer of the user, also one in this same prompt, wants no push or merge yet. Newer words in that file take their place.`;
 }
 
 const toGiven = ({ agreement, decision }) => ({ agreement: agreement?.text ?? null, decision: decision?.text ?? null, until: decision?.until ?? null });
@@ -1995,7 +2001,7 @@ function undoAnswer({ slug, sessionId8 }, board, { hadReport, seenEntry, otherId
 // a report. Its `kind` is missing for an answer of the user, `hold` for words that hold back a step, and `desk` for a text of
 // the desk itself. A prompt with such held words brings no saved words: a yes would stand behind them as if it were newer.
 function sendAnswer(row, session, answer, board) {
-  const { slug, sessionId8, hold, given: oldGiven } = row;
+  const { slug, sessionId8, hold, given: oldGiven } = row; // read now, because each saveRow changes the row
   const isAnswer = answer.kind === undefined;
   const isHeld = answer.kind === 'hold' || (isAnswer && hold !== undefined);
   const lostWords = isAnswer ? toLostWords(row.answer) : '';
@@ -2024,7 +2030,7 @@ function sendAnswer(row, session, answer, board) {
   // The worker has the text by now. An error here would get it sent a second time.
   tryStep(() => saveRow(board, slug, { note: isAnswer ? null : findLostNote(row) ?? null, given }));
 
-  if (isHeld) tryStep(() => clearHold(row, board));
+  if (isHeld) tryStep(() => clearSentHold({ slug, hold }, board));
 
   tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
   spareDaemon();
@@ -2067,6 +2073,7 @@ function dropAnswer(board, slug, isHold) {
 }
 
 const toHoldPath = (slug, { dir }) => join(dir, 'holds', `${slug}.md`);
+const toHoldFile = (keptAt) => `${HOLD_FILE}Written at ${keptAt}.\n`; // the time tells the files of two holds apart
 const toHoldKey = (slug) => `hold ${slug}`; // in seen.json, as toAnswerKey
 const hasHoldFile = (slug, board) => existsSync(toHoldPath(slug, board));
 const isHoldReport = (report) => report?.kind === 'blocked' && report.text.replace(/\.$/, '') === HOLD_REPORT;
@@ -2075,6 +2082,14 @@ const isHoldReport = (report) => report?.kind === 'blocked' && report.text.repla
 function clearHold({ slug }, board) {
   retryWhileBusy(() => rmSync(toHoldPath(slug, board), { force: true }));
   saveRow(board, slug, { hold: undefined });
+}
+
+// A newer hold writes its file while it still waits for the lock, so a delivery only removes the file of the words it brought.
+function clearSentHold({ slug, hold: sent }, board) {
+  const isNewer = hasHoldFile(slug, board) && readText(toHoldPath(slug, board)) !== toHoldFile(sent.keptAt);
+
+  if (isNewer) saveRow(board, slug, { hold: undefined });
+  else clearHold({ slug }, board);
 }
 
 // Returns why these words cannot go out alone now, undefined when they can. A request that sleeps over its question takes no
@@ -2095,12 +2110,12 @@ function findHoldObstacle(row, sessions, board) {
   return findAnswerLimit(row, sessions, board);
 }
 
-function holdRow(board, { slug, text }) {
+function holdRow(board, { slug, text, keptAt }) {
   const row = findStarted(slug, board);
   const words = [row.hold?.text, text].filter(Boolean).join('\n');
 
-  writeInFolder(toHoldPath(slug, board), HOLD_FILE); // again, because a start may have delivered older words meanwhile
-  saveRow(board, slug, { hold: { text: words, keptAt: new Date().toISOString() } });
+  writeInFolder(toHoldPath(slug, board), toHoldFile(keptAt)); // again, because another hold may have written its own meanwhile
+  saveRow(board, slug, { hold: { text: words, keptAt } });
 
   if (row.answer) sendKeptRow(row, board);
   if (row.hold) sendHold(row, board);
@@ -2110,12 +2125,13 @@ function holdRow(board, { slug, text }) {
 // goes only once the session has the words.
 function hold(root, { slug, text }) {
   const board = openBoard(root);
+  const keptAt = new Date().toISOString(); // before the lock, because the user wrote the words before that wait
 
   findStarted(slug, board);
-  writeInFolder(toHoldPath(slug, board), HOLD_FILE);
+  writeInFolder(toHoldPath(slug, board), toHoldFile(keptAt));
 
   try {
-    withBoard(root, (locked) => holdRow(locked, { slug, text }));
+    withBoard(root, (locked) => holdRow(locked, { slug, text, keptAt }));
   } catch (error) {
     const row = openBoard(root).rows.find((item) => item.slug === slug);
     const isSaved = row?.hold?.text.endsWith(text) === true;
@@ -2123,7 +2139,11 @@ function hold(root, { slug, text }) {
     if (row?.stored !== 'started') rmSync(toHoldPath(slug, board), { force: true });
     if (isSaved || row?.stored !== 'started') throw error;
 
-    throw new Error(`${error.message}; the step of ${slug} is held back for now, but the words are not saved: send them again`);
+    // Only a worker that a start of this desk launched looks for the file, see sendHold.
+    const isStopped = row.startedAt !== undefined && hasHoldFile(slug, board);
+    const effect = isStopped ? `the step of ${slug} is held back for now, but the words are not saved` : `the words are not saved, and ${slug} can still take the step`;
+
+    throw new Error(`${error.message}; ${effect}: send them again`);
   }
 }
 

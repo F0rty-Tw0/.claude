@@ -180,7 +180,7 @@ The desk reads the fixed lines of the report, pulls the merged branch into this 
 
 Don't close a row that the user wants to keep, or while a push, a pull request or a merge that they asked for is not done. Try every kept row again after each new `done` report, because that request may hold its work; a row with the same reason as before gets no new line.
 
-- When the user says that they merged it themselves, add `--merged <branch>`, with the target that the report names, else the default branch. This is not for a `waiting` or `working` request: there the words go to the worker as an answer.
+- When the user says that they merged it themselves, add `--merged <branch>`, with the target that the report names, else the default branch. Ask when that name has anything but letters, digits and `.`, `_`, `/`, `-`: it would run as a command. This is not for a `waiting` or `working` request: there the words go to the worker as an answer.
 - `install the packages from <lockfile>`: do that as a small step, and then the build or code generation that the report names for you. For another repo, such as `~/.claude`, say what the report leaves to do there.
 - After every close and every cancel that worked, run `~/.claude/scripts/desk start`: nothing else starts the requests behind it.
 - Never merge, push or open a pull request yourself. Never cancel to get around a `kept` or an `ask`: that is only for what the user chose.

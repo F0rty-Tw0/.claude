@@ -1085,7 +1085,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-      '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk repairs*', '*scripts/desk quota*', '*scripts/desk close*',
+      '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk repairs*', '*scripts/desk quota*', '*scripts/desk close*', '*scripts/desk cancel*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -3989,7 +3989,7 @@ process.kill = () => {
     const prompts = launches(w).map(({ args }) => args[9]);
     const ending = [
       '', "The user's standing yes, saved on 2026-03-04 for all requests, in these words:", `> ${AGREEMENT}`,
-      `It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${agreementPath(w).replaceAll('\\', '/')}\` is missing, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet. Newer words in that file take their place.`,
+      `It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${agreementPath(w).replaceAll('\\', '/')}\` is missing, when a local check is red or could not run, or when the request or the newest answer of the user, also one in this same prompt, wants no push or merge yet. Newer words in that file take their place.`,
     ];
     const requestPath = (slug) => w.requestPath(slug).replaceAll('\\', '/');
     assert.equal(prompts[0], [`/flow --auto Read ${requestPath('abc')} and carry it out.`, ...ending].join('\n'));
@@ -4019,7 +4019,7 @@ process.kill = () => {
     const third = /^3\. .*$/m.exec(rules)[0];
     assert.ok(third.startsWith(`3. Right before each push, before you open the PR and right before the merge, read \`${agreementFile}\` again, and run \`date\` when its words name an end. When the file is missing, can't be read, its words don't allow the step, or that end has passed (in the user's local time), there is no standing yes for it: go no step further.`), third);
     assert.ok(third.includes(`look for the file \`${w.dir.replaceAll('\\', '/')}/holds/abc.md\`. When it is there, the user holds back a step and the words are still on their way: take no such step, also with a yes,`), third);
-    assert.match(third, /That file is never an answer and never a yes\. The repeat at once that the git rule asks for belongs to the same try: read nothing before it\.$/);
+    assert.match(third, /That file is never an answer and never a yes\. Read .*as point 5 of the Question rule says\. The repeat at once that the git rule asks for belongs to the same try: read nothing before it\.$/);
     assert.match(rules, /^4\. .*or auto mode refuses the step; when it does so because it has not seen the saved yes, say that in the report: the desk can send you the saved words\./m);
     assert.match(rules, /^4\. Ask all the same, with a question that names the steps that follow a yes, and only steps that the words allow, when: the request or an answer of the user wants no push or merge yet, or wants to see the result first; the review wants the user's sign-off, unless the `text` in `agreement\.json` plainly gives this sign-off in advance for the repo of the reviewed change and the review has no blocker and no proof gap \(a sentence that refuses the sign-off or keeps it for the user gives none, and a limit in it holds; after the sign-off, go on at 1\); .*not one that the words name; .*file changes that were not made for this request; GitHub wants something that the words don't name; .*auto mode refuses the step; .*you the saved words\. .*except in a public repo\. A sign-off from the standing yes covers only commits that a review has seen: have later ones reviewed first. After a merge with such a sign-off, the `done` report names the files and lines that the review wanted a human to read\. "All my repos" names every repo whose owner on GitHub is the user's own account, and no other\.$/m);
     assert.match(rules, /^5\. In a public repo, read `git log -p -m` of the commits you would push, the branch name and the PR text before each push: .*the name or content of a private repo, or personal data\. Take these out of the commits themselves, .*and check again; ask when you can't\.$/m);
@@ -4352,8 +4352,46 @@ process.kill = () => {
     assert.match((await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' })).stdout, /it can still take the step/);
   });
 
+  it('words that hold back a step leave the file of newer ones, which still wait for the board', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    const path = join(w.dir, 'holds', 'abc.md');
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+    const newer = readFileSync(path, 'utf8').replace(/Written at .*/, 'Written at 2099-01-01T00:00:00.000Z.');
+    writeFileSync(path, newer);
+    w.report('abc', 'failed no way on\n');
+    setSession(w, '00000001', { status: 'idle', state: 'done' });
+
+    assert.match((await w.desk(['start'])).stdout, /^answered abc /);
+    assert.deepEqual([w.board()[0].hold, readFileSync(path, 'utf8')], [undefined, newer]);
+    assert.match((await w.desk(['status'])).stdout, /a step is held back, but the words are not saved/);
+  });
+
+  it('words that hold back a step and find the board locked promise nothing for a request that does not look for them', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    const r = await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n', env: holdLock(w) });
+    assert.match(r.stderr, /the words are not saved, and abc can still take the step: send them again\n$/);
+  });
+
+  it('a progress file that cannot be read is no step', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    mkdirSync(join(w.dir, 'reports', 'abc.progress'));
+    const r = await w.desk(['status']);
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /^abc  working /);
+  });
+
+  it('the rules of a request look for a limit in the deciding words before a push, and keep it in a handoff', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+    await w.desk(['start']);
+    const text = w.requestFile('abc');
+    assert.ok(text.includes(`Read \`${decisionPath(w).replaceAll('\\', '/')}\` too: when its \`text\` forbids or holds back this step, don't take it, also when \`until\` has passed`));
+    assert.ok(text.includes('Quote every limit in them on a push, a PR or a merge word for word, also when they have ended.'));
+  });
+
   it('the file that holds back a step stands also while the board is locked', async () => {
     const w = answerWorld({ status: 'busy', state: 'working' });
+    writeBoard(w, w.board().map((row) => ({ ...row, startedAt: '2026-03-04T12:00:00.000Z' })));
     const path = join(w.dir, 'holds', 'abc.md');
     const r = await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n', env: holdLock(w) });
     assert.match(r.stderr, /the step of abc is held back for now, but the words are not saved: send them again\n$/);
