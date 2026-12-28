@@ -35,11 +35,35 @@ Reports live outside the project repo because HTML diffs are noisy; commit one o
 1. Start from [house.html](house.html): copy it, keep its `<head>` and `<style>` as they are, and replace the sample body with your content using its components. Every report shares this look so the user recognizes the layout at a glance; don't restyle per report. Its tokens meet the Artifact tool's theme contract, so after the outer-tag strip above the same content publishes as an Artifact. Changing the house style means editing `house.html` with `skill:frontend-design`.
 2. For layout ideas, read the matching example in [examples/](examples/) (table below) from `<body>` down: `grep -n '<body'`, then Read from that line. Take its structure and techniques only; skip its form controls and copy-out buttons. Ignore its CSS: the gallery's look (cream background, serif with terracotta accent, pills, monospace labels) is what `skill:frontend-design` bans. All 24 are catalogued in [catalog.md](catalog.md).
 3. One file: inline CSS and JS, no build step, nothing external except the Google Fonts link (offline it falls back to Verdana). Inline SVG for diagrams.
-4. Top of the page: the result banner, one line, colored by outcome. The rest is for scanning: short sections, one idea per line, tabs or `<details>` for depth. No table of contents and no theme toggle: the theme follows the OS.
+4. Top of the page, in this order: the result banner (one line, colored by outcome), the failures, the number tiles if there are any, then the main picture. The rest is for scanning: short sections, one idea per line, tabs or `<details>` for depth. No table of contents and no theme toggle: the theme follows the OS.
 5. If the user must decide anything, show the options (house.html's options and triage components) with your recommendation and label them A, B, C so the AskUserQuestion that follows can refer to them. Don't add radios, selects, textareas, or copy buttons.
 6. Real data only. Render diffs from actual `git diff`, numbers from actual command output, and label claims **confirmed** (with the file:line or command) or **inferred**, same as in the terminal. A pretty page with an invented number is worse than none.
 7. HTML-escape every code snippet, diff, and command output (`&` → `&amp;`, `<` → `&lt;`, `>` → `&gt;`). One unescaped `<` in a diff silently swallows the rest of the page.
-8. Before opening: if the page has a `<script>`, copy it to a scratch file and run `node --check` on it. A syntax error kills the tabs without any visible sign.
+8. Before opening: if the page has a `<script>`, copy it to a scratch file and run `node --check` on it. A syntax error kills the tabs without any visible sign. Then look at the page once: take a screenshot with headless Chrome or Edge, Read it, and fix overlapping labels, cut text and arrows that miss their box. The flags are `--headless=new --user-data-dir=<new scratch dir> --window-size=1280,6000 --screenshot=<file> <file URL>`: without its own profile folder it can clash with a browser that is already open, and a page taller than the window is cut. Set the height near the page's own, or crop: Read shrinks a tall shot until small labels blur. A shot shows only the open tab, so for tabs take it from a scratch copy with `hidden` removed from the panels. On Windows build the URL with `file:///$(cygpath -m <path>)`; `file:///c/Users/…` does not load.
+
+## Tell it in pictures
+
+The user is very visual and wants every report told in pictures as far as possible (2026-12-28, after a PR explainer with maps and diagrams; 9 of the 11 pages around it had only bullets and tables). So a page is a row of pictures with short labels, not text with a picture added. Build it in this order:
+
+1. Number tiles, when the content has at least 2 numbers that matter; never filler counts. Then, on every page, the main picture: the one that explains the whole result without the text.
+2. One picture per section, above its text. What the section answers picks the picture:
+
+| The section answers | Picture | house.html |
+|---|---|---|
+| Who may do what, what works where | Yes/no map | `#map` |
+| How parts connect, what calls what, what comes next | Box-and-arrow diagram; allowed arrows green with ✓, forbidden ones red and dashed with ✕ | `#flow` |
+| What changed, wrong against right | Pair, side by side | `#pair` |
+| How numbers compare or move | Bar or line chart, with skill:dataviz | build it from the tokens |
+| What a screen looks like | Screenshots before and after, embedded as data URIs | `#pair` |
+| When things happened | Timeline | `examples/12-incident-report.html` |
+
+3. Text only labels what the picture shows: one or two short lines per picture. Longer reasons, logs and edge cases go into rows that open.
+
+Sections of single facts stay text: the flags at the top, the claims list, `Next`. The triage list stays a list. Options stay cards; when they differ in look or structure, draw each one inside its card.
+
+- A list of more than 5 items with detail becomes rows that open (`#rows`), each with a tag for its kind. The triage list is the exception: its reasons stay visible, because the user judges them.
+- Give each picture a caption or label that says what its colors mean. Color is never the only sign: keep the ✓, ✕ or word next to it.
+- A picture shows the content's own facts: real folder names, real calls, real counts.
 
 | Output | Read first | Required sections |
 |---|---|---|

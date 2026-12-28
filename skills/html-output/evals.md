@@ -41,6 +41,18 @@ A third arm checks discovery: the same prompt with no mention of the skill, plus
 
 Baseline 1 of 6 matched the expected routing (C). Told, 6 of 6. Discovery, 6 of 6 on routing, quoting the AGENTS.md Output style line. The baseline ran before any skill file or AGENTS.md line existed. Told and discovery ran at the SKILL.md that added the scratchpad, house-style and local-file rules; the git-state wording changed after and does not touch routing.
 
-Stale since 2026-10-17: row E's "Copy as prompt and textarea" and `18-editor-triage-board.html` predate the read-only rule and the removal of the editor pages; re-run before trusting E.
+Told arm re-run 2026-12-28, after "Tell it in pictures" was added: 6 of 6. Row E is current again: a read-only triage page from house.html's triage list and `unknowns/05-churn-brainstorm.html`, then AskUserQuestion to accept or adjust. Its cell in the table above is from before the read-only rule. Baseline and discovery were not re-run.
 
 Open gaps the told arm named: D fits both the PR writeup and pre-merge rows; E overlaps the `triage` skill; plan mode blocks the plan page for decisions AGENTS.md sends to plan mode.
+
+## Picture check
+
+Re-run after a change to "Tell it in pictures" or to the parts of house.html. Give a fresh `general-purpose` agent a file of 8-10 plain facts and only this: "Read <skill dir>/SKILL.md and write the report page for the facts in <file> to <page>". Don't mention pictures. Screenshot the page with headless Chrome and look at it.
+
+It passes when the tiles (if the facts hold 2 or more numbers that matter) and a main picture come right after the flags, every other section except the options, the triage list, the claims and `Next` is a picture, each picture has a caption or label for its colors, and nothing overlaps or is cut.
+
+| 2026-12-28 | Skill before | Skill after |
+|---|---|---|
+| Done-task report, 8 facts | 3 pictures; before/after, checks and git state as text or a table; no tiles | Pass: tiles, yes/no map, pair, bar chart, wiring diagram, checks strip, git state diagram |
+| Dependency update, 8 facts | not run | Pass: tiles, pipeline diagram, package strip, two before/after bar charts |
+| Concept explainer, 8 facts without results | not run | Pass: no tiles, decision diagram, tabs with a timeline each, yes/no map, two more diagrams |
