@@ -4178,7 +4178,8 @@ describe('orchestrator role', () => {
   });
   it('reads every report with the desk, so that it has the id for an answer', () => {
     const rules = sectionOf('An answer to a worker');
-    assert.match(rules, /`~\/\.claude\/scripts\/desk report <slug>` prints `report <id>` and the report below it\. Read every report this way, never with the Read tool, and when the output is cut, read the rest before you show it\. The id is for you only/);
+    assert.match(rules, /`~\/\.claude\/scripts\/desk report <slug>` prints `report <id>` and the report below it\. Read every report this way, never with the Read tool, and when the output is cut, read the rest before you show it, from the file in which Bash saved that same output\. Never put two prints together: the second may be another report\. The id is for you only/);
+    assert.match(body, /`Read` is for .*, for the saved output of a `desk report` that was cut,/);
     assert.match(body, /`reports\/<slug>\.md`, you print with `desk report <slug>`, never with `Read`, because an answer needs its id/);
     assert.doesNotMatch(body, /\bReads? (`reports|its report|the report|each report|it again|it, then)/);
     for (const state of ['waiting', 'ready', 'stalled', 'check']) {
@@ -4192,11 +4193,21 @@ describe('orchestrator role', () => {
     assert.match(rules, /All words in one `desk answer` belong to one id\. When a report has another id than before, its questions get new letters, also when they read the same, .*answers that you hold back for the old report are not sent: say so and ask again\.$/m);
     assert.match(rules, /^- Never print a report only to get an id for older words\. .* only in two cases: it asks exactly the questions, .* you still have those to compare; or it asks nothing, and the words say by themselves what they want, such as `also update the README`\. A number, a letter or a plain yes or no never goes to a report that asks nothing\. A yes to a push, a pull request or a merge, also as an option that leads to one, never goes out this way: .* ask again\. In every other case, also in a fresh context without the old question, send nothing and show the report\./m);
     assert.match(rules, /older words go along only when they belong to the same report\./);
-    assert.match(rules, /^- Leave `--report` out only for a request that has no report\.$/m);
+    assert.match(rules, /^- Leave `--report` out only for a request that has no report\. While a row says `working`, never send it a yes to a push, a pull request or a merge: say so, and ask once it has stopped\.$/m);
     assert.match(rules, /^- An offer that sends words to a worker, .* uses the id of the report that you printed for the offer\./m);
   });
   it('lets words that hold back a step go out whatever the report asks', () => {
-    assert.match(sectionOf('An answer to a worker'), /^- Words that forbid or hold back a push, a pull request or a merge are the exception, .*: they go out whatever the report asks, .* Print the report right before and use its id\. When it asks something, add `Question 1: not answered yet` for each of its questions, .* send them again, without asking\.$/m);
+    const rules = sectionOf('An answer to a worker');
+    assert.match(rules, /^- Words that forbid or hold back a push, a pull request or a merge are the exception, .*: they go out whatever the report asks\. Print the report right before and use its id\. .* print it again and send only the words that hold back the step again, without asking\.$/m);
+    assert.match(rules, /for each such question, .*don't ask the user these questions until then\./);
+  });
+  it('never lets a yes go out next to words that hold back a step', () => {
+    const rules = sectionOf('An answer to a worker');
+    assert.match(rules, /Unless it is for sure the report that the user saw, nothing else goes along: no option that was chosen for an older question, and no yes to another step\. Of `push it, but don't merge yet` only `don't merge yet` goes out; show what the report says now, and ask for the push again once the worker has stopped\./);
+    assert.match(rules, /Send them when it stops, whatever its report asks, but never a yes that stands next to them\./);
+  });
+  it('keeps the answer to the report that the user saw next to words that hold back a step', () => {
+    assert.match(sectionOf('An answer to a worker'), /An answer to the report that the user saw goes along as usual, such as `no, don't push` or one that you or the desk keep for it, unless it allows the step\. When the report asks something that the user has not answered, add `Question 1: not answered yet`/);
   });
   it('quotes what the desk prints about a report', () => {
     const script = readFileSync(SCRIPT, 'utf8');
@@ -4204,7 +4215,7 @@ describe('orchestrator role', () => {
     for (const quote of quotes) assert.ok(body.includes(`\`${quote}\``) && script.includes(quote), quote);
   });
   it('still passes on words that hold back a step when the report has changed', () => {
-    assert.match(sectionOf('An answer to a worker'), /Its other words still hold\. Those that forbid or hold back a push, a pull request or a merge go out at once, without the old choice, as this item says for such words\. Show the rest, .*, and ask whether to send it along with the next answer\.$/m);
+    assert.match(sectionOf('An answer to a worker'), /Its other words still hold\. Those that forbid or hold back a push, a pull request or a merge go out at once, without the old choice and without a yes to another step, as said above for such words; then lay out the questions only when the worker has asked them again\. Show the rest, .*, and ask whether to send it along with the next answer\.$/m);
   });
   it('passes answers on and gives none of its own', () => {
     assert.equal(body.match(/scripts\/desk answer [a-z-]+ --report [0-9a-f]{12} <<'DESK_REQUEST_END'/g).length, 2);
@@ -4591,7 +4602,7 @@ describe('orchestrator role', () => {
     assert.doesNotMatch(body, /Words that a working request has yet to get are listed too/);
   });
   it('keeps words for a worker that still works and sends them once, but never a yes to a push', () => {
-    assert.ok(sectionOf('An answer to a worker').includes('Never send them again on your own, except words that hold back a step, as said above. One more exception: when the desk says `is still working`, keep the user\'s exact words, say so, and send them once when that worker stops, after printing its report, but only when the report asks nothing, or asks exactly the questions, with the same options and numbers, that the user saw when they wrote the words. Otherwise show the question and ask whether to send them. Words that hold a yes to a push, a pull request or a merge, also next to other words, or as a number, a letter or a plain yes that picks an option leading to one, are not kept: ask again. Words that forbid or hold back such a step can\'t wait, because the worker may take it first: when a standing yes holds, do at once what "The standing yes" says for one request; in every case say that the words have not reached the worker, and offer to cancel it. Send them when it stops, whatever its report asks.'));
+    assert.ok(sectionOf('An answer to a worker').includes('Never send them again on your own, except words that hold back a step, as said above. One more exception: when the desk says `is still working`, keep the user\'s exact words, say so, and send them once when that worker stops, after printing its report, but only when the report asks nothing and the words say by themselves what they want, or when it asks exactly the questions, with the same options and numbers, that the user saw when they wrote the words. Otherwise show the question and ask whether to send them. Words that hold a yes to a push, a pull request or a merge, also next to other words, or as a number, a letter or a plain yes that picks an option leading to one, are not kept: ask again. Words that forbid or hold back such a step can\'t wait, because the worker may take it first: when a standing yes holds, do at once what "The standing yes" says for one request; in every case say that the words have not reached the worker, and offer to cancel it. Send them when it stops, whatever its report asks, but never a yes that stands next to them.'));
   });
   it('gives one summary when the user is back', () => {
     assert.ok(sectionOf('The deciding words').includes('The reply that ends the deciding words, the first reply to a user message after their end has passed, or, when no end was named, the first reply to a user message that comes six hours or more after the last one while they hold, is one summary: what was merged, with links; what was decided for the user and how to undo it; what needs them; what still runs. To know the time, run `date` at every user message from the saving of the words to the summary after their end, and name the time of the last message in your handoff.'));
