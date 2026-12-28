@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # build-slot [--bench] CMD... — admit a heavy build (cargo, nextest, a full gate) only when the machine has room for it,
-# and give it a hard memory cap (run-cap.sh). Waits until the caps of all runs fit the budget, MemAvailable covers this
-# cap plus what running runs can still grow plus a reserve, and the last admit was a gap ago; then runs CMD at nice 19
-# with a job cap and exits with CMD's code. The slot and its reservation free when CMD exits.
+# and give it a hard memory cap (run-cap.sh). Waits until a slot is free (BUILD_SLOTS), the caps of all runs fit the
+# budget, MemAvailable covers this cap plus what running runs can still grow plus a reserve, and the last admit was a
+# gap ago; then runs CMD at nice 19 with a job cap and exits with CMD's code. The slot and its reservation free when
+# CMD exits.
 # --bench: only the big cap; no slot, no wait, and the environment and niceness of the caller.
 #   RUN_SIZE            normal (7 GB) or big (11 GB); default: a rule on the words of CMD
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
 #   BUILD_BUDGET_GB     sum of the caps of all runs (default 18)
 #   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
-#   BUILD_CAPS=off      no caps, as without a user systemd: slot count (4) and BUILD_MEM_FLOOR_GB (6) plus the growth of running runs decide
-#   BUILD_SLOTS         most runs at once (default: first line of $BUILD_SLOT_DIR/slots, re-read on every poll)
+#   BUILD_CAPS=off      no caps, as without a user systemd: slot count and BUILD_MEM_FLOOR_GB (6) plus the growth of running runs decide
+#   BUILD_SLOTS         most runs at once, builds and tests together (default: first line of $BUILD_SLOT_DIR/slots,
+#                       re-read on every poll; without one 2)
 #   BUILD_JOBS          jobs per build, exported to CMD as CARGO_BUILD_JOBS and NEXTEST_TEST_THREADS (default 4)
 #   BUILD_GAP_S         seconds between admits while any slot is busy (default 5)
 #   BUILD_SLOT_DIR      state: slots, slot.<i>.lock, admit.lock, last-admit, admit.log (default ~/.cache/build-slot)
@@ -50,8 +52,7 @@ if caps_ready; then caps=on; fi
 slot_count() {
   local value=${BUILD_SLOTS:-}
   if [ -z "$value" ] && [ -r "$dir/slots" ]; then read -r value < "$dir/slots" || true; fi
-  # With caps the budget is the limit; 64 only bounds the search for a free slot file.
-  if [ "$caps" = on ]; then positive_or "$value" 64; else positive_or "$value" 4; fi
+  positive_or "$value" 2
 }
 
 job=

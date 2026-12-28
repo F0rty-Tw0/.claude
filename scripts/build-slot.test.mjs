@@ -8,7 +8,7 @@ import { after, afterEach, describe, it } from 'node:test';
 const SCRIPT = join(import.meta.dirname, 'build-slot');
 const MEM_64G = 'MemAvailable:   67108864 kB\n';
 const MEM_1G = 'MemAvailable:    1048576 kB\n';
-const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/4 avail_gb=64 cwd=\S+ cmd=.{1,60}$/;
+const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/2 avail_gb=64 cwd=\S+ cmd=.{1,60}$/;
 // Inherited slot/lock state would mark every call as nested (cpu-guard wraps `node --test` in cpu-lock gate).
 const {
   CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
@@ -89,6 +89,15 @@ async function hold(env, secs) {
   assert.ok(running, 'the holder never started its command');
 
   return child;
+}
+
+// Two runs hold a slot, a third waits.
+async function assertTwoAtOnce(env, message) {
+  await hold(env, 5);
+  await hold(env, 5);
+  const third = call(env, 1, 'true');
+  assert.equal(third.status, 124, message);
+  assert.match(third.stderr, /build-slot: queued \(busy 2\/2\)/, message);
 }
 
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -247,7 +256,7 @@ describe('build-slot', () => {
     assert.equal(call(env, 2, 'true').status, 0);
   });
 
-  it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 4; env beats file', async () => {
+  it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 2; env beats file', async () => {
     const one = fresh();
     writeFileSync(join(one.dir, 'slots'), '1\n');
     await hold(one.env, 3);
@@ -258,14 +267,17 @@ describe('build-slot', () => {
     for (const value of ['0\n', '\n', 'abc\n']) {
       const bad = fresh();
       writeFileSync(join(bad.dir, 'slots'), value);
-      await hold(bad.env, 3);
-      assert.equal(call(bad.env, 3, 'true').status, 0, `slots file ${JSON.stringify(value)}`);
+      await assertTwoAtOnce(bad.env, `slots file ${JSON.stringify(value)}`);
     }
 
     const envWins = fresh({ BUILD_SLOTS: '2' });
     writeFileSync(join(envWins.dir, 'slots'), '1\n');
     await hold(envWins.env, 3);
     assert.equal(call(envWins.env, 3, 'true').status, 0);
+  });
+
+  it('9a. WHEN neither BUILD_SLOTS nor a slots file is there THEN two runs go at once and a third waits', async () => {
+    await assertTwoAtOnce(fresh().env);
   });
 
   it('10. WHEN two calls are admitted THEN admit.log has one line each; over 5 MB it moves to admit.log.1', () => {
@@ -375,8 +387,12 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.doesNotMatch(r.stderr, /hard cap/);
   });
 
+  it('13a. WHEN the caps leave room for more THEN still only two runs go at once', async () => {
+    await assertTwoAtOnce(capped().env);
+  });
+
   it('14. WHEN the budget is full THEN a third run waits and says "caps"; a SIGKILLed holder frees its share at once', async () => {
-    const { env } = capped({ BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '500' });
+    const { env } = capped({ BUILD_SLOTS: '3', BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '500' });
     const first = await hold(env, 4);
     await hold(env, 4);
     const third = start(env, ['true']);
@@ -396,7 +412,7 @@ describe('build-slot caps', { skip: !manager }, () => {
   });
 
   it('14b. WHEN no budget is set THEN it is 18 GB: a third normal run waits', async () => {
-    const { env } = capped({ BUILD_CAP_MB: '' });
+    const { env } = capped({ BUILD_SLOTS: '3', BUILD_CAP_MB: '' });
     await hold(env, 4);
     await hold(env, 4);
     assert.match(call(env, 1, 'true').stderr, /build-slot: queued \(caps 14\+7 > 18 GB\)/);

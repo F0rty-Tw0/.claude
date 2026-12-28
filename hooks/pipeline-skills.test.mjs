@@ -180,6 +180,10 @@ describe('AGENTS.md Git section (H)', () => {
 });
 
 describe('CLAUDE.md CPU-heavy runs (H)', () => {
+  test('two builds or test runs go at once, and the count changes live', () => {
+    assert.ok(read('CLAUDE.md').includes('At most 2 builds or test runs go through the lock at once, all sessions together; the next one waits (`~/.cache/build-slot/slots` changes the count live; `BUILD_SLOT_OFF=1` and a few unwrapped commands skip it, see cpu-guard.js).'));
+  });
+
   test('each run has a hard memory cap, and the cap line says what to do next', () => {
     assert.ok(read('CLAUDE.md').includes('Each run gets a hard memory cap of 7 GB, or 11 GB for a big one (cargo `--workspace` or three or more `-p`, `nx`, `turbo`), and all caps together stay at or under 18 GB. After the line "hit its hard cap" (out of memory, not a test failure), run fewer packages at once or put `RUN_SIZE=big` in front of the command: `RUN_SIZE=big ~/.claude/scripts/cpu-lock gate <cmd>`.'));
   });
