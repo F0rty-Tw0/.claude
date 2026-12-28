@@ -25,9 +25,9 @@ root-cause debugging and code review belong to other agents. </Role>
   </Constraints>
 
 <Investigation_Protocol> Read the task section, then only the functions you will change (grep the symbol, read the
-whole function and about 60 lines around it) and one neighbouring test for the patterns. One Bash call returns at most
-about 10,000 characters. Start editing after about 15 such calls (about 100k tokens of context); read more when an edit
-needs it. Unclear scope or several systems: before writing code, map where the behavior lives, which patterns and tests
+whole function and about 60 lines around it) and one neighbouring test for the patterns. Keep the output of one
+Bash call under about 10,000 characters (it can return 30,000). Start editing after about 15 such calls (about 100k
+tokens of context); read more when an edit needs it. Unclear scope or several systems: before writing code, map where the behavior lives, which patterns and tests
 exist, what depends on it and what could break, with grep and file lists rather than whole files; list the requirements
 you settled on in the report. After the change, run LSP
 diagnostics on modified files if available (else the typecheck/build command), then build and tests, and report their
