@@ -1085,7 +1085,7 @@ describe('desk', { concurrency: 4 }, () => {
       'git push *--mirror*', 'git push *--all*',
       'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
       'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-      '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk quota*',
+      '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk repairs*', '*scripts/desk quota*',
       ...pushesTo('main'), ...pushesTo('master'),
     ];
     assert.deepEqual(settings.permissions.deny, [
@@ -3934,6 +3934,56 @@ process.kill = () => {
       assert.equal(readFileSync(decisionPath(w), 'utf8'), before);
     });
   }
+
+  it('the chat adds a repair only when the user has allowed it, and never more open ones than that', async () => {
+    const w = world();
+    const words = 'You may add repairs for serious faults yourself.'; // invented words
+    const repair = (slug, source = 'abc') => w.desk(['add', slug, '--mode', 'review', '--repair', source], { input: 'x' });
+    await addAll(w, ['abc', 'bbb']);
+    w.report('abc', 'done worktree-desk-abc@' + 'a'.repeat(40) + '\n');
+
+    const early = await repair('fix-0');
+    assert.deepEqual([early.status, early.stderr], [1, 'desk: the user has not allowed repairs\n']);
+
+    assert.equal((await w.desk(['repairs', '--limit', '2'], { input: words })).stdout, 'repairs allowed\n');
+    const saved = JSON.parse(readFileSync(join(w.dir, 'repairs.json'), 'utf8'));
+    assert.deepEqual([saved.text, saved.limit], [words, 2]);
+
+    assert.equal((await repair('fix-0', 'nope')).stderr, 'desk: unknown request: nope\n');
+    assert.equal((await repair('fix-0', 'bbb')).stderr, 'desk: bbb has no report that could name a fault\n');
+    assert.equal((await repair('fix-1')).status, 0);
+    assert.equal((await repair('fix-2')).status, 0);
+    assert.equal((await repair('fix-3')).stderr, 'desk: 2 repairs are open, and the user has allowed 2; ask the user\n');
+
+    const { stdout } = await w.desk(['status']);
+    assert.match(stdout, /^fix-1  queued  review  repair of abc$/m);
+    assert.match(stdout, new RegExp(`^repairs by the chat, allowed on [\\d-]+, 2 of 2 open: ${words}$`, 'm'));
+
+    // One is done and one is dropped: both leave room.
+    writeBoard(w, w.board().map((row) => (row.slug === 'fix-1' ? { ...row, ...startedRow(w, 'fix-1', '00000001') } : row)));
+    w.sessions([{ id: '00000001', state: 'done' }]);
+    w.report('fix-1', `done worktree-desk-fix-1@${'a'.repeat(40)}\n`);
+    assert.equal((await repair('fix-3')).status, 0);
+    assert.equal((await repair('fix-4')).status, 1);
+    await w.desk(['cancel', 'fix-2']);
+    assert.equal((await repair('fix-4')).status, 0);
+
+    assert.equal((await w.desk(['repairs', '--end'])).stdout, 'ended\n');
+    assert.equal((await repair('fix-5')).stderr, 'desk: the user has not allowed repairs\n');
+  });
+
+  it('repairs allows 6 when no number is given, and refuses a damaged file', async () => {
+    const w = world();
+    await w.desk(['repairs'], { input: 'yes' });
+    assert.equal(JSON.parse(readFileSync(join(w.dir, 'repairs.json'), 'utf8')).limit, 6);
+
+    for (const args of [['--limit', '0'], ['--limit', '21'], ['--limit', 'many'], ['--end', '--limit', '3']]) {
+      assert.equal((await w.desk(['repairs', ...args], { input: 'yes' })).status, 2, args.join(' '));
+    }
+
+    writeFileSync(join(w.dir, 'repairs.json'), JSON.stringify({ text: 'yes', savedAt: '2026-03-04T12:00:00.000Z' }));
+    assert.match((await w.desk(['status'])).stderr, /repairs\.json holds no word that allows repairs/);
+  });
 
   it('quota writes the one line that the usage hook reads, and --end deletes it', async () => {
     const w = world();

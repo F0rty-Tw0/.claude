@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // desk add <slug> --mode auto|review [--after a,b] [--heavy | --native] — queue a request; its text comes on stdin; --after may
 //   be repeated; --heavy says that it will run tests, benches or big builds, --native that it does so for a native app.
+//   --repair <slug> says that the chat adds it by itself, for faults that the report of that request names. This needs the
+//   user's word, see repairs, and fails while as many repairs are open as that allows.
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones. A working request also shows its
 //   age, its commits and the step that its worker last wrote down; heavy requests in the queue show how long they may take.
 // desk start — send the kept answers that have room now, then start the queued requests that have a free slot, each in its own
@@ -26,6 +28,8 @@
 // desk decide [--until <local time>] [--end] — save the user's deciding words, which come on stdin: requests started from then
 //   on decide their open questions themselves, but never a push or a merge. They end at that time, or with --end. Both print
 //   the same requests as agree.
+// desk repairs [--limit <number>] | --end — save the user's words, which come on stdin, that let the chat add repairs by itself, and
+//   how many may be open at a time, 6 when not given; --end deletes them. Open is each one that is not reported as done.
 // desk quota --spend-until <local time> | --end — let all sessions of this computer use up the usage window: until that time the
 //   handoff-trigger mod does not tell them to start no new agents. It writes ~/.claude/state/quota-policy.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
@@ -39,6 +43,7 @@
 // (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
 // a wait that closes sessions; status and report take no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
+// repairs.json (the user's word that lets the chat add repairs, if there is one),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way). Next to it the session keeps its present step in
 // reports/<slug>.progress, one line that only status reads.
@@ -66,7 +71,7 @@ const { stopNxDaemon } = require('./desk-nx.js');
 const { spareDaemon } = require('./desk-oom.js');
 const { countSlots, deriveState, isFinished, parseReport, toTurnState } = require('./desk-state.js');
 
-const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy | --native]   (request text on stdin)
+const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy | --native] [--repair <slug>]   (request text on stdin)
        desk status [--all]
        desk start
        desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note]
@@ -77,6 +82,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy 
        desk answer <slug> --drop   (removes an answer that is kept until there is room)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
+       desk repairs [--limit <1 to 20>] | --end   (the user's words that let the chat add repairs by itself, on stdin)
        desk quota --spend-until <YYYY-MM-DDTHH:MM> | --end   (use up the usage window, in all sessions)
        desk wait
 a slug is 3 to 40 characters of a-z, 0-9 and -`;
@@ -86,6 +92,7 @@ const MODES = ['auto', 'review'];
 const ADD_OPTIONS = {
   mode: { type: 'string', multiple: true }, after: { type: 'string', multiple: true }, heavy: { type: 'boolean' },
   native: { type: 'boolean' },
+  repair: { type: 'string', multiple: true },
 };
 const EDIT_OPTIONS = {
   after: { type: 'string', multiple: true }, 'no-after': { type: 'boolean' },
@@ -96,6 +103,7 @@ const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
 const ANSWER_OPTIONS = { drop: { type: 'boolean' }, report: { type: 'string', multiple: true } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
+const REPAIRS_OPTIONS = { end: { type: 'boolean' }, limit: { type: 'string', multiple: true } };
 const QUOTA_OPTIONS = { end: { type: 'boolean' }, 'spend-until': { type: 'string', multiple: true } };
 const DECIDE_OPTIONS = { end: { type: 'boolean' }, until: { type: 'string', multiple: true } };
 const COUNT_ORDER = ['working', 'waiting', 'stalled', 'check', 'ready', 'failed', 'queued', 'cancelled'];
@@ -153,6 +161,16 @@ const DECISION = {
   has: 'the deciding words have',
   damaged: 'holds no deciding words; save them again with desk decide, or end them with --end',
 };
+const REPAIRS = {
+  file: 'repairs.json',
+  saved: 'repairs allowed',
+  none: 'the user has not allowed repairs',
+  empty: 'empty words',
+  has: 'the words have',
+  damaged: 'holds no word that allows repairs; save it again with desk repairs, or end it with --end',
+};
+const REPAIR_LIMIT = 6;
+const REPAIR_LIMITS = /^([1-9]|1[0-9]|20)$/;
 const NO_YES = 'This line is no yes to a push, a pull request or a merge.';
 const OTHER_REPORT = 'its report has changed since';
 const UNSAFE_WARNING = "a session without the desk's settings may be running, check claude agents";
@@ -170,7 +188,7 @@ const DENIED_COMMANDS = [
   'git push *--mirror*', 'git push *--all*',
   'git push *--delete*', 'git push -d *', 'git push * -d *', 'git push * :*',
   'gh pr merge *--auto*', '*scripts/desk answer*', '*scripts/desk add*', '*scripts/desk agree*',
-  '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk quota*',
+  '*scripts/desk edit*', '*scripts/desk decide*', '*scripts/desk repairs*', '*scripts/desk quota*',
 ];
 // A worker may read a board and write its own report there. `desk/*/*` would block the reports too: a pattern that matches a
 // folder takes in all files below it.
@@ -661,17 +679,19 @@ function readWords(kind, board) {
 
   if (words === undefined) return undefined;
 
-  const { text, savedAt, until } = words ?? {};
+  const { text, savedAt, until, limit } = words ?? {};
   const isText = typeof text === 'string' && text.trim() !== '';
   const isEndGood = kind !== DECISION || until === null || isTime(until);
-  const isGood = isText && isTime(savedAt) && isEndGood;
+  const isLimitGood = kind !== REPAIRS || REPAIR_LIMITS.test(String(limit));
+  const isGood = isText && isTime(savedAt) && isEndGood && isLimitGood;
 
   if (!isGood) throw new Error(`${path} ${kind.damaged}`);
 
-  return { text, savedOn: toLocalDate(savedAt), until };
+  return { text, savedOn: toLocalDate(savedAt), until, limit };
 }
 
 const readAgreement = (board) => readWords(AGREEMENT, board);
+const readRepairs = (board) => readWords(REPAIRS, board);
 
 // Words past their end count as none.
 function readDecision(board) {
@@ -835,7 +855,7 @@ function refuseSlug(command, positionals) {
 
 function parseAdd(args) {
   const { positionals, values } = parseCommand(args, ADD_OPTIONS);
-  const { mode: modes = [], after: lists = [] } = values;
+  const { mode: modes = [], after: lists = [], repair: sources = [] } = values;
   const [slug = '', ...otherSlugs] = positionals;
   const [mode, ...otherModes] = modes;
   const [weight = 'light', ...otherWeights] = readWeights(values);
@@ -845,9 +865,11 @@ function parseAdd(args) {
 
   if (!isUsable) throw new UsageError('add needs one valid slug and a mode');
   if (otherWeights.length > 0) throw new UsageError('add takes --heavy or --native, not both');
+  if (sources.length > 1) throw new UsageError('add takes one --repair');
 
   const after = lists.flatMap((list) => list.split(','));
-  const request = { slug, mode, after, ...WEIGHT_FIELDS.get(weight) };
+  const [repairOf] = sources;
+  const request = { slug, mode, after, ...WEIGHT_FIELDS.get(weight), repairOf };
 
   return request;
 }
@@ -867,16 +889,37 @@ function refuseUnknown(slugs, { rows }) {
   if (unknown.length > 0) throw new Error(`unknown request: ${unknown.join(', ')}`);
 }
 
-function addRow(board, { slug, mode, after, heavy, native }, text) {
+const isOpenRepair = ({ slug, stored, repairOf }, board) =>
+  repairOf !== undefined && stored !== 'cancelled' && !(stored === 'started' && readReport(slug, board)?.kind === 'done');
+const countRepairs = (board) => board.rows.filter((row) => isOpenRepair(row, board)).length;
+
+// The chat adds repairs without a question only as far as the user has allowed it, so the desk counts them and not the chat.
+function refuseRepair(repairOf, board) {
+  const words = readRepairs(board);
+
+  if (!words) throw new Error(REPAIRS.none);
+
+  refuseUnknown([repairOf], board);
+
+  if (!readReport(repairOf, board)) throw new Error(`${repairOf} has no report that could name a fault`);
+
+  const open = countRepairs(board);
+
+  if (open >= words.limit) throw new Error(`${open} repairs are open, and the user has allowed ${words.limit}; ask the user`);
+}
+
+function addRow(board, { slug, mode, after, heavy, native, repairOf }, text) {
   const isUsed = board.rows.some((row) => row.slug === slug);
 
   if (isUsed) throw new Error(`${slug} is already on the board`);
 
   refuseUnknown(after, board);
 
+  if (repairOf !== undefined) refuseRepair(repairOf, board);
+
   const addedAt = new Date().toISOString();
   const row = {
-    slug, mode, after, heavy, native, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text,
+    slug, mode, after, heavy, native, stored: 'queued', target: null, baseSha: null, sessionId8: null, addedAt, note: null, text, repairOf,
   };
 
   writeRequest({ slug, text, base: 'set by desk start' }, board);
@@ -1058,6 +1101,7 @@ function formatRow(row, reading, board) {
     state,
     row.mode,
     hasAfter && `after ${row.after.join(',')}`,
+    row.repairOf && `repair of ${row.repairOf}`,
     row.sessionId8 && `[${row.sessionId8}]`,
     state === 'working' && formatWork(row, board),
     state === 'ready' && `${branch}@${sha}`,
@@ -1093,9 +1137,11 @@ function status(args) {
   const board = openBoard(findRoot());
   const agreement = readAgreement(board);
   const decision = readDecision(board);
+  const repairs = readRepairs(board);
   const wordLines = [
     agreement && `standing yes of ${agreement.savedOn}: ${agreement.text.trim()}`,
     decision && `deciding words of ${decision.savedOn}${decision.end}: ${decision.text.trim()}`,
+    repairs && `repairs by the chat, allowed on ${repairs.savedOn}, ${countRepairs(board)} of ${repairs.limit} open: ${repairs.text.trim()}`,
   ];
   const wordText = wordLines.filter(Boolean).map((line) => `${joinColumns([line], '')}\n`).join('');
   const rows = board.rows.filter((row) => values.all || row.stored !== 'cancelled');
@@ -1882,6 +1928,8 @@ function endWords(kind, root) {
 
   process.stdout.write('ended\n');
 
+  if (kind === REPAIRS) return; // no worker has these words
+
   tryList(() => withBoard(root, printUnfinished));
 }
 
@@ -1899,6 +1947,9 @@ function saveWords(kind, root, extra = {}) {
   withBoard(root, (board) => {
     writeJson(toWordsPath(kind, board), { text, savedAt: new Date().toISOString(), ...extra });
     process.stdout.write(`${kind.saved}\n`);
+
+    if (kind === REPAIRS) return;
+
     tryList(() => printUnfinished(board));
   });
 }
@@ -1943,6 +1994,22 @@ function decide(args) {
 
   if (isEnd) endWords(DECISION, root);
   else saveWords(DECISION, root, { until });
+}
+
+function repairs(args) {
+  const { positionals, values } = parseCommand(args, REPAIRS_OPTIONS);
+  const { end: isEnd = false, limit: limits = [String(REPAIR_LIMIT)] } = values;
+  const isLimitGood = limits.length === 1 && REPAIR_LIMITS.test(limits[0]);
+
+  refuseSlug('repairs', positionals);
+
+  if (isEnd && values.limit) throw new UsageError('--end takes no --limit');
+  if (!isLimitGood) throw new UsageError('--limit needs a number from 1 to 20');
+
+  const root = findRoot();
+
+  if (isEnd) endWords(REPAIRS, root);
+  else saveWords(REPAIRS, root, { limit: Number(limits[0]) });
 }
 
 function quota(args) {
@@ -2146,7 +2213,7 @@ async function wait(args) {
 
 const COMMANDS = new Map([
   ['add', add], ['status', status], ['start', start], ['edit', edit], ['cancel', cancel], ['report', report],
-  ['answer', answer], ['agree', agree], ['decide', decide], ['quota', quota], ['wait', wait],
+  ['answer', answer], ['agree', agree], ['decide', decide], ['repairs', repairs], ['quota', quota], ['wait', wait],
 ]);
 
 async function main([name, ...args]) {
