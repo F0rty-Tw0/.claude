@@ -245,8 +245,8 @@ describe('FEATURE: lane.js', () => {
   it('11. WHEN a parallel lane asks for a review or a commit THEN the review gets every commit of the task and the commit is asked for as a hash only', async () => {
     const tasks = [t('A'), t('B', ['A'])];
     const { calls } = await runLane(base({ tasks, maxParallel: 3 }), { 'review:A': CHANGES });
-    const lists = (label) => [...roleText(calls, label).matchAll(/`(git log [^`]*)`/g)].map((m) => m[1]);
-    const both = (range) => [`git log --cc --name-status -M --reverse --format='%h %s' ${range}`, `git log -p --cc -M --full-history --reverse ${range} -- ':/<file>'`];
+    const lists = (label) => [...roleText(calls, label).matchAll(/`(git (?:-c \S+ )?log [^`]*)`/g)].map((m) => m[1]);
+    const both = (range) => [`git -c core.quotePath=false log --cc --name-status -M --reverse --format='%h %s' ${range}`, `git log -p --cc -M --full-history --reverse ${range} -- ':/<file>'`];
 
     assert.deepEqual(lists('review:A'), both('c-A --not HEAD'));
     assert.deepEqual(lists('review:A#1'), both('c2-A --not HEAD'));
@@ -266,8 +266,8 @@ describe('FEATURE: lane.js', () => {
     git(['commit', '-qm', 'base']);
     const start = git(['branch', '--show-current']).trim();
     git(['checkout', '-qb', 'task']);
-    renameSync(join(repo, 'src/old.txt'), join(repo, 'src/new.txt'));
-    writeFileSync(join(repo, 'src/new.txt'), rows.filter((row) => row !== 'row 20').join('\n'));
+    renameSync(join(repo, 'src/old.txt'), join(repo, 'src/νέο.txt'));
+    writeFileSync(join(repo, 'src/νέο.txt'), rows.filter((row) => row !== 'row 20').join('\n'));
     git(['add', '-A']);
     git(['commit', '-qm', 'move']);
     const commit = git(['rev-parse', 'HEAD']).trim();
@@ -275,7 +275,7 @@ describe('FEATURE: lane.js', () => {
 
     const { calls } = await runLane(base({ maxParallel: 3 }), { 'impl:A': { ...defaults('impl:A'), commit } });
     const review = roleText(calls, 'review:A');
-    const [list, read] = [...review.matchAll(/`git (log [^`]*)`/g)].map((m) => m[1].replace("--format='%h %s'", '--format=%h').split(' '));
+    const [list, read] = [...review.matchAll(/`git ((?:-c \S+ )?log [^`]*)`/g)].map((m) => m[1].replace("--format='%h %s'", '--format=%h').split(' '));
     const [, from, to] = /^R\d+\t(.*)\t(.*)$/m.exec(git(list));
     const both = /`(':\/<old>' ':\/<new>')`/.exec(review)[1].replaceAll("'", '').replace('<old>', from).replace('<new>', to).split(' ');
 
