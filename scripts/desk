@@ -2002,7 +2002,10 @@ function sendHold(row, board) {
   const obstacle = findHoldObstacle(row, sessions, board);
 
   if (obstacle) {
-    process.stdout.write(`${slug}: the words that hold back a step wait: ${obstacle}\n`);
+    // A worker from before 2026-12-28 does not look for the file, but it reads agreement.json before each step.
+    const warning = row.given ? '' : '; it was started before the desk had this, so it can still take the step: end the standing yes or cancel it to be sure';
+
+    process.stdout.write(`${slug}: the words that hold back a step wait: ${obstacle}${warning}\n`);
 
     return;
   }
