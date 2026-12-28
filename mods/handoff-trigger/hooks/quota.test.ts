@@ -167,6 +167,19 @@ test('the quota policy takes back a drain that the session was told, once, and t
   expect((await tool())?.[0]).toMatch(/Drain: start no new agents/)
 })
 
+test('the quota policy takes back a told drain also while the text of a second window waits', async ($, on) => {
+  const { seen, measure, tool } = world($, on)
+
+  await measure('seven_day', 91, RESETS_AT)
+  await tool()
+  await measure('seven_day_opus', 91, RESETS_AT)
+  seen.texts.set(POLICY_FILE, 'spend until 2026-12-14T13:00:00Z\n')
+  await measure('seven_day_opus', 92, RESETS_AT)
+  expect((await tool())?.[0]).toMatch(/The drain no longer holds: /)
+  await measure('seven_day_opus', 93, RESETS_AT)
+  expect(await tool()).toBeUndefined()
+})
+
 test('the quota policy removes a drain text that has not gone out yet', async ($, on) => {
   const { seen, measure, tool } = world($, on)
 

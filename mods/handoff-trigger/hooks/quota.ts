@@ -23,8 +23,10 @@ type Limited = {
 // One per Claude Code process, reset when the mod loads.
 // The resetsAt each drained kind was warned for.
 let warned = new Map<string, string | undefined>()
-// The drain text waiting for the next main tool result.
-let queued: string | undefined
+// The text waiting for the next main tool result: a drain, or the one that takes it back.
+let queued: { readonly text: string; readonly isDrain: boolean } | undefined
+// Whether the last text that went out was a drain. A second window can queue its own while the first one is told.
+let isDrainTold = false
 // The reset (epoch s) the resume is armed for: one resume per distinct reset.
 let armedReset: number | undefined
 let limited: Limited | undefined
@@ -38,6 +40,7 @@ let cancelTimer: (() => void) | undefined
 export function quota(on: On): void {
   warned = new Map()
   queued = undefined
+  isDrainTold = false
   armedReset = undefined
   limited = undefined
   cancelTimer = undefined
@@ -59,7 +62,7 @@ export function quota(on: On): void {
       warned.set(window.kind, window.resetsAt)
       const text = drainText(window.kind, window.percentUsed, window.resetsAt, now)
       $.ui.toast(text)
-      queued = text
+      queued = { text, isDrain: true }
     }
 
     return next(e)
@@ -67,12 +70,13 @@ export function quota(on: On): void {
 
   on('classic.PostToolUse', async ($, e, next) => {
     const result = await next(e)
-    const text = queued
-    const isMainWithText = e.agent_id === undefined && text !== undefined
+    const waiting = queued
+    const isMainWithText = e.agent_id === undefined && waiting !== undefined
     if (!isMainWithText) return result
 
     queued = undefined
-    const additionalContext = [...(result.additionalContext ?? []), text]
+    isDrainTold = waiting.isDrain
+    const additionalContext = [...(result.additionalContext ?? []), waiting.text]
     const withDrain = { ...result, additionalContext }
 
     return withDrain
@@ -95,8 +99,7 @@ export function quota(on: On): void {
 // The user wants the quota used up, so a drain text that has gone out or still waits no longer holds. No kind stays marked as
 // warned: the drain comes again once the policy has ended.
 function takeDrainBack(untilMs: number, nowMs: number): void {
-  const isTold = warned.size > 0 && queued === undefined
-  if (warned.size > 0) queued = isTold ? spendText(untilMs, nowMs) : undefined
+  if (warned.size > 0) queued = isDrainTold ? { text: spendText(untilMs, nowMs), isDrain: false } : undefined
 
   warned.clear()
 }
