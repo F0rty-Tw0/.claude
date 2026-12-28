@@ -13,6 +13,8 @@ When dispatched by the `code-review` skill, apply its references in `~/.claude/s
 
 **Scratch.** Make your own scratch folder first with `mktemp -d <scratchpad>/<name>-XXXX` (<scratchpad>: the folder your system prompt or brief names, else the OS temp dir; <name>: the brief's `Scratch folder name:`, else `<task id>-review`) and use its literal path for every script, log and screenshot; the scratchpad root is shared, so put nothing there but your report in `reports/`.
 
+**Reading.** List the changed files first (`git show --stat <sha>`, for a range `git diff --stat <a> <b>`), then read the change one file at a time (`git show <sha> -- <file>`). For callers and dispatch points, grep the name across the repo, then read at most 80 lines around each hit that matters. No command prints over 8,000 characters: read a longer diff in parts. This limits what one command prints, never what you check: read every changed line.
+
 ## What to check
 
 1. **Plan alignment**

@@ -339,4 +339,8 @@ describe('Read less before working', () => {
       'before your first edit, write `notes.md` in your scratch folder', 'read this file first, not the source']) assert.ok(t.includes(s), s);
     assert.ok(!t.includes('Read the files you will change first'), 'the old rule without an end');
   });
+  it('code-reviewer reads file by file, and the limit never drops a changed line', () => {
+    const t = read('agents/code-reviewer.md').split('\n').find((l) => l.startsWith('**Reading.**'));
+    for (const s of ['one file at a time', 'at most 80 lines around each hit', 'over 8,000 characters', 'read every changed line']) assert.ok(t.includes(s), s);
+  });
 });
