@@ -177,6 +177,10 @@ describe('AGENTS.md Git section (H)', () => {
     assert.match(git, /`~\/\.claude\/scripts\/merge-batch`/);
     assert.match(git, /No branch lives over 48 h unmerged \(`merge-batch --stale`\)/);
   });
+
+  test('a branch merged into nightly counts as merged at the cleanup, once nightly is pushed', () => {
+    assert.ok(read('AGENTS.md').includes('In a repo with a `nightly` branch, `origin/nightly` counts like `origin/<default>` (user, 2026-12-25); a local `nightly` that is not pushed yet does not.'));
+  });
 });
 
 describe('CLAUDE.md CPU-heavy runs (H)', () => {
