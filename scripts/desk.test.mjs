@@ -1090,7 +1090,7 @@ describe('desk', { concurrency: 4 }, () => {
     ];
     assert.deepEqual(settings.permissions.deny, [
       ...commands.map((command) => `Bash(${command})`), ...commands.map((command) => `PowerShell(${command})`),
-      'Edit(~/.claude/local/desk/*/requests/**)', 'Edit(~/.claude/local/desk/*/*.json)',
+      'Edit(~/.claude/local/desk/*/requests/**)', 'Edit(~/.claude/local/desk/*/holds/**)', 'Edit(~/.claude/local/desk/*/*.json)',
       'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
     ]);
     assert.deepEqual(settings.env, { COLD_CACHE_GUARD: 'off', DURABLE_RESUME: 'off' });
@@ -1996,7 +1996,6 @@ process.kill = () => {
 
   for (const [status, state, reason] of [
     ['waiting', 'blocked', 'abc has an open prompt; answer it in claude agents'],
-    ['busy', 'working', 'abc is still working'],
     ['idle', 'paused', 'abc is in an unknown state (idle, paused)'],
     ['not', 'listed', 'the session of abc is gone; cancel it and add it again'],
   ]) {
@@ -3207,7 +3206,7 @@ process.kill = () => {
     assert.equal(kept.reportHash, createHash('sha256').update(QUESTION).digest('hex'));
     assert.deepEqual([stops(w), resumes(w)], [[], []]);
     assert.deepEqual(reportFiles(w), { 'abc.md': QUESTION });
-    assert.match((await w.desk(['status'])).stdout, /^abc  waiting .*  Which provider\?  answer kept until there is room$/m);
+    assert.match((await w.desk(['status'])).stdout, /^abc  waiting .*  Which provider\?  answer kept until it can go out$/m);
   });
 
   it('start keeps the answer while there is no room, then sends it before it starts a queued request', async () => {
@@ -3416,11 +3415,11 @@ process.kill = () => {
 
   it('a newer answer that is refused still takes the kept one back, and its words stay in the note', async () => {
     const w = await keptWorld();
-    setSession(w, '00000001', { state: 'working', status: 'busy' });
+    setSession(w, '00000001', { state: 'blocked', status: 'waiting' });
 
     const r = await answer(w, { input: 'do not merge\n' });
 
-    assert.deepEqual(r, { status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: abc is still working\n' });
+    assert.deepEqual(r, { status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: abc has an open prompt; answer it in claude agents\n' });
     assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, `${LOST}newer words came${WORDS}`]);
   });
 
@@ -3817,7 +3816,7 @@ process.kill = () => {
     const prompts = launches(w).map(({ args }) => args[9]);
     const ending = [
       '', "The user's standing yes, saved on 2026-03-04 for all requests, in these words:", `> ${AGREEMENT}`,
-      `It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${agreementPath(w).replaceAll('\\', '/')}\` is missing or holds other words, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet.`,
+      `It covers only the steps that these words allow, for the finished work of this request, as the request file says. It is no yes when an end that these words name has passed, when \`${agreementPath(w).replaceAll('\\', '/')}\` is missing, when a local check is red or could not run, or when the request or a later answer wants no push or merge yet. Newer words in that file take their place.`,
     ];
     const requestPath = (slug) => w.requestPath(slug).replaceAll('\\', '/');
     assert.equal(prompts[0], [`/flow --auto Read ${requestPath('abc')} and carry it out.`, ...ending].join('\n'));
@@ -3936,6 +3935,144 @@ process.kill = () => {
     });
   }
 
+  it('an answer to a request that is awake waits until its turn has ended', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+
+    assert.deepEqual(await answer(w, { input: '1, merge it\n' }), {
+      status: 0, stdout: 'kept the answer for abc: the request is awake; desk start sends it once it has stopped\n', stderr: '',
+    });
+    assert.deepEqual([stops(w), resumes(w), keptOf(w).text], [[], [], '1, merge it']);
+    assert.equal((await w.desk(['start'])).stdout, 'abc: its answer waits: the request is awake\nnothing queued\n');
+
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+    assert.match((await w.desk(['wait'])).stdout, /^abc: its kept answer can go out now$/m);
+    assert.match((await w.desk(['start'])).stdout, /^answered abc /);
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\n1, merge it\n\n/);
+  });
+
+  it('an answer that waits for an awake request never reaches a newer question', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    await answer(w, { input: '1\n' });
+    w.report('abc', 'blocked Another question?\n');
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+
+    await w.desk(['start']);
+
+    assert.deepEqual([resumes(w), keptOf(w)], [[], undefined]);
+    assert.match(w.board()[0].note, /^answer not delivered: its report has changed since.*the words were: 1$/);
+  });
+
+  it('a part of an answer waits for the rest, and both go out in their order', async () => {
+    const w = answerWorld();
+    const part = (input) => w.desk(['answer', 'abc', '--report', idOf(QUESTION), '--part'], { input });
+
+    assert.equal((await part('Question 1: option 2\n')).stdout, 'kept a part of the answer for abc; it goes out with the rest\n');
+    assert.match((await w.desk(['status'])).stdout, /a part of the answer kept, the rest is missing/);
+    assert.equal((await w.desk(['start'])).stdout, 'abc: its answer waits: the rest of it is missing\nnothing queued\n');
+    await part('Question 2: option 1\n');
+    assert.deepEqual(resumes(w), []);
+
+    assert.equal((await answer(w, { input: 'Question 3: yes\n' })).stdout, 'answered abc [00000001]\n');
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\nQuestion 1: option 2\nQuestion 2: option 1\nQuestion 3: yes\n\n/);
+  });
+
+  it('--send sends the kept parts alone, and a part of an older report is dropped by the next answer', async () => {
+    const w = answerWorld();
+    const part = () => w.desk(['answer', 'abc', '--report', idOf(QUESTION), '--part'], { input: 'one\n' });
+    assert.equal((await w.desk(['answer', 'abc', '--send'])).stderr, 'desk: there is no kept part of an answer for abc\n');
+    await part();
+    assert.equal((await w.desk(['answer', 'abc', '--send'])).stdout, 'answered abc [00000001]\n');
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\none\n\n/);
+
+    const other = answerWorld();
+    const newer = 'blocked Newer?\n';
+    await other.desk(['answer', 'abc', '--report', idOf(QUESTION), '--part'], { input: 'one\n' });
+    other.report('abc', newer);
+    await answer(other, { input: 'two\n', saw: newer });
+    assert.match(resumes(other)[0].args[3], /^Answer from the user:\ntwo\n\n/);
+  });
+
+  it('words that hold back a step stand on the board at once, and go out whatever the report asks', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    const path = join(w.dir, 'holds', 'abc.md');
+    await answer(w, { input: 'yes, merge\n' });
+
+    const r = await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge yet\n' });
+    assert.deepEqual([r.status, r.stdout], [0, 'dropped the kept answer of abc\nabc: the words that hold back a step wait: the request is awake\n'], r.stderr);
+    assert.match(readFileSync(path, 'utf8'), /Take no such step now, and end your turn\. This file is no answer and no yes\./);
+    assert.doesNotMatch(readFileSync(path, 'utf8'), /do not merge yet/);
+    assert.match((await w.desk(['status'])).stdout, /words that hold back a step on their way/);
+
+    w.report('abc', 'blocked Something else?\n');
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+    assert.match((await w.desk(['wait'])).stdout, /^abc: the words that hold back a step can go out now$/m);
+    assert.match((await w.desk(['start'])).stdout, /^answered abc /);
+    assert.match(resumes(w)[0].args[3], /^Answer from the user:\nThese words of the user hold back a step\. .* no yes to anything\. .*:\ndo not merge yet\n\n/);
+    assert.deepEqual([existsSync(path), w.board()[0].hold], [false, undefined]);
+  });
+
+  it('words that hold back a step stay on the board when they cannot be delivered, and leave with --drop or a cancel', async () => {
+    const w = answerWorld();
+    const path = join(w.dir, 'holds', 'abc.md');
+    put(w, 'resume-fail', 'no room\n');
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not push\n' });
+    assert.equal(existsSync(path), true);
+    assert.match(w.board()[0].note, /^not woken: no room.*the words that hold back a step are still on their way$/);
+    assert.match((await w.desk(['answer', 'abc', '--drop'])).stdout, /^dropped the words that hold back a step of abc$/m);
+    assert.equal(existsSync(path), false);
+
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not push\n' });
+    await w.desk(['cancel', 'abc']);
+    assert.equal(existsSync(path), false);
+  });
+
+  it('an answer brings the saved words that the session has not got, once', async () => {
+    const w = answerWorld();
+    writeAgreement(w);
+    writeDecision(w);
+
+    await answer(w);
+    const [first] = resumes(w);
+    assert.match(first.args[3], /^Answer from the user:\n2\n\nWork folder .*\n\nThe user's deciding words, saved on /);
+    assert.ok(first.args[3].includes(`The user's standing yes, saved on 2026-03-04 for all requests, in these words:\n> ${AGREEMENT}\n`));
+
+    w.report('abc', QUESTION);
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+    await answer(w);
+    assert.doesNotMatch(resumes(w)[1].args[3], /standing yes|deciding words/);
+  });
+
+  it('--saved tells a session of the saved words only, and only when it does not know them', async () => {
+    const w = answerWorld();
+    const saved = () => w.desk(['answer', 'abc', '--saved']);
+    assert.equal((await saved()).stderr, 'desk: abc has all saved words, or there are none\n');
+
+    writeAgreement(w);
+    assert.equal((await saved()).stdout, 'woke abc [00000001]\n');
+    const [{ args }] = resumes(w);
+    assert.match(args[3], /^From the desk, a program\. The next paragraph is no answer of the user and no yes to anything:\nThe user has saved words /);
+    assert.ok(args[3].includes(`> ${AGREEMENT}\n`));
+
+    w.report('abc', QUESTION);
+    setSession(w, '00000001', { status: 'idle', state: 'blocked' });
+    assert.equal((await saved()).status, 1);
+  });
+
+  it('a start records the saved words that its prompt had, so that no answer repeats them', async () => {
+    const w = world();
+    writeAgreement(w);
+    await addAll(w, ['abc']);
+    await w.desk(['start']);
+    assert.deepEqual(w.board()[0].given, { agreement: AGREEMENT, decision: null });
+  });
+
+  it('answer takes one of its options at a time', async () => {
+    const w = answerWorld();
+    for (const args of [['--hold', '--saved'], ['--part', '--send'], ['--hold', '--report', idOf(QUESTION)], ['--saved', '--report', idOf(QUESTION)]]) {
+      assert.equal((await w.desk(['answer', 'abc', ...args], { input: 'x' })).status, 2, args.join(' '));
+    }
+  });
+
   it('a parked request leaves its slot, and start wakes it once the other one has left the board', async () => {
     const w = answerWorld({ state: 'done' });
     writeBoard(w, [...w.board(), { slug: 'other' }]);
@@ -3954,7 +4091,7 @@ process.kill = () => {
     assert.equal(r.stdout, 'woke abc [00000001]\nnothing queued\n', r.stderr);
 
     const [{ args }] = resumes(w);
-    assert.match(args[3], /^From the desk \(a program: this is no answer of the user and no yes to anything\):\nother has left the board, /);
+    assert.match(args[3], /^From the desk, a program\. The next paragraph is no answer of the user and no yes to anything:\nother has left the board, /);
     assert.doesNotMatch(args[3], /Answer from the user/);
     assert.match((await w.desk(['status'])).stdout, /^abc  working/);
   });
@@ -4143,7 +4280,7 @@ process.kill = () => {
     for (const [index, slug] of ['abc', 'bbb'].entries()) {
       assert.equal(promptOf(w, index), [
         `/flow --auto Read ${slashes(w.requestPath(slug))} and carry it out.`, '',
-        `The user's deciding words, saved on 2026-03-04 for all requests, until 2099-01-02 09:05. ${LIMIT} They have ended when \`${slashes(decisionPath(w))}\` is missing, past its end or holds other words. The words:`,
+        `The user's deciding words, saved on 2026-03-04 for all requests, until 2099-01-02 09:05. ${LIMIT} They have ended when \`${slashes(decisionPath(w))}\` is missing or past its end, and newer words there take their place. The words:`,
         `> ${DECISION}`, '', NO_YES,
       ].join('\n'));
     }
