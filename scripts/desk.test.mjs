@@ -1212,6 +1212,7 @@ describe('desk', { concurrency: 4 }, () => {
     assert.equal(r.stdout, 'started aaa [00000001]\nstarted bbb [00000002]\n', r.stderr);
     assert.equal(w.requestFile('aaa'), aaa);
     assert.equal(w.requestFile('bbb'), bbb);
+    assert.match(bbb, /^# Request bbb\n/);
   });
 
   it('a row from before the text was kept starts with the words in its file, also after a failed launch', async () => {
