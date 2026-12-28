@@ -7,7 +7,11 @@ description: Integrates a finished branch - confirms tests pass, then offers mer
 
 ## 1. Tests pass
 
-Run the suite fresh: `~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once), else `pnpm test`, `cargo test`, `pytest`, `go test ./...`. A green full check of this same tree from this session counts. Failing → show the failures and stop; no merge or PR on a red suite.
+A green full check of this HEAD from this session, alone or merged with the newest base, counts: go on.
+
+None yet → run the tests the change touches, lint and the guard tests (`~/.claude/scripts/gate task` when the repo has `.claude/gate.json`). The full check then runs once, inside the option chosen in step 4: `~/.claude/scripts/gate full` when the repo has `.claude/gate.json` (a cached green for this tree returns at once), else `pnpm test`, `cargo test`, `pytest`, `go test ./...`.
+
+Failing → show the failures and stop; no merge or PR on a red suite.
 
 ## 2. Detect the workspace
 
@@ -41,11 +45,11 @@ Discard isn't on the menu; it runs only when the user explicitly asks to throw t
 
 ## 4. Execute
 
-**1 — Merge locally.** From the main repo root (`MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-toplevel)`), with a clean `git status --porcelain` (uncommitted changes leak across or block the checkout): `git checkout <base> && git pull && git merge <feature>`, then run the tests on the merged result. Merged result red → stop. Leave the worktree and branch in place and investigate; nothing is pushed, so the merge is local and recoverable. Only after the merge succeeds: clean up (step 5), then `git branch -d <feature>`. If the branch is also on origin, delete it there once `<base>` is pushed (AGENTS.md, Git and PRs, "After a merge").
+**1 — Merge locally.** From the main repo root (`MAIN_ROOT=$(git -C "$(git rev-parse --git-common-dir)/.." rev-parse --show-toplevel)`), with a clean `git status --porcelain` (uncommitted changes leak across or block the checkout): `git checkout <base> && git pull && git merge <feature>`, then run the full check on the merged result (a green one of the same merged tree counts). Merged result red → stop. Leave the worktree and branch in place and investigate; nothing is pushed, so the merge is local and recoverable. Only after the merge succeeds: clean up (step 5), then `git branch -d <feature>`. If the branch is also on origin, delete it there once `<base>` is pushed (AGENTS.md, Git and PRs, "After a merge").
 
-**2 — Push and PR.** Pushing is outward-facing, so confirm the user wants the push, then `git push -u origin <feature>`. Load skill:open-pr for the title and body and run `gh pr create`. Keep the worktree; the user iterates on review feedback there.
+**2 — Push and PR.** Pushing is outward-facing, so confirm the user wants the push. Load skill:open-pr. Once its Step 0 holds (review, then the full check), `git push -u origin <feature>`, write the title and body, and run `gh pr create`. Keep the worktree; the user iterates on review feedback there.
 
-**3 — Keep.** Report "Keeping branch `<name>` at `<path>`." No cleanup.
+**3 — Keep.** Report "Keeping branch `<name>` at `<path>`." and whether the full check has run on it. No cleanup.
 
 **Discard (explicit request only).** List what will be permanently deleted (branch, commits, worktree path) and name any uncommitted files, which discard does not remove from a normal checkout, and require the user to type `discard`. Then from the main repo root: clean up (step 5), `git branch -D <feature>`.
 

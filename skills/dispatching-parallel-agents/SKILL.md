@@ -46,5 +46,5 @@ Each prompt: one scope, the pasted errors and test names, a constraint on what m
 ## Integrate
 
 1. Read each summary; check whether agents touched the same code.
-2. Run the full suite and compare to the baseline (e.g. "6 failing {a..f} -> 0 failing").
+2. Build the merged result, run the touched tests, lint and guard tests, and compare to the baseline; the full suite runs once, before the PR or merge (e.g. "6 failing {a..f} -> 0 failing").
 3. Spot-check the diffs; agents make systematic errors.

@@ -245,12 +245,12 @@ describe('Retro A wait and gate reuse in agents', () => {
 describe('Review before the full check, and a scratch folder per agent', () => {
   it('code-reviewer takes a full check that runs after the review as no proof gap', () => {
     const line = read('agents/code-reviewer.md').split('\n').find((l) => l.startsWith('**Proof re-run.**'));
-    assert.ok(line.includes('The line "Full check: runs after this review" is no proof gap while the PR is not open yet; on an open PR it must hold a result. All other proof is still needed: the touched tests, lint and guard tests with a result.'));
+    assert.ok(line.includes('The line "Full check: runs after this review" is no proof gap in a PR text sent for review, for a new PR or for new commits on an open one; in the body published on GitHub it must hold a result. All other proof of a PR text is still needed: the touched tests, lint and guard tests with a result.'));
   });
   for (const name of ['executor', 'code-reviewer']) {
     it(`agents/${name}.md makes its own scratch folder and keeps the shared root clean`, () => {
       const t = read(`agents/${name}.md`);
-      for (const s of ['`mktemp -d <scratchpad>/<name>-XXXX`', '`Scratch folder name:`', 'else the OS temp dir', 'nothing but the report file']) assert.ok(t.includes(s), s);
+      for (const s of ['`mktemp -d <scratchpad>/<name>-XXXX`', '`Scratch folder name:`', 'else the OS temp dir', 'put nothing there but your report in `reports/`']) assert.ok(t.includes(s), s);
     });
   }
 });

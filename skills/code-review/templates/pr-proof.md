@@ -8,7 +8,7 @@
 **Gate:** <flag name, default OFF, checked at file:line> | <none — why>
 **Rollback:** <flag OFF | revert deploy | needs data repair: …>
 **Review:** <verdict> — independent reviewer @ <head sha>. Human must deep-read: <file:line ranges | none (Leaf)>
-**Full check:** runs after this review | `<cmd>` → <result> (open-pr Step 0 item 4)
+**Full check:** runs after this review | `<cmd>` → <result> @ <head sha> + <target sha> (open-pr Step 0 item 4)
 
 ### Tests
 ```
