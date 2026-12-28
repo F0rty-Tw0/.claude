@@ -442,7 +442,21 @@ function answerWorld(session = {}) {
 
 const put = (w, name, text = '') => writeFileSync(join(w.fake, name), text);
 const sessionsOf = (w) => JSON.parse(readFileSync(join(w.fake, 'sessions.json'), 'utf8'));
-const answer = (w, options) => w.desk(['answer', 'abc'], { input: '2\n', ...options });
+const idOf = (text) => createHash('sha256').update(text).digest('hex').slice(0, 12);
+
+function reportNow(w) {
+  const path = join(w.dir, 'reports', 'abc.md');
+
+  return existsSync(path) ? readFileSync(path, 'utf8') : null;
+}
+
+// `saw` is the text of the report that the user saw, by default the one that is there now; null leaves --report out.
+function answer(w, { saw = reportNow(w), ...options } = {}) {
+  const reportArgs = saw === null ? [] : ['--report', idOf(saw)];
+
+  return w.desk(['answer', 'abc', ...reportArgs], { input: '2\n', ...options });
+}
+
 const stateOf = async (w) => (await w.desk(['status'])).stdout.split('  ')[1];
 
 // One started row whose session has ended its turn, with a live process and, by default, a good `done` report. Its state
@@ -1909,7 +1923,7 @@ process.kill = () => {
     const w = answerWorld({ firstSessionId: FIRST_SESSION_ID });
     const text = '2, but "quoted" & 100 %PATH%\n/clear is no command here\nAnswer from the user:\nWork folder of this request: mine\n';
 
-    const r = await w.desk(['answer', 'abc'], { input: `${text}\n`, cwd: w.subfolder() });
+    const r = await answer(w, { input: `${text}\n`, cwd: w.subfolder() });
 
     assert.deepEqual(r, { status: 0, stdout: 'answered abc [00000001]\n', stderr: '' });
     const root = w.repo.replaceAll('\\', '/');
@@ -2390,6 +2404,119 @@ process.kill = () => {
       assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: abc: ${note}\n` });
       assert.deepEqual([w.board()[0].note, resumes(w), w.seen()], [note, [], seen]);
       assert.deepEqual(reportFiles(w), { 'abc.md': newer });
+    });
+  }
+
+  for (const [name, change] of [
+    ['a newer question', (w) => w.report('abc', 'blocked Delete the old data?\n1. Keep\n2. Delete\n')],
+    ['the same question with other options', (w) => w.report('abc', 'blocked Which provider?\n1. B\n2. A\n')],
+    ['a newer result', (w) => w.report('abc', `done work@${w.commitOn('work')}\n`)],
+    ['a request whose report is gone', (w) => rmSync(join(w.dir, 'reports', 'abc.md'))],
+    ['a request whose report is empty now', (w) => w.report('abc', '')],
+  ]) {
+    it(`answer to the report that the user saw does not reach ${name}, written before the answer`, async () => {
+      const w = answerWorld();
+      change(w);
+      const [files, seen] = [reportFiles(w), w.seen()];
+
+      const r = await answer(w, { saw: QUESTION });
+
+      assert.deepEqual(r, { status: 1, stdout: '', stderr: 'desk: abc: answer not delivered: its report has changed since\n' });
+      assert.deepEqual([stops(w), resumes(w), w.board()[0].note], [[], [], 'old note']);
+      assert.deepEqual([reportFiles(w), w.seen()], [files, seen]);
+    });
+  }
+
+  it('answer to a result does not reach a newer result', async () => {
+    const w = answerWorld({ state: 'done' });
+    const saw = `done work@${w.commitOn('work')}\n`;
+    w.report('abc', `done work@${w.commitOn('work')}\n`);
+
+    const r = await answer(w, { saw, input: 'merge it\n' });
+
+    assert.deepEqual([r.status, r.stderr], [1, 'desk: abc: answer not delivered: its report has changed since\n']);
+    assert.deepEqual([stops(w), resumes(w)], [[], []]);
+  });
+
+  it('answer that names no report is refused when there is one', async () => {
+    const w = answerWorld();
+
+    const r = await answer(w, { saw: null });
+
+    const reason = 'abc has a report that the answer does not name: run desk report abc, and send the answer with its --report <id> only when the user saw that report';
+    assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: ${reason}\n` });
+    assert.deepEqual([stops(w), resumes(w), w.board()[0].note], [[], [], 'old note']);
+    assert.deepEqual(reportFiles(w), { 'abc.md': QUESTION });
+  });
+
+  it('answer to an older report says first that the session is still working', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    assert.equal((await answer(w, { saw: QUESTION })).stderr, 'desk: abc is still working\n');
+  });
+
+  for (const [name, options] of [
+    ['a report id that is too short', ['--report', idOf(QUESTION).slice(1)]],
+    ['the whole hash', ['--report', createHash('sha256').update(QUESTION).digest('hex')]],
+    ['a report id in capitals', ['--report', 'ABCDEF012345']],
+    ['two report ids', ['--report', idOf(QUESTION), '--report', idOf('newer')]],
+    ['a report id next to --drop', ['--report', idOf(QUESTION), '--drop']],
+  ]) {
+    it(`answer refuses ${name} and keeps the kept answer`, async () => {
+      const w = answerWorld();
+      const kept = { text: '1', reportHash: 'x', keptAt: '2026-12-28T00:00:00.000Z' };
+      writeBoard(w, [{ ...w.board()[0], answer: kept }]);
+
+      const r = await w.desk(['answer', 'abc', ...options], { input: '2' });
+
+      assert.equal(r.status, 2);
+      assert.match(r.stderr, /^desk: answer .*--report.*\nusage: /);
+      assert.deepEqual([w.calls(), w.board()[0].answer], [[], kept]);
+    });
+  }
+
+  for (const [name, text] of [
+    ['a question', QUESTION],
+    ['a text with CRLF and without a last line break', 'blocked Hvilken løsning?\r\n1. A'],
+    ['a text whose first line fits no kind', 'I have a question\n'],
+  ]) {
+    it(`report prints ${name} unchanged below its id, and an answer with that id goes out`, async () => {
+      const w = answerWorld();
+      w.report('abc', text);
+
+      const r = await w.desk(['report', 'abc'], { cwd: w.subfolder() });
+
+      assert.deepEqual(r, { status: 0, stdout: `report ${idOf(text)}\n${text}`, stderr: '' });
+      assert.deepEqual(w.calls(), []);
+      const id = r.stdout.split('\n')[0].slice('report '.length);
+      assert.equal((await w.desk(['answer', 'abc', '--report', id], { input: '2' })).stdout, 'answered abc [00000001]\n');
+    });
+  }
+
+  it('report prints the report of a cancelled request, also while another command holds the lock', async () => {
+    const w = answerWorld();
+    writeBoard(w, [{ ...w.board()[0], stored: 'cancelled' }]);
+    writeFileSync(join(w.dir, 'lock'), String(process.pid));
+
+    assert.equal((await w.desk(['report', 'abc'])).stdout, `report ${idOf(QUESTION)}\n${QUESTION}`);
+  });
+
+  for (const [name, slugs, status, reason, change] of [
+    ['a request without a report', ['abc'], 1, 'abc has no report\n', (w) => rmSync(join(w.dir, 'reports', 'abc.md'))],
+    ['a request with an empty report', ['abc'], 1, 'abc has no report\n', (w) => w.report('abc', '')],
+    ['an unknown request', ['nope'], 1, 'unknown request: nope\n', () => {}],
+    ['no slug', [], 2, 'report needs one slug\nusage: ', () => {}],
+    ['two slugs', ['abc', 'def'], 2, 'report needs one slug\nusage: ', () => {}],
+  ]) {
+    it(`report refuses ${name}`, async () => {
+      const w = answerWorld();
+      change(w);
+
+      const r = await w.desk(['report', ...slugs]);
+
+      assert.deepEqual([r.status, r.stdout], [status, '']);
+      assert.ok(r.stderr.startsWith(`desk: ${reason}`), r.stderr);
     });
   }
 
@@ -3047,7 +3174,7 @@ process.kill = () => {
     writeBoard(w, [...w.board(), startedRow(w, 'def', '00000004')]);
     w.sessions([...sessionsOf(w), { id: '00000004', sessionId: 'cccccccc-0000-4000-8000-000000000001', pid: child.pid, status: 'idle', state: 'blocked' }]);
     w.report('def', QUESTION);
-    assert.match((await w.desk(['answer', 'def'], { input: '1' })).stdout, /^kept the answer for def: two heavy requests are working;/);
+    assert.match((await w.desk(['answer', 'def', '--report', idOf(QUESTION)], { input: '1' })).stdout, /^kept the answer for def: two heavy requests are working;/);
 
     setSession(w, '00000003', { state: 'done' });
 
@@ -3245,6 +3372,18 @@ process.kill = () => {
       status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: the answer has 20001 characters; the limit is 20000\n',
     });
     assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, `${LOST}newer words came${WORDS}`]);
+  });
+
+  it('an answer to an older report is not kept, and takes the kept one back', async () => {
+    const w = await keptWorld();
+    w.report('abc', 'blocked Merge it?\n');
+
+    const r = await answer(w, { saw: QUESTION, input: '1\n' });
+
+    assert.deepEqual(r, {
+      status: 1, stdout: 'dropped the kept answer of abc\n', stderr: 'desk: abc: answer not delivered: its report has changed since\n',
+    });
+    assert.deepEqual([keptOf(w), w.board()[0].note, resumes(w)], [undefined, `${LOST}newer words came${WORDS}`, []]);
   });
 
   it('agree --end also names a done request that a kept answer will wake', async () => {
