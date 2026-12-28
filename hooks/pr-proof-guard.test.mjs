@@ -49,6 +49,7 @@ const cases = [
   ['full check still waiting, bold value', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: **runs after this review**'), BLOCK],
   ['full check still waiting, checkbox', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- [ ] Full check: runs after this review'), BLOCK],
   ['full check still waiting, table row', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n| Full check | runs after this review |'), BLOCK],
+  ['full check still waiting, whole line in backticks', heredocBody('## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- `Full check: runs after this review`'), BLOCK],
   ['full check still waiting in an edit', 'gh pr edit 5 --body "## Proof\nNo screenshots: cli\nBefore: a\nAfter: b\n- Full check: runs after this review"', BLOCK],
   ['body file with proof', `gh pr create -t x --body-file ${okBody}`, ALLOW],
   ['--body-file= form', `gh pr create --body-file=${okBody}`, ALLOW],
