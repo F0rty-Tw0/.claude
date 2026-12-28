@@ -10,7 +10,7 @@ The library lives in git at `~/.claude/workflows/`: `RULES.md` (rules every work
 - **API reference:** skill:workflow-authoring.
 - **Rules:** read `~/.claude/workflows/RULES.md` and pass its text as `args.rules`. Ad-hoc scripts prefix it to every agent prompt too, followed by `Expected: <N> min`.
 - **Plan execution:** only when the user authorized commits for this run (lane agents commit; lane.js refuses `commit` other than `true`): `Workflow({name: 'lane', args})`. A `scriptPath` is refused unless the Workflow tool returned it or it lies in the working directory or an added one.
-  - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`. `maxParallel` 1 works in this session's own checkout; 2 or more gives each task its own worktree.
+  - `args = {rules, commit: true, tasks: [{id, title, brief, needs, expectedMin, check}], gate: {cmd, expectedMin} | null, models, maxParallel, maxFixRounds}`. `maxParallel` 1 works in this session's own checkout; 2 or more gives each task its own worktree. Left out, it is 3.
   - Returns `{done: [{id, branch, commit, tree}], failed: [{id, stage, reason, log}], stopped: [id], skipped: [{id, because}]}`.
   - Parse the plan's tasks and `Needs:` lines into `args.tasks`.
   - `gate.cmd` is `~/.claude/scripts/gate task` when the repo has `.claude/gate.json`, else `gate: null`. `gate: null` also when the session is tied to a worktree and `maxParallel` is above 1; run the gate after the merges.

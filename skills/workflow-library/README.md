@@ -15,7 +15,6 @@ Pointer skill for the versioned Workflow library in `~/.claude/workflows/`.
 2. Launch `Workflow({name: 'lane', args})`. A `scriptPath` is refused unless the Workflow tool returned it or it lies in the working directory or an added one. `maxParallel` 1 works in this session's own checkout; 2 or more gives each task its own worktree.
 3. Start `wf-overrun <transcript dir> --watch 60` in the background.
 4. On an overrun row, `TaskStop` that agent id. The lane marks the task stopped and skips its dependents.
-5. After merging lanes, build the merged tree once and run the guard tests, before any review or the next lane.
-6. When the run completes, queue the `done` branches to `merge-batch`.
+5. When the run completes, queue the `done` branches to `merge-batch`. Or merge them into your own branch yourself: then build the merged tree once and run the guard tests, before any review or the next lane.
 
 The skill file has the full `args` and return shapes.

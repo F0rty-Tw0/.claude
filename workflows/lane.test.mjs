@@ -437,7 +437,7 @@ describe('FEATURE: skill workflow-library', () => {
 
     assert.ok(text.trimEnd().split('\n').length <= 40);
     for (const key of [
-      'before any reviewer or the next lane starts',
+      'before any reviewer of the merged tree or the next lane starts',
       "`~/.claude/scripts/cpu-lock gate <the repo's typecheck>`",
       '`cargo check --workspace --all-targets`',
       'guard tests',
