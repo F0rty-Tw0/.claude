@@ -395,7 +395,7 @@ test('once the check has started the idle wake sends no ping; after the time-out
   expect(pings()).toBe(1)
 })
 
-test('the idle /handoff turn ending while the flow is active runs no hands-free /clear', async ($, on) => {
+test('an auto inside the idle /handoff turn is skipped and starts no flow: one /handoff, one /clear, one continue', async ($, on) => {
   const { seen, write, startTurn, completeTurn, endTurn, idle, compactNow } = world($, on)
 
   // Two pings, then the idle /handoff.
@@ -407,8 +407,104 @@ test('the idle /handoff turn ending while the flow is active runs no hands-free 
   expect(await compactNow()).toEqual(SKIPPED)
   write(HANDOFF)
   await completeTurn({ answer: `Handoff written to ${HANDOFF}` })
-  // Not the submit text: clearAndContinue sends the same one.
-  expect(seen.commands).not.toContain('clear')
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+  expect(seen.submits.filter((submit) => submit.text === CONTINUE).length).toBe(1)
+  expect(seen.toasts).not.toContain(VETO_TOAST)
+})
+
+test('an auto inside an idle /handoff turn that may not continue, the one unattended continue being spent, runs', async ($, on) => {
+  const { seen, write, startTurn, completeTurn, endTurn, idle, compactNow } = world($, on)
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  write(HANDOFF)
+  await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  await startTurn()
+  expect(await compactNow()).toEqual(COMPACTED)
+  write(HANDOFF)
+  await completeTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear', 'handoff'])
+})
+
+test('an auto inside the boundary /handoff turn, or in a notice turn ahead of it, starts no flow: one /handoff, one /clear, one continue', async ($, on) => {
+  const { seen, write, startTurn, completeTurn, endTurn, compactNow, notice, person } = world($, on)
+
+  seen.texts.set(slashed(HANDOFF), '# Handoff\n\n## Standing grants\nCommit freely on this branch\n')
+  await person(`Continue from the handoff in ${HANDOFF}: read it, then go on.`)
+  seen.setting = 300_000
+  seen.tokens = 200_000
+  await endTurn()
+  expect(seen.commands).toEqual(['handoff'])
+
+  await notice('task-notification')
+  await $.turn.start({ text: '', turnId: 'n' })
+  expect(await compactNow()).toEqual(SKIPPED)
+  await completeTurn({ turnId: 'n' })
+  expect(seen.commands).toEqual(['handoff'])
+
+  await startTurn()
+  expect(await compactNow()).toEqual(SKIPPED)
+  write(HANDOFF)
+  await completeTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+  expect(seen.submits.at(-1)).toEqual({ text: CONTINUE, origin: 'plugin', asUser: true })
+})
+
+test('an auto at 90% of the model window inside the idle /handoff turn still passes to the core', async ($, on) => {
+  const { seen, startTurn, endTurn, idle, compactNow } = world($, on)
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  await startTurn()
+  seen.tokens = 900_000
+  expect(await compactNow()).toEqual(COMPACTED)
+})
+
+test('an idle /handoff turn that writes no file ends the skip: the next auto inside a turn starts the flow', async ($, on) => {
+  const { seen, startTurn, completeTurn, endTurn, idle, compactNow, handoffs } = world($, on)
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  await startTurn()
+  expect(await compactNow()).toEqual(SKIPPED)
+  await completeTurn()
+  expect(handoffs().length).toBe(1)
+
+  await startTurn()
+  expect(await compactNow()).toEqual(SKIPPED)
+  expect(seen.toasts.at(-1)).toBe(VETO_TOAST)
+  await completeTurn()
+  expect(handoffs().at(-1)).toBe(args('No agents.'))
+})
+
+test('the idle /handoff that runs while a veto waits takes its place: one /handoff, one /clear', async ($, on) => {
+  const { seen, write, endTurn, startTurn, completeTurn, idle, compactNow } = world($, on)
+
+  await endTurn()
+  expect(await compactNow()).toEqual(SKIPPED)
+  // The wake's ping is dropped, so the same wake runs /handoff.
+  seen.submitDrop = 'dropped'
+  await idle()
+  expect(seen.commands).toEqual(['handoff'])
+
+  seen.submitDrop = undefined
+  await startTurn()
+  write(HANDOFF)
+  await completeTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+  expect(seen.submits.at(-1)).toEqual({ text: CONTINUE, origin: 'plugin', asUser: true })
 })
 
 test('a veto turn ending aborted starts no check; the next answer turn starts it after the tick', async ($, on) => {

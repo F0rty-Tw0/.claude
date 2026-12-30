@@ -2,6 +2,8 @@
 
 On-demand session handoff. Writes what the next context needs into one Markdown file, so you can `/clear` and continue without a generic compaction summary. It costs no context until it runs: you run `/handoff`, or the `handoff-trigger` mod (`mods/handoff-trigger`) warns at 80% of the compaction limit (a toast, plus a note on the next tool result or prompt) and runs it in place of auto-compaction.
 
+In a session continued from a handoff with a standing grant, the mod also runs it when a turn ends at 60% of that window or more. It doesn't when the turn only waits for a background command, an agent or a workflow: the next session would read everything again and go on waiting.
+
 ## What It Does
 
 | Section | Why it is there |
