@@ -8,7 +8,7 @@ import { after, afterEach, describe, it } from 'node:test';
 const SCRIPT = join(import.meta.dirname, 'build-slot');
 const MEM_64G = 'MemAvailable:   67108864 kB\n';
 const MEM_1G = 'MemAvailable:    1048576 kB\n';
-const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/2 avail_gb=64 cwd=\S+ cmd=.{1,60}$/;
+const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/3 avail_gb=64 cwd=\S+ cmd=.{1,60}$/;
 // Inherited slot/lock state would mark every call as nested (cpu-guard wraps `node --test` in cpu-lock gate).
 const {
   CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
@@ -91,13 +91,14 @@ async function hold(env, secs) {
   return child;
 }
 
-// Two runs hold a slot, a third waits.
-async function assertTwoAtOnce(env, message) {
+// Three runs hold a slot, a fourth waits.
+async function assertThreeAtOnce(env, message) {
   await hold(env, 5);
   await hold(env, 5);
-  const third = call(env, 1, 'true');
-  assert.equal(third.status, 124, message);
-  assert.match(third.stderr, /build-slot: queued \(busy 2\/2\)/, message);
+  await hold(env, 5);
+  const fourth = call(env, 1, 'true');
+  assert.equal(fourth.status, 124, message);
+  assert.match(fourth.stderr, /build-slot: queued \(busy 3\/3\)/, message);
 }
 
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -161,8 +162,8 @@ describe('build-slot', () => {
     await hold(env, 5);
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /avail 9G < 13G/);
-    writeFileSync(meminfo, `MemAvailable: ${13 * 1024 ** 2} kB\n`);
+    assert.match(blocked.stderr, /avail 9G < 12G/);
+    writeFileSync(meminfo, `MemAvailable: ${12 * 1024 ** 2} kB\n`);
     assert.equal(call(env, 3, 'true').status, 0);
   }); // red before the change: three runs started on 9 GB within 11 s and filled the memory (2026-12-27)
 
@@ -256,7 +257,7 @@ describe('build-slot', () => {
     assert.equal(call(env, 2, 'true').status, 0);
   });
 
-  it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 2; env beats file', async () => {
+  it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 3; env beats file', async () => {
     const one = fresh();
     writeFileSync(join(one.dir, 'slots'), '1\n');
     await hold(one.env, 3);
@@ -267,7 +268,7 @@ describe('build-slot', () => {
     for (const value of ['0\n', '\n', 'abc\n']) {
       const bad = fresh();
       writeFileSync(join(bad.dir, 'slots'), value);
-      await assertTwoAtOnce(bad.env, `slots file ${JSON.stringify(value)}`);
+      await assertThreeAtOnce(bad.env, `slots file ${JSON.stringify(value)}`);
     }
 
     const envWins = fresh({ BUILD_SLOTS: '2' });
@@ -276,8 +277,8 @@ describe('build-slot', () => {
     assert.equal(call(envWins.env, 3, 'true').status, 0);
   });
 
-  it('9a. WHEN neither BUILD_SLOTS nor a slots file is there THEN two runs go at once and a third waits', async () => {
-    await assertTwoAtOnce(fresh().env);
+  it('9a. WHEN neither BUILD_SLOTS nor a slots file is there THEN three runs go at once and a fourth waits', async () => {
+    await assertThreeAtOnce(fresh().env);
   });
 
   it('10. WHEN two calls are admitted THEN admit.log has one line each; over 5 MB it moves to admit.log.1', () => {
@@ -311,7 +312,7 @@ const MANAGER_ARGS = ['--user', 'show', '-p', 'ControlGroup', '--value', '--', '
 const manager = spawnSync('systemctl', MANAGER_ARGS, { encoding: 'utf8' }).stdout?.trim();
 const SLICES = `/sys/fs/cgroup${manager}/build.slice`;
 const GIB = 1024 ** 3;
-const NORMAL = 7 * GIB;
+const NORMAL = 6 * GIB;
 const BIG = 11 * GIB;
 const EAT_300M = 'b=bytearray(300*1024*1024)';
 const sliceIn = (text) => text.match(/build-run\d+x\d+\.slice/)?.[0];
@@ -387,8 +388,8 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.doesNotMatch(r.stderr, /hard cap/);
   });
 
-  it('13a. WHEN the caps leave room for more THEN still only two runs go at once', async () => {
-    await assertTwoAtOnce(capped().env);
+  it('13a. WHEN the caps leave room for more THEN still only three runs go at once', async () => {
+    await assertThreeAtOnce(capped().env);
   });
 
   it('14. WHEN the budget is full THEN a third run waits and says "caps"; a SIGKILLed holder frees its share at once', async () => {
@@ -411,11 +412,12 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.match(beside.stderr, /build-slot: queued \(caps 0\.1\+1\.1 > 1 GB\)/);
   });
 
-  it('14b. WHEN no budget is set THEN it is 18 GB: a third normal run waits', async () => {
-    const { env } = capped({ BUILD_SLOTS: '3', BUILD_CAP_MB: '' });
-    await hold(env, 4);
-    await hold(env, 4);
-    assert.match(call(env, 1, 'true').stderr, /build-slot: queued \(caps 14\+7 > 18 GB\)/);
+  it('14b. WHEN no budget is set THEN it is 18 GB: three normal runs fit and a fourth waits', async () => {
+    const { env } = capped({ BUILD_SLOTS: '4', BUILD_CAP_MB: '' });
+    await hold(env, 5);
+    await hold(env, 5);
+    await hold(env, 5);
+    assert.match(call(env, 1, 'true').stderr, /build-slot: queued \(caps 18\+6 > 18 GB\)/);
   });
 
   it('15. WHEN MemAvailable covers the cap but not the growth of a running run THEN the next one waits', async () => {
@@ -529,7 +531,7 @@ describe('build-slot caps', { skip: !manager }, () => {
     await hold(env, 2);
     assert.match(call(env, 1, 'true').stderr, /queued \(busy 1\/1\)/);
     writeFileSync(meminfo, MEM_1G);
-    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 13G\)/);
+    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
   });
 
   it('19a. WHEN the slice cannot be made THEN build-slot says so, and slot count and floor apply to that run', () => {
@@ -561,14 +563,14 @@ describe('build-slot caps', { skip: !manager }, () => {
   });
 
   it('21. WHEN a slot is held without a valid reservation THEN it counts with the normal cap', async () => {
-    const { dir, env } = capped({ BUILD_BUDGET_GB: '7' });
+    const { dir, env } = capped({ BUILD_BUDGET_GB: '6' });
     // A finished run leaves its reservation in the file; a run without caps must not inherit it.
     assert.equal(call(env, 3, 'true').status, 0);
     assert.match(readFileSync(join(dir, 'slot.1.lock'), 'utf8'), /^100 build-run\d+x\d+\.slice\n$/);
     await hold({ ...env, BUILD_CAPS: 'off' }, 3);
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /queued \(caps 7\+0\.1 > 7 GB\)/);
+    assert.match(blocked.stderr, /queued \(caps 6\+0\.1 > 6 GB\)/);
   });
 
   it('22. WHEN a capped CMD exits 7, is missing, or reads stdin THEN it behaves as without a cap', () => {

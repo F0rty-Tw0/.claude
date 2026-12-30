@@ -5,13 +5,13 @@
 # gap ago; then runs CMD at nice 19 with a job cap and exits with CMD's code. The slot and its reservation free when
 # CMD exits.
 # --bench: only the big cap; no slot, no wait, and the environment and niceness of the caller.
-#   RUN_SIZE            normal (7 GB) or big (11 GB); default: a rule on the words of CMD
+#   RUN_SIZE            normal (6 GB) or big (11 GB); default: a rule on the words of CMD
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
 #   BUILD_BUDGET_GB     sum of the caps of all runs (default 18)
 #   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
 #   BUILD_CAPS=off      no caps, as without a user systemd: slot count and BUILD_MEM_FLOOR_GB (6) plus the growth of running runs decide
 #   BUILD_SLOTS         most runs at once, builds and tests together (default: first line of $BUILD_SLOT_DIR/slots,
-#                       re-read on every poll; without one 2)
+#                       re-read on every poll; without one 3)
 #   BUILD_JOBS          jobs per build, exported to CMD as CARGO_BUILD_JOBS and NEXTEST_TEST_THREADS (default 4)
 #   BUILD_GAP_S         seconds between admits while any slot is busy (default 5)
 #   BUILD_SLOT_DIR      state: slots, slot.<i>.lock, admit.lock, last-admit, admit.log (default ~/.cache/build-slot)
@@ -52,7 +52,7 @@ if caps_ready; then caps=on; fi
 slot_count() {
   local value=${BUILD_SLOTS:-}
   if [ -z "$value" ] && [ -r "$dir/slots" ]; then read -r value < "$dir/slots" || true; fi
-  positive_or "$value" 2
+  positive_or "$value" 3
 }
 
 job=

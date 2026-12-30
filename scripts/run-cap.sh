@@ -3,7 +3,7 @@
 # run-cap.sh — the hard memory cap of one heavy run, and the room that the caps of the running runs leave.
 # A run gets its own slice, build-run<pid>x<start in ms>.slice, below build.slice. Everything CMD starts counts
 # toward its MemoryMax, so a run that grows too large kills only itself. No dash after "run": a dash means a child slice.
-NORMAL_CAP_MB=7168
+NORMAL_CAP_MB=6144
 BIG_CAP_MB=11264
 slices= # cgroup folder of build.slice
 slice=  # slice of this run, from its reservation until it runs without a cap
