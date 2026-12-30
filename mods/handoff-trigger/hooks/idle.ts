@@ -439,13 +439,8 @@ async function settleTurn($: EngineInterface, e: TurnCompleteInput, turnSpell: n
   isPromptInTurn = false
   stopTimer()
 
-  // The idle path keeps one continue per person prompt; the boundary chain
-  // runs up to CHAIN_MAX.
-  const isBoundaryChainOpen = unattended < CHAIN_MAX
-  const isIdleChainOpen = isUnattendedAllowed()
-  const isChainOpen = kind === 'boundary' ? isBoundaryChainOpen : isIdleChainOpen
   const isFlowRunning = isFlowActive()
-  const isHandsFree = kind !== undefined && e.reason === 'answer' && path !== undefined && isChainOpen && !isFlowRunning
+  const isHandsFree = isContinueOpen(kind) && e.reason === 'answer' && path !== undefined && !isFlowRunning
   if (isHandsFree) {
     // Checked before the /clear, which moves spell itself: a person prompt or
     // command, a queued turn, or the compaction flow that came first wins.
@@ -485,6 +480,15 @@ function startWork(): () => void {
   return () => {
     ({ isWakeTurn, pings, hasFired, refills } = before)
   }
+}
+
+// Whether the end of the mod's /handoff turn may clear and continue: the idle
+// path keeps one continue per person prompt, the boundary chain runs up to
+// CHAIN_MAX. Without a mark there is no such turn.
+function isContinueOpen(kind: HandoffKind | undefined): boolean {
+  if (kind === undefined) return false
+
+  return kind === 'boundary' ? unattended < CHAIN_MAX : isUnattendedAllowed()
 }
 
 // Sets the mod's /handoff mark, or clears it with undefined; either way the
@@ -601,6 +605,16 @@ async function runBoundaryHandoff($: EngineInterface, tick: BoundaryTick): Promi
   await $.command.run({ command: 'handoff', args }).catch(failHandoff)
 }
 
+// The idle /handoff's kind. In a granted session at BOUNDARY_SHARE it stands in
+// for the boundary one that running work held back, so it continues like that
+// one: else the session stops here, and the work's notice starts a second one.
+async function idleKind($: EngineInterface): Promise<HandoffKind> {
+  const usage = await $.session.usage().catch(() => undefined)
+  const fill = usage === undefined ? 0 : await grantedFill($, usage.context.tokens, usage.context.window)
+
+  return fill >= BOUNDARY_SHARE ? 'boundary' : 'idle'
+}
+
 // The handoff path a person's pasted continue prompt names, as spelled (`~`
 // unexpanded); undefined for any other prompt or when no path follows the prefix.
 function continuedPath(text: string): string | undefined {
@@ -656,9 +670,11 @@ function stopTimer(): void {
 
 // The idle wake: a refresh ping for the first PINGS wakes, then /handoff while
 // the cache is still warm. A spell that moved on since arming sends nothing.
-// The list is read on every wake, first, so that every check runs after it.
+// The list and the kind are read on every wake, first, so that every check runs
+// after them.
 async function fire($: EngineInterface, armedSpell: number): Promise<void> {
   const args = await listedArgs($)
+  const kind = await idleKind($)
   const now = await $.clock.now()
   if (spell !== armedSpell) return
 
@@ -700,7 +716,7 @@ async function fire($: EngineInterface, armedSpell: number): Promise<void> {
   }
   hasFired = true
   $.ui.toast('Idle: writing a handoff while the cache is warm')
-  markHandoff('idle')
+  markHandoff(kind)
   await $.command.run({ command: 'handoff', args }).catch(failHandoff)
 }
 
@@ -829,7 +845,8 @@ async function veto($: EngineInterface, e: SessionCompactInput): Promise<boolean
   // The mod's own idle or boundary /handoff is queued or running, and its
   // turn's end clears: a flow would only write a second handoff. The mark ends
   // with that turn, so an auto after one that wrote no file starts the flow.
-  if (handoffKind !== undefined) return true
+  // With the continues spent that end clears nothing, so the checks below decide.
+  if (isContinueOpen(handoffKind)) return true
 
   // An unattended continue came first and nothing is working: compaction runs,
   // no second chain. The engine's idle compaction never fires mid-turn, and a

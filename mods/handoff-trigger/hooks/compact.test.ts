@@ -412,6 +412,28 @@ test('an auto inside the idle /handoff turn is skipped and starts no flow: one /
   expect(seen.toasts).not.toContain(VETO_TOAST)
 })
 
+test('an auto inside an idle /handoff turn that may not continue, the one unattended continue being spent, runs', async ($, on) => {
+  const { seen, write, startTurn, completeTurn, endTurn, idle, compactNow } = world($, on)
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  write(HANDOFF)
+  await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear'])
+
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  await startTurn()
+  expect(await compactNow()).toEqual(COMPACTED)
+  write(HANDOFF)
+  await completeTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual(['handoff', 'clear', 'handoff'])
+})
+
 test('an auto inside the boundary /handoff turn, or in a notice turn ahead of it, starts no flow: one /handoff, one /clear, one continue', async ($, on) => {
   const { seen, write, startTurn, completeTurn, endTurn, compactNow, notice, person } = world($, on)
 

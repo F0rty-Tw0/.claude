@@ -1152,6 +1152,33 @@ for (const type of ['shell', 'subagent', 'workflow'] as const) {
   })
 }
 
+for (const { share, tokens, commands } of [
+  { share: 'past 60%', tokens: 200_000, commands: ['handoff', 'clear', 'handoff', 'clear'] },
+  { share: 'under 60%', tokens: 100_000, commands: ['handoff', 'clear', 'handoff'] },
+]) {
+  test(`a granted session ${share}, continued once, that waits for work until the idle /handoff: ${commands.join(', ')}`, async ($, on) => {
+    const { seen, write, startTurn, completeTurn, endTurn, idle, stop, grant, full } = world($, on)
+
+    await grant()
+    full()
+    await endTurn()
+    write(HANDOFF)
+    await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+    expect(seen.commands).toEqual(['handoff', 'clear'])
+
+    seen.tokens = tokens
+    for (let wake = 0; wake < 3; wake += 1) {
+      await startTurn()
+      await stop([{ id: 'b1', type: 'shell', status: 'running', description: 'still going' }])
+      await completeTurn()
+      await idle()
+    }
+    write(HANDOFF)
+    await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+    expect(seen.commands).toEqual(commands)
+  })
+}
+
 test('running work is known for its own turn only: a later turn that ends with no Stop report hands off', async ($, on) => {
   const { seen, startTurn, completeTurn, endTurn, stop, grant, full } = world($, on)
 
