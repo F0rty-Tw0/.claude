@@ -1279,6 +1279,29 @@ test('(d) six boundary continues in a row, then the seventh turn end arms the id
   expect(seen.commands.at(-1)).toBe('handoff')
 })
 
+test('six boundary continues in a row, then the idle /handoff past 60%: it is written, and its turn clears and continues nothing', async ($, on) => {
+  const { seen, write, endTurn, idle, resubmits, grant, full } = world($, on)
+  const chain = Array(6).fill(['handoff', 'clear']).flat()
+
+  await grant()
+  full()
+  for (let link = 0; link < 6; link += 1) {
+    await endTurn()
+    write(HANDOFF)
+    await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+  }
+  for (let wake = 0; wake < 3; wake += 1) {
+    await endTurn()
+    await idle()
+  }
+  expect(seen.commands).toEqual([...chain, 'handoff'])
+
+  write(HANDOFF)
+  await endTurn({ answer: `Handoff written to ${HANDOFF}` })
+  expect(seen.commands).toEqual([...chain, 'handoff'])
+  expect(resubmits().length).toBe(6)
+})
+
 test('(e) fill is over autoCompactWindow when set: 190,000 tokens hand off at 300,000, not at the 1,000,000 model window', async ($, on) => {
   const { seen, endTurn, type, idle, pings, grant } = world($, on)
 

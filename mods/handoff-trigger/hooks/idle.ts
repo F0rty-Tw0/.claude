@@ -606,8 +606,9 @@ async function runBoundaryHandoff($: EngineInterface, tick: BoundaryTick): Promi
 }
 
 // The idle /handoff's kind. In a granted session at BOUNDARY_SHARE it stands in
-// for the boundary one that running work held back, so it continues like that
-// one: else the session stops here, and the work's notice starts a second one.
+// for the boundary one that the last turn end did not run (work was running, or
+// the turn was a ping's), so it continues like that one, up to CHAIN_MAX: else
+// the session stops here, and the work's notice starts a second one.
 async function idleKind($: EngineInterface): Promise<HandoffKind> {
   const usage = await $.session.usage().catch(() => undefined)
   const fill = usage === undefined ? 0 : await grantedFill($, usage.context.tokens, usage.context.window)
@@ -787,8 +788,8 @@ function fail($: EngineInterface, flow: number): void {
   $.ui.toast(FAILED_TOAST)
 }
 
-// One unattended continue per person prompt, for the idle path and for the
-// flow while idle.
+// One unattended continue per person prompt, for an idle /handoff of the kind
+// 'idle' and for the flow while idle.
 function isUnattendedAllowed(): boolean {
   return unattended === 0
 }
