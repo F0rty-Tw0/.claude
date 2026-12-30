@@ -69,6 +69,9 @@ let pings = 0
 // The last prompt that entered was this mod's own wake, so the running turn is
 // no work. Apart from pings, which stays spent once REFILLS is used up.
 let isWakeTurn = false
+// The running turn's Stop reported work in the background (a shell, an agent, a
+// workflow): its end only waits for that work's notice. turn.start clears it.
+let isAwaitingWork = false
 let refills = 0
 let spell = 0
 let pending: Pending | undefined
@@ -165,6 +168,13 @@ export function activity(): Activity {
   return current
 }
 
+// Called from guard.ts, which holds the mod's one classic.Stop hook: the main
+// loop's Stop fires before its turn.complete, and only it lists shells and
+// workflows ($.agent.list has agents alone).
+export function noteBackgroundWork(isRunning: boolean): void {
+  isAwaitingWork = isRunning
+}
+
 export function idle(on: On): void {
   lastResponseAt = undefined
   handoffPath = undefined
@@ -174,6 +184,7 @@ export function idle(on: On): void {
   hasFired = false
   pings = 0
   isWakeTurn = false
+  isAwaitingWork = false
   refills = 0
   spell = 0
   pending = undefined
@@ -221,6 +232,7 @@ export function idle(on: On): void {
 
     stopTimer()
     spell += 1
+    isAwaitingWork = false
     if (isHandoffPrompted) {
       handoffKindTurn = e.turnId
       isHandoffPrompted = false
@@ -544,13 +556,15 @@ async function readHandoff($: EngineInterface, path: string): Promise<string | u
 }
 
 // A keepalive ping's own turn, a running compaction flow, a person
-// prompt typed into the turn, or a full chain: no handoff. A person prompt
-// since the turn ended is runBoundaryHandoff's re-check.
+// prompt typed into the turn, or a full chain: no handoff. Nor for a turn that
+// only waits for background work: the next session would read everything again
+// just to go on waiting. The work's notice starts a turn, whose end counts. A
+// person prompt since the turn ended is runBoundaryHandoff's re-check.
 function isBoundaryTurn(fill: number, wasPromptInTurn: boolean): boolean {
   const isFull = fill >= BOUNDARY_SHARE
   const isChainOpen = unattended < CHAIN_MAX
   const isFlowRunning = isFlowActive()
-  const isWorkTurn = !isWakeTurn && !isFlowRunning
+  const isWorkTurn = !isWakeTurn && !isAwaitingWork && !isFlowRunning
   const isOpenFull = isFull && isChainOpen
 
   return isOpenFull && !wasPromptInTurn && isWorkTurn
@@ -676,6 +690,9 @@ async function fire($: EngineInterface, armedSpell: number): Promise<void> {
     }
   }
 
+  // This /handoff takes the waiting veto's place: its turn's end would start
+  // the flow, which runs a second one.
+  if (isWaitingVeto) reset('off')
   // No handoff turn follows: a later unrelated one must not continue.
   const failHandoff = (): void => {
     markHandoff(undefined)
@@ -808,6 +825,11 @@ async function veto($: EngineInterface, e: SessionCompactInput): Promise<boolean
   }
 
   if (isActive) return true
+
+  // The mod's own idle or boundary /handoff is queued or running, and its
+  // turn's end clears: a flow would only write a second handoff. The mark ends
+  // with that turn, so an auto after one that wrote no file starts the flow.
+  if (handoffKind !== undefined) return true
 
   // An unattended continue came first and nothing is working: compaction runs,
   // no second chain. The engine's idle compaction never fires mid-turn, and a

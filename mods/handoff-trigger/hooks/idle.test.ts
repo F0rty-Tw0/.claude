@@ -164,6 +164,12 @@ function world($: Engine, on: On) {
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_$, e) => ({ text: e.answer }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('classic.Stop', () => ({}))
+
+  // The Stop event before a turn's end, with the background work it reports.
+  async function stop(tasks: readonly object[], agentId?: string): Promise<void> {
+    await $.classic.Stop({ stop_hook_active: false, background_tasks: tasks, agent_id: agentId } as never)
+  }
 
   // A file written now, during the turn about to run, or `ageMs` before it.
   function write(path: string, ageMs = 0) {
@@ -288,7 +294,7 @@ function world($: Engine, on: On) {
     seen.tokens = 200_000
   }
 
-  return { clock, seen, write, startTurn, completeTurn, endTurn, noticeTurn, type, idle, idleUntilHandoff, pings, goCold, passed, resubmits, holdUsage, holdList, holdReads, grant, full }
+  return { clock, seen, write, startTurn, completeTurn, endTurn, noticeTurn, stop, type, idle, idleUntilHandoff, pings, goCold, passed, resubmits, holdUsage, holdList, holdReads, grant, full }
 }
 
 function agent(id: string, status: AgentInfo['status']): AgentInfo {
@@ -1122,6 +1128,52 @@ test('(a) a granted turn end past 60% runs /handoff at once, no ping; its turn c
   write(HANDOFF)
   await endTurn({ answer: `Handoff written to ${HANDOFF}` })
   expect(seen.commands).toEqual(['handoff', 'clear', 'handoff'])
+})
+
+for (const type of ['shell', 'subagent', 'workflow'] as const) {
+  test(`a granted turn past 60% that ends while a ${type} runs only waits: no /handoff, the idle wake arms; the turn end after it hands off`, async ($, on) => {
+    const { seen, startTurn, completeTurn, idle, pings, stop, grant, full } = world($, on)
+
+    await grant()
+    full()
+    await startTurn()
+    await stop([{ id: 'b1', type, status: 'running', description: 'still going' }])
+    await completeTurn()
+    expect(seen.commands).toEqual([])
+    await idle()
+    expect(pings()).toBe(1)
+
+    // The work's notice starts a turn; nothing runs at its end.
+    await $.prompt.submit({ text: 'Done.', wait: false, origin: { kind: 'task-notification' } })
+    await startTurn()
+    await stop([])
+    await completeTurn()
+    expect(seen.commands).toEqual(['handoff'])
+  })
+}
+
+test('running work is known for its own turn only: a later turn that ends with no Stop report hands off', async ($, on) => {
+  const { seen, startTurn, completeTurn, endTurn, stop, grant, full } = world($, on)
+
+  await grant()
+  full()
+  await startTurn()
+  await stop([{ id: 'b1', type: 'shell', status: 'running', description: 'still going' }])
+  await completeTurn()
+  await endTurn()
+  expect(seen.commands).toEqual(['handoff'])
+})
+
+test("a subagent's Stop says nothing about the main turn: its running work holds no /handoff back", async ($, on) => {
+  const { seen, startTurn, completeTurn, stop, grant, full } = world($, on)
+
+  await grant()
+  full()
+  await startTurn()
+  await stop([])
+  await stop([{ id: 'b1', type: 'shell', status: 'running', description: 'still going' }], 'agent-1')
+  await completeTurn()
+  expect(seen.commands).toEqual(['handoff'])
 })
 
 test('(a2) a Grants file pointer hands off at the boundary only when the file it names holds a grant', async ($, on) => {

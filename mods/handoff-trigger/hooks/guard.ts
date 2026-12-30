@@ -2,7 +2,7 @@ import type { EngineInterface, On } from 'claude-code'
 
 import { grantsPointer, isGranted } from './boundary'
 import { DENY_TEXT, isQuestionEnd, isRoutineAsk, LIVE_MS, STOP_TEXT } from './guard-rules'
-import { activity } from './idle'
+import { activity, noteBackgroundWork } from './idle'
 
 // The grant guard: in a session continued from a handoff with a standing
 // grant, and with nobody typing for LIVE_MS, a routine ask or a turn that ends
@@ -23,6 +23,9 @@ export function guard(on: On): void {
   // stop_hook_active lets the second stop through, so a turn can still end
   // with a list of what only the person can answer.
   on('classic.Stop', async ($, e, next) => {
+    // Not the guard's own: the mod gets one classic.Stop hook, and idle.ts needs this.
+    if (e.agent_id === undefined) noteBackgroundWork((e.background_tasks ?? []).length > 0)
+
     const isMainStop = !e.stop_hook_active && e.agent_id === undefined
     const isBlocked = isMainStop && isQuestionEnd(e.last_assistant_message) && await isArmed($)
     const blocked = { block: STOP_TEXT }
