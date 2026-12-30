@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # cpu-lock MODE CMD... — coordinate CPU-heavy work between Claude sessions on this machine.
 #   bench: exclusive lock; waits until no gate or bench holds it (timing runs, perf A/B, tripwires).
-#   gate:  shared lock; at most BUILD_SLOTS gates run together (default 2), none while a bench holds it.
+#   gate:  shared lock; at most BUILD_SLOTS gates run together (default 3), none while a bench holds it.
 #          gate mode queues for a build slot first (scripts/build-slot; BUILD_SLOT_OFF=1 skips it).
 # Replaces "perf start?" / "perf done" messages for the wait itself; the lock frees when CMD exits.
 # Memory: build-slot gives a gate, and a bench, a hard cap of its own (scripts/run-cap.sh), where the user systemd allows it.
