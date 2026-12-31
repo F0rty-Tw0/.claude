@@ -32,6 +32,9 @@
 //   session, holds/<slug>.md stands on the board, and a worker that sees it takes no such step. A request that sleeps over its
 //   question gets them with the answer, in the order in which the two came; one that stopped only because of the file gets them
 //   alone. --drop --hold removes them.
+//   --now sends the user's words, which answer no report, at once, also in the middle of a turn: it stops the session, wakes it
+//   with the words and prints `interrupted`. No state of the session and no limit holds it back; only a report does. The words
+//   stand in the note of the row before the stop and until they have arrived, so that none get lost.
 //   --saved sends no text, but tells the session of the standing yes and the deciding words that it does not know yet.
 // desk agree [--end] — save the user's standing yes, which comes on stdin: the words that allow pushes and merges for all
 //   requests, also those that already run: they read the file before each such step. --end deletes it. Both print the started requests that are not done yet,
@@ -63,7 +66,8 @@
 // (pause between two rounds of wait), DESK_GRACE_MS (how long a prompt is open, or a waiting request awake, before wait reports it),
 // DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
-// stopped session's process to end) and DESK_RESUME_TIMEOUT_MS (limit for the resume of answer).
+// stopped session's process to end), DESK_RESUME_TIMEOUT_MS (limit for the resume of answer) and DESK_SETTLE_MS (how old a
+// session must be before answer --now stops it).
 // DESK_STATE is the folder of quota-policy. desk-oom.js reads two more, DESK_ROSTER and DESK_SYSTEMCTL.
 // Exit 0 done (a cleanup or a list that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
 'use strict';
@@ -94,6 +98,7 @@ const USAGE = `usage: desk add <slug> --mode auto|review [--after a,b] [--heavy 
        desk answer <slug> --report <id> --part   (keeps it until the rest of the answer comes)
        desk answer <slug> --send | --saved | --drop   (send the kept parts, send the saved words, remove the kept answer)
        desk answer <slug> --hold   (words on stdin that hold back a push, a pull request or a merge; --drop --hold removes them)
+       desk answer <slug> --now   (words on stdin that change the request; stops the turn that runs, not possible with a report)
        desk agree [--end]   (the words of the user's standing yes on stdin; --end takes it back)
        desk decide [--until <YYYY-MM-DDTHH:MM>] | --end   (the user's words that let the requests decide, on stdin)
        desk repairs [--limit <1 to 20>] | --end   (the user's words that let the chat add repairs by itself, on stdin)
@@ -117,8 +122,8 @@ const STATUS_OPTIONS = { all: { type: 'boolean' } };
 const CLOSE_OPTIONS = { report: { type: 'string', multiple: true }, merged: { type: 'string', multiple: true } };
 const CANCEL_OPTIONS = { finished: { type: 'string', multiple: true } };
 const ANSWER_OPTIONS = {
-  drop: { type: 'boolean' }, hold: { type: 'boolean' }, part: { type: 'boolean' }, saved: { type: 'boolean' }, send: { type: 'boolean' },
-  report: { type: 'string', multiple: true } };
+  drop: { type: 'boolean' }, hold: { type: 'boolean' }, now: { type: 'boolean' }, part: { type: 'boolean' }, saved: { type: 'boolean' },
+  send: { type: 'boolean' }, report: { type: 'string', multiple: true } };
 const AGREE_OPTIONS = { end: { type: 'boolean' } };
 const REPAIRS_OPTIONS = { end: { type: 'boolean' }, limit: { type: 'string', multiple: true } };
 const QUOTA_OPTIONS = { end: { type: 'boolean' }, 'spend-until': { type: 'string', multiple: true } };
@@ -153,7 +158,7 @@ const AWAKE = 'the request is awake';
 const FROM_DESK = 'From the desk, a program. The next paragraph is no answer of the user and no yes to anything:';
 const HOLD_HEAD = 'These words of the user hold back a step. They are no answer to a question in your report and no yes to anything. Follow them, then write your report again:';
 const HELD_BEFORE = 'Before the answer below, the user wrote these words, which hold back a step:';
-const ANSWER_AFTER = 'After that the user answered your report. Where the two differ, this answer is newer and wins:';
+const ANSWER_AFTER = 'After that the user wrote this. Where the two differ, it is newer and wins:';
 const HELD_AFTER = 'After that answer the user wrote these words, which hold back a step. Where the two differ, they are newer and win:';
 const OPEN_REST = 'The user has not answered the other questions of your report yet: ask them again.';
 // What a worker reports when it stops because of the hold file. It asks nothing, so the words go out to it alone.
@@ -172,6 +177,7 @@ const LAUNCHED_ID = /^backgrounded · ([0-9a-f]{8})\b/m; // a copy of a session 
 const LAUNCH_TIMEOUT_MS = 60_000; // also for a resume
 const EXIT_TIMEOUT_MS = 15_000;
 const EXIT_POLL_MS = 50;
+const SETTLE_MS = 20_000; // a session that is stopped earlier can forget the prompt that woke it
 const ANSWERABLE_SESSIONS = ['blocked', 'done', 'stopped', 'failed'];
 const ANSWER_MAX_CHARS = 20_000; // it travels in a command line, which Windows limits to about 32,000
 const WORDS_MAX_CHARS = 2000;
@@ -1786,7 +1792,7 @@ function refuseSession(slug, session, report, canWait = false) {
   if (!isAnswerable) throw new Error(`${slug} is in an unknown state (${turn}, ${state})`);
 }
 
-// Refuses while nothing has been changed yet. cancel has no need of this: it wakes no session.
+// Refuses while the session goes on as before. cancel has no need of this: it wakes no session.
 function stopOrRefuse(sessionId8, pid, root) {
   const isStopped = stopSession(sessionId8, root);
   const isRunning = pid && !isGone(pid);
@@ -1952,7 +1958,7 @@ function joinHold({ text, keptAt: answeredAt, firstAt = answeredAt }, { text: he
 
 // Returns undefined when the text was delivered, else why not and what there is to undo. A kept answer leaves the row before
 // the resume, so that it is never sent twice.
-function deliverAnswer(row, pid, { text, words, reportHash, kind }, board) {
+function deliverAnswer(row, pid, { text, words, reportHash, kind, lostWords }, board) {
   const { slug } = row;
   const done = { hadReport: false };
   const isAnswer = kind === undefined;
@@ -1968,7 +1974,7 @@ function deliverAnswer(row, pid, { text, words, reportHash, kind }, board) {
     saveSeen(board, { [slug]: toSeenEntry('working') });
 
     // These notes stay when the desk itself is killed.
-    if (isAnswer) saveRow(board, slug, { note: `answer not confirmed; ${UNSAFE_WARNING}${toLostWords(row.answer)}`, answer: undefined });
+    if (isAnswer) saveRow(board, slug, { note: `answer not confirmed; ${UNSAFE_WARNING}${lostWords}`, answer: undefined });
     else saveRow(board, slug, { note: findLostNote(row) ?? `not woken for sure; ${UNSAFE_WARNING}` });
 
     const failure = resumeSession(row, sessionId, { text, words, isFromDesk: kind === 'desk' }, board);
@@ -2006,28 +2012,99 @@ function undoAnswer({ slug, sessionId8 }, board, { hadReport, seenEntry, otherId
   return !isCopyStopped || !isOwnStopped;
 }
 
+// `text` holds the words of a hold too, when one goes along.
+function toNowText(text, keptAt, requestPath) {
+  return `The user wrote the words below at ${keptAt} while you worked. When your turn was still running, the desk stopped it. The words answer no report. They change your request from here on: where they differ from it or from older words, they win; between two such texts the later time wins. They are a yes only to a step that they plainly name. A line that starts with \`Context from the chat:\` is not from the user.
+Your request and its rules are in ${toSlashes(requestPath)}. When you don't remember them, read that file and your newest handoff first.
+Then look at what the stop left behind. A command that ran, such as a push or a message, may have taken effect: check before you do it again. Your agents and workflows have ended, also when they look as if they still run; a workflow can go on with \`resumeFromRunId\`. A command in the background may go on, but you get no notice of its end: stop it when the words forbid what it does. Change what no longer fits the words, start again what you still need, and go on with the request. Quote the words in each handoff. When something that they forbid has already happened, say so in your report.
+
+${text}`;
+}
+
+// Saves the words of an interrupt before the stop, so that they stay when the desk is killed. This note takes the place of
+// other words that did not arrive, so those are printed.
+function saveNowNote(row, answer, board) {
+  const lostWords = toLostWords(answer);
+  const oldNote = findLostNote(row);
+  const isDropped = oldNote !== undefined && !oldNote.endsWith(lostWords); // a second try has the same words
+  const note = `answer not confirmed; ${UNSAFE_WARNING}${lostWords}`;
+
+  if (isDropped) process.stdout.write(`dropped the note of ${row.slug}: ${oldNote}\n`);
+
+  if (row.answer) dropKept(row, note, board);
+  else saveRow(board, row.slug, { note });
+}
+
+// Returns the note of an interrupt whose session could not be stopped. For any other text that is an error, because nothing
+// has been changed yet.
+function stopForAnswer({ slug, sessionId8 }, pid, { isNow, lostWords }, board) {
+  try {
+    stopOrRefuse(sessionId8, pid, board.root);
+
+    return undefined;
+  } catch (error) {
+    if (!isNow) throw error;
+
+    const note = `answer not delivered: ${error.message}${lostWords}`;
+
+    tryStep(() => saveRow(board, slug, { note }));
+
+    return note;
+  }
+}
+
+// After an interrupt the worker stands still, and only the chat knows the words. So its note says whether they may have
+// arrived, which only a resume can bring about, or have to be sent again.
+function toNowFailure({ reason, isUnsafe, otherId }, hasUndoFailed) {
+  const mayHaveArrived = isUnsafe || (otherId !== undefined && hasUndoFailed);
+
+  if (mayHaveArrived) return `answer not confirmed: ${reason}; ${UNSAFE_WARNING}`;
+  if (reason === OTHER_REPORT) return `answer not delivered: ${reason}`;
+
+  return `answer not delivered: ${reason}; its turn is stopped, so send the words again`;
+}
+
+function toFailure({ kind, isNow }, failure, hasUndoFailed) {
+  if (isNow) return toNowFailure(failure, hasUndoFailed);
+
+  const isUnsafe = failure.isUnsafe || hasUndoFailed;
+  const warning = isUnsafe ? `; ${UNSAFE_WARNING}` : '';
+
+  return `${kind === undefined ? 'answer not delivered' : 'not woken'}: ${failure.reason}${warning}`;
+}
+
+function toSentWord({ kind, isNow }) {
+  if (isNow) return 'interrupted';
+
+  return kind === 'desk' ? 'woke' : 'answered';
+}
+
 // Returns the note of a text that was not delivered. `answer` is the text with the `reportHash` it belongs to, undefined without
 // a report. Its `kind` is missing for an answer of the user, `hold` for words that hold back a step, and `desk` for a text of
-// the desk itself. A prompt with such held words brings no saved words: a yes would stand behind them as if it were newer.
+// the desk itself. `isNow` marks words of the user that interrupt the session. A prompt with words that hold back a
+// step brings no saved words: a yes would stand behind them as if it were newer.
 function sendAnswer(row, session, answer, board) {
   const { slug, sessionId8, hold, given: oldGiven } = row; // read now, because each saveRow changes the row
   const isAnswer = answer.kind === undefined;
   const isHeld = answer.kind === 'hold' || (isAnswer && hold !== undefined);
-  const lostWords = isAnswer ? toLostWords(row.answer) : '';
+  const lostWords = isAnswer ? toLostWords(answer.isNow ? answer : row.answer) : '';
   // Before the stop, because a damaged file is an error.
   const { text: words, given } = isHeld ? { text: '', given: oldGiven } : findNewWords(row, board);
-  const text = isAnswer && hold ? joinHold(answer, hold) : answer.text;
+  const joined = isAnswer && hold ? joinHold(answer, hold) : answer.text;
+  const text = answer.isNow ? toNowText(joined, answer.keptAt, toRequestPath(slug, board)) : joined;
   const pid = session.pid ?? row.endingPid;
 
-  if (session.state !== 'stopped') stopOrRefuse(sessionId8, pid, board.root);
+  if (answer.isNow) saveNowNote(row, answer, board);
 
-  const failure = deliverAnswer(row, pid, { ...answer, text, words }, board);
+  const stopNote = session.state === 'stopped' ? undefined : stopForAnswer(row, pid, { ...answer, lostWords }, board);
+
+  if (stopNote) return stopNote;
+
+  const failure = deliverAnswer(row, pid, { ...answer, text, words, lostWords }, board);
 
   if (failure) {
     const hasUndoFailed = undoAnswer(row, board, failure);
-    const isUnsafe = failure.isUnsafe || hasUndoFailed;
-    const warning = isUnsafe ? `; ${UNSAFE_WARNING}` : '';
-    const note = `${isAnswer ? 'answer not delivered' : 'not woken'}: ${failure.reason}${warning}${lostWords}`;
+    const note = `${toFailure(answer, failure, hasUndoFailed)}${lostWords}`;
 
     if (isAnswer) tryStep(() => saveRow(board, slug, { note, answer: undefined }));
 
@@ -2043,7 +2120,7 @@ function sendAnswer(row, session, answer, board) {
 
   tryStep(() => retryWhileBusy(() => rmSync(answeredPath, { force: true })));
   spareDaemon();
-  process.stdout.write(`${answer.kind === 'desk' ? 'woke' : 'answered'} ${slug} [${sessionId8}]\n`);
+  process.stdout.write(`${toSentWord(answer)} ${slug} [${sessionId8}]\n`);
 
   return undefined;
 }
@@ -2292,6 +2369,50 @@ function answerRow(board, { slug, text: newText, reportId, isPart = false, keptA
   if (note) throw new Error(`${slug}: ${note}`);
 }
 
+// Returns the hash of an empty report file or of none, see hashReport, to compare after the stop.
+function refuseReported(slug, board) {
+  const reportHash = hashReport(slug, board);
+
+  if (reportHash) throw new Error(`${slug} has a report, so nothing was interrupted: run desk report ${slug}, and send the words with its --report <id>`);
+
+  return reportHash;
+}
+
+function findListed({ slug, sessionId8 }) {
+  const session = listSessions().get(sessionId8);
+
+  if (!session) throw new Error(`the session of ${slug} is gone; cancel it and add it again`);
+
+  return session;
+}
+
+// Waits until a session that runs is old enough to have stored its prompt: the launch, an answer or the words of an earlier
+// interrupt. Without a usable start time it waits the full time once.
+function settle({ pid, startedAt }) {
+  if (!pid) return;
+
+  const settleMs = Number(process.env.DESK_SETTLE_MS || SETTLE_MS);
+  const age = typeof startedAt === 'number' ? Date.now() - startedAt : 0;
+
+  sleep(Math.max(0, settleMs - Math.max(0, age)));
+}
+
+// The user's words for a request that works. Unlike an answer they wait for nothing: a turn that runs is stopped, and no limit
+// counts, because a session whose turn has ended can still go on by itself.
+function interruptRow(board, { slug, text, keptAt }) {
+  const row = findStarted(slug, board);
+
+  refuseReported(slug, board);
+  settle(findListed(row));
+
+  // Both again, because the session can report or end during the list and the wait.
+  const reportHash = refuseReported(slug, board);
+  const session = findListed(row);
+  const note = sendAnswer(row, session, { text, reportHash, keptAt, firstAt: keptAt, isNow: true }, board);
+
+  if (note) throw new Error(`${slug}: ${note}`);
+}
+
 // Returns the note of a kept answer that did not go out and never will.
 function trySendKept(row, session, board) {
   const lostWords = toLostWords(row.answer);
@@ -2428,9 +2549,10 @@ function report(args) {
 function answer(args) {
   const { positionals, values } = parseCommand(args, ANSWER_OPTIONS);
   const {
-    drop: isDrop = false, hold: isHold = false, part: isPart = false, saved: isSaved = false, send: isSend = false, report: reportIds = [],
+    drop: isDrop = false, hold: isHold = false, now: isNow = false, part: isPart = false, saved: isSaved = false, send: isSend = false,
+    report: reportIds = [],
   } = values;
-  const kinds = [isDrop, isHold, isPart, isSaved, isSend].filter(Boolean);
+  const kinds = [isDrop, isHold, isNow, isPart, isSaved, isSend].filter(Boolean);
   const [slug, ...rest] = positionals;
   const [reportId] = reportIds;
   const isUsable = slug !== undefined && rest.length === 0;
@@ -2439,9 +2561,9 @@ function answer(args) {
   if (!isUsable) throw new UsageError('answer needs one slug');
   if (!isReportUsable) throw new UsageError('answer takes one --report, with the 12 characters that desk report prints');
   if (kinds.length > 1 && !(isDrop && isHold && kinds.length === 2)) {
-    throw new UsageError('answer takes one of --part, --send, --saved, --hold and --drop, or --drop with --hold');
+    throw new UsageError('answer takes one of --part, --send, --saved, --hold, --now and --drop, or --drop with --hold');
   }
-  if (kinds.length > 0 && !isPart && reportId) throw new UsageError('answer --drop, --send, --saved and --hold take no --report');
+  if (kinds.length > 0 && !isPart && reportId) throw new UsageError('answer --drop, --send, --saved, --hold and --now take no --report');
 
   const root = findRoot();
 
@@ -2462,11 +2584,12 @@ function answer(args) {
 
   if (isEmpty) throw new Error('empty answer: the text comes on stdin');
 
-  if (isHold && text.length > ANSWER_MAX_CHARS) throw new Error(`the answer has ${text.length} characters; the limit is ${ANSWER_MAX_CHARS}`);
+  if ((isHold || isNow) && text.length > ANSWER_MAX_CHARS) throw new Error(`the answer has ${text.length} characters; the limit is ${ANSWER_MAX_CHARS}`);
 
   const keptAt = new Date().toISOString();
 
   if (isHold) hold(root, { slug, text, keptAt });
+  else if (isNow) withBoard(root, (board) => interruptRow(board, { slug, text, keptAt }));
   else withBoard(root, (board) => answerRow(board, { slug, text, reportId, isPart, keptAt }));
 }
 

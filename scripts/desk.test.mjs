@@ -4581,6 +4581,346 @@ process.kill = () => {
     }
   });
 
+  const NOW_WORDS = 'Make them shorter';
+  const NOW_LOST = `; the words were: ${NOW_WORDS}`;
+  const SEND_AGAIN = '; its turn is stopped, so send the words again';
+  const HAS_REPORT = 'desk: abc has a report, so nothing was interrupted: run desk report abc, and send the words with its --report <id>\n';
+
+  function interrupt(w, { input = `${NOW_WORDS}\n`, env = {}, ...options } = {}) {
+    return w.desk(['answer', 'abc', '--now'], { input, env: { DESK_SETTLE_MS: '0', ...env }, ...options });
+  }
+
+  // One request in the middle of a turn, without a report.
+  function busyWorld(session = {}) {
+    const w = answerWorld({ status: 'busy', state: 'working', ...session });
+
+    rmSync(join(w.dir, 'reports', 'abc.md'));
+
+    return w;
+  }
+
+  const changeRow = (w, changes) => writeBoard(w, w.board().map((row) => (row.slug === 'abc' ? { ...row, ...changes } : row)));
+  const promptsOf = (w) => resumes(w).map(({ args }) => args[3]);
+
+  it('answer --now stops a working session and wakes it with the words below the text of the desk', async () => {
+    const w = busyWorld();
+    const words = 'It\'s "$5"\nsecond line';
+    const before = new Date().toISOString();
+
+    const r = await interrupt(w, { input: `${words}\n` });
+
+    assert.deepEqual(r, { status: 0, stdout: 'interrupted abc [00000001]\n', stderr: '' });
+    assert.deepEqual([stoppedIds(w), resumes(w).length, resumes(w)[0].args[2]], [['00000001'], 1, SESSION_ID]);
+
+    const [prompt] = promptsOf(w);
+    const [, time] = /^Answer from the user:\nThe user wrote the words below at (\S+) while you worked\. /.exec(prompt);
+    assert.equal(new Date(time).toISOString(), time);
+    assert.ok(time >= before && time <= new Date().toISOString(), time);
+    assert.ok(prompt.includes(`\nYour request and its rules are in ${w.requestPath('abc').replaceAll('\\', '/')}. `), prompt);
+    assert.ok(prompt.includes('`resumeFromRunId`'), prompt);
+    assert.ok(prompt.includes(`say so in your report.\n\n${words}\n\nWork folder of this request: `), prompt);
+    assert.deepEqual([w.board()[0].note, w.seen().abc.state], [null, 'working']);
+  });
+
+  it('answer --now brings saved words that the session does not know, once', async () => {
+    const w = busyWorld();
+    writeAgreement(w);
+
+    await interrupt(w);
+    await interrupt(w, { input: 'And in blue\n' });
+
+    const [first, second] = promptsOf(w);
+    assert.ok(first.includes(AGREEMENT), first);
+    assert.equal(second.includes(AGREEMENT), false, second);
+    assert.equal(w.board()[0].given.agreement, AGREEMENT);
+  });
+
+  for (const state of ['working', 'blocked']) {
+    it(`answer --now goes out to a session that is ${state} when all places are taken`, async () => {
+      const w = busyWorld({ state });
+      const others = Array.from({ length: 5 }, (_, index) => ({ ...startedRow(w, `row-${index}`, `1000000${index}`), heavy: false }));
+      writeBoard(w, [{ ...w.board()[0], heavy: false }, ...others]);
+      w.sessions([...sessionsOf(w), ...others.map(({ sessionId8 }) => ({ id: sessionId8, state: 'working' }))]);
+
+      assert.deepEqual(await interrupt(w), { status: 0, stdout: 'interrupted abc [00000001]\n', stderr: '' });
+    });
+  }
+
+  for (const [name, session] of [
+    ['with an open prompt', { status: 'waiting' }], ['in an unknown state', { state: 'running' }],
+  ]) {
+    it(`answer --now reaches a session ${name}`, async () => {
+      const w = busyWorld(session);
+
+      assert.equal((await interrupt(w)).stdout, 'interrupted abc [00000001]\n');
+      assert.equal(resumes(w).length, 1);
+    });
+  }
+
+  it('answer --now is refused when there is a report, and changes nothing', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+    assert.match((await answer(w)).stdout, /^kept the answer for abc/);
+    const [files, reports] = [boardFiles(w), reportFiles(w)];
+
+    assert.deepEqual(await interrupt(w), { status: 1, stdout: '', stderr: HAS_REPORT });
+
+    assert.deepEqual([stops(w), resumes(w)], [[], []]);
+    assert.deepEqual([boardFiles(w), reportFiles(w)], [files, reports]);
+  });
+
+  // The command would run into the time limit of the test if it waited.
+  it('answer --now does not wait for a young session when there is already a report', async () => {
+    const w = answerWorld({ status: 'busy', state: 'working' });
+
+    assert.equal((await interrupt(w, { env: { DESK_SETTLE_MS: '60000' } })).stderr, HAS_REPORT);
+  });
+
+  it('answer --now stops nothing when the session goes during the wait', async () => {
+    const w = busyWorld();
+    put(w, 'sessions-queue.json', JSON.stringify([sessionsOf(w), []]));
+
+    assert.equal((await interrupt(w)).stderr, 'desk: the session of abc is gone; cancel it and add it again\n');
+    assert.deepEqual([stops(w), w.board()[0].note], [[], 'old note']);
+  });
+
+  it('answer --now takes an empty report file for none', async () => {
+    const w = busyWorld();
+    w.report('abc', '');
+
+    assert.equal((await interrupt(w)).stdout, 'interrupted abc [00000001]\n');
+  });
+
+  it('answer --now reaches a request that works on after an answer', async () => {
+    const w = answerWorld();
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+
+    assert.equal((await interrupt(w)).stdout, 'interrupted abc [00000001]\n');
+
+    const [first, second, ...others] = promptsOf(w);
+    assert.match(first, /^Answer from the user:\n2\n\n/);
+    assert.ok(second.includes(`\n\n${NOW_WORDS}\n\nWork folder`), second);
+    assert.deepEqual(others, []);
+  });
+
+  it('answer --now does not wake a session that reports while it is stopped', async () => {
+    const w = busyWorld();
+    put(w, 'stop-writes', join(w.dir, 'reports', 'abc.md'));
+
+    const r = await interrupt(w);
+
+    const note = `answer not delivered: its report has changed since${NOW_LOST}`;
+    assert.deepEqual(r, { status: 1, stdout: '', stderr: `desk: abc: ${note}\n` });
+    assert.deepEqual([w.board()[0].note, resumes(w)], [note, []]);
+    assert.deepEqual(reportFiles(w), { 'abc.md': 'blocked Newer question?\n' });
+  });
+
+  for (const [name, toSession, leastMs] of [
+    ['that has just started', () => ({ startedAt: Date.now() - 100 }), 450],
+    ['that has just started and ended its turn', () => ({ startedAt: Date.now() - 100, state: 'done' }), 450],
+    ['without a start time', () => ({}), 600],
+    ['that starts in the future', () => ({ startedAt: Date.now() + 3_600_000 }), 600],
+  ]) {
+    it(`answer --now waits before it stops a session ${name}`, async () => {
+      const w = busyWorld(toSession());
+      const startedAt = Date.now();
+      const interrupting = interrupt(w, { env: { DESK_SETTLE_MS: '600' } });
+      await until(() => stops(w).length === 1);
+      const waitedMs = Date.now() - startedAt;
+
+      assert.ok(waitedMs >= leastMs, `${waitedMs} ms`);
+      assert.equal((await interrupting).stdout, 'interrupted abc [00000001]\n');
+    });
+  }
+
+  // The command would run into the time limit of the test if it waited.
+  for (const [name, session] of [
+    ['an old session', { startedAt: Date.now() - 3_600_000 }], ['a session without a process', { pid: undefined, state: 'stopped' }],
+  ]) {
+    it(`answer --now does not wait for ${name}`, async () => {
+      const w = busyWorld(session);
+
+      assert.equal((await interrupt(w, { env: { DESK_SETTLE_MS: '60000' } })).stdout, 'interrupted abc [00000001]\n');
+    });
+  }
+
+  it('answer --now is refused when a report comes during the wait for a young session', async () => {
+    const w = busyWorld();
+    const interrupting = interrupt(w, { env: { DESK_SETTLE_MS: '1500' } });
+    await until(() => callsOf(w, 'agents').length === 1);
+    w.report('abc', QUESTION);
+
+    assert.deepEqual(await interrupting, { status: 1, stdout: '', stderr: HAS_REPORT });
+    assert.deepEqual([stops(w), w.board()[0].note], [[], 'old note']);
+  });
+
+  it('answer --now can be sent again once the old process has ended', async () => {
+    const w = busyWorld();
+    put(w, 'stop-keeps-process');
+
+    const first = await interrupt(w, { env: { DESK_EXIT_TIMEOUT_MS: '300' } });
+    const [{ note }] = w.board();
+    w.child.kill();
+    await once(w.child, 'close');
+    const second = await interrupt(w);
+
+    assert.equal(note, `answer not delivered: process ${w.child.pid} of session 00000001 did not end${SEND_AGAIN}${NOW_LOST}`);
+    assert.deepEqual(first, { status: 1, stdout: '', stderr: `desk: abc: ${note}\n` });
+    assert.deepEqual(second, { status: 0, stdout: 'interrupted abc [00000001]\n', stderr: '' });
+    assert.deepEqual([w.board()[0].note, resumes(w).length], [null, 1]);
+  });
+
+  it('answer --now asks for the words again when the session list fails after the stop', async () => {
+    const w = busyWorld();
+    const [session] = sessionsOf(w);
+    put(w, 'sessions-queue.json', JSON.stringify([[session], [session], null]));
+
+    assert.equal((await interrupt(w)).status, 1);
+
+    assert.equal(w.board()[0].note, `answer not delivered: claude agents failed: no session list${SEND_AGAIN}${NOW_LOST}`);
+    assert.deepEqual(resumes(w), []);
+  });
+
+  it('answer --now keeps the words when the session cannot be stopped', async () => {
+    const w = busyWorld();
+    put(w, 'stop-fail');
+
+    const first = await interrupt(w);
+    const second = await interrupt(w);
+
+    const note = `answer not delivered: session 00000001 is still working: stop failed${NOW_LOST}`;
+    assert.deepEqual(first, { status: 1, stdout: '', stderr: `desk: abc: ${note}\n` });
+    assert.deepEqual(second, first); // the same words, so none are dropped
+    assert.deepEqual([w.board()[0].note, resumes(w)], [note, []]);
+  });
+
+  for (const [hook, isReached] of [['stop-hang', (w) => stops(w).length === 1], ['resume-hold', (w) => resumes(w).length === 1]]) {
+    it(`answer --now leaves the words on the row when the desk is killed during ${hook}`, async () => {
+      const w = busyWorld();
+      put(w, hook);
+      const interrupting = interrupt(w);
+      await until(() => isReached(w));
+
+      process.kill(Number(readFileSync(join(w.dir, 'lock'), 'utf8')), 'SIGKILL');
+      await interrupting;
+      rmSync(join(w.fake, hook));
+
+      const [{ note }] = w.board();
+      assert.ok(note.startsWith('answer not confirmed') && note.endsWith(NOW_LOST), note);
+    });
+  }
+
+  it('answer --now takes older words along that hold back a step', async () => {
+    const w = busyWorld();
+    writeAgreement(w);
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+
+    assert.equal((await interrupt(w)).stdout, 'interrupted abc [00000001]\n');
+
+    const [prompt] = promptsOf(w);
+    assert.match(prompt, /^Answer from the user:\nThe user wrote the words below at /);
+    assert.ok(prompt.includes(`say so in your report.\n\nBefore the answer below, the user wrote these words, which hold back a step:\ndo not merge\n\nAfter that the user wrote this. Where the two differ, it is newer and wins:\n${NOW_WORDS}\n\nWork folder`), prompt);
+    assert.equal(prompt.includes(AGREEMENT), false); // it would read as newer than the words that hold back
+    assert.deepEqual([existsSync(join(w.dir, 'holds', 'abc.md')), w.board()[0].hold], [false, undefined]);
+  });
+
+  it('answer --now that fails names only its own words and keeps those that hold back a step', async () => {
+    const w = busyWorld();
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not merge\n' });
+    put(w, 'resume-fail', 'no such session\n');
+
+    assert.equal((await interrupt(w)).status, 1);
+
+    const [{ note, hold }] = w.board();
+    assert.ok(note.endsWith(`check claude agents${NOW_LOST}`), note);
+    assert.deepEqual([hold.text, existsSync(join(w.dir, 'holds', 'abc.md'))], ['do not merge', true]);
+  });
+
+  for (const [name, changes, dropped] of [
+    ['a note with other words', { note: 'answer not delivered: gone; the words were: in red' }, 'dropped the note of abc: answer not delivered: gone; the words were: in red\n'],
+    ['a kept answer whose report is gone', { answer: { text: 'in red', reportHash: 'x', keptAt: '2026-01-02T03:04:05.000Z' } }, 'dropped the kept answer of abc; the words were: in red\n'],
+  ]) {
+    it(`answer --now prints the words of ${name} before it takes their place`, async () => {
+      const w = busyWorld();
+      changeRow(w, changes);
+
+      assert.deepEqual(await interrupt(w), { status: 0, stdout: `${dropped}interrupted abc [00000001]\n`, stderr: '' });
+      assert.deepEqual([w.board()[0].note, w.board()[0].answer], [null, undefined]);
+    });
+  }
+
+  for (const [name, change, reason] of [
+    ['a damaged standing yes', (w) => writeFileSync(agreementPath(w), '{}'), /agreement\.json holds no standing yes; /],
+    ['a queued request', (w) => changeRow(w, { stored: 'queued' }), /^desk: abc is queued, not started\n$/],
+    ['a cancelled request', (w) => changeRow(w, { stored: 'cancelled' }), /^desk: abc is cancelled, not started\n$/],
+    ['an unknown request', (w) => writeBoard(w, []), /^desk: unknown request: abc\n$/],
+    ['a request whose session is gone', (w) => w.sessions([]), /^desk: the session of abc is gone; cancel it and add it again\n$/],
+  ]) {
+    it(`answer --now stops nothing for ${name}`, async () => {
+      const w = busyWorld();
+      change(w);
+      const files = boardFiles(w);
+
+      const r = await interrupt(w);
+
+      assert.deepEqual([r.status, r.stdout], [1, '']);
+      assert.match(r.stderr, reason);
+      assert.deepEqual([stops(w), boardFiles(w)], [[], files]);
+    });
+  }
+
+  it('answer --now goes with no other option', async () => {
+    const w = busyWorld();
+    const pair = 'desk: answer takes one of --part, --send, --saved, --hold, --now and --drop, or --drop with --hold';
+    const withReport = 'desk: answer --drop, --send, --saved, --hold and --now take no --report';
+
+    for (const [args, message] of [
+      [['--report', idOf(QUESTION)], withReport], [['--part'], pair], [['--send'], pair], [['--saved'], pair], [['--hold'], pair], [['--drop'], pair],
+      [['--drop', '--hold'], pair],
+    ]) {
+      const r = await w.desk(['answer', 'abc', '--now', ...args], { input: 'x' });
+
+      assert.deepEqual([r.status, r.stderr.split('\n')[0]], [2, message], args.join(' '));
+    }
+
+    assert.deepEqual(stops(w), []);
+  });
+
+  it('answer --now refuses an empty text and one that is too long', async () => {
+    const w = busyWorld();
+
+    assert.deepEqual(await interrupt(w, { input: ' \n' }), { status: 1, stdout: '', stderr: 'desk: empty answer: the text comes on stdin\n' });
+    assert.deepEqual(await interrupt(w, { input: 'x'.repeat(20_001) }), { status: 1, stdout: '', stderr: 'desk: the answer has 20001 characters; the limit is 20000\n' });
+    assert.deepEqual([stops(w), w.board()[0].note], [[], 'old note']);
+  });
+
+  it('answer --now warns that the words may have arrived when the resume hangs', async () => {
+    const w = busyWorld();
+    put(w, 'resume-hang', 'working');
+
+    const r = await interrupt(w, { env: { DESK_RESUME_TIMEOUT_MS: '5000' } });
+
+    const [{ note }] = w.board();
+    assert.deepEqual([r.status, r.stderr], [1, `desk: abc: ${note}\n`]);
+    assert.match(note, /^answer not confirmed: .*ETIMEDOUT; a session without the desk's settings may be running, check claude agents; the words were: Make them shorter$/);
+    assert.deepEqual(stoppedIds(w), ['00000001', '00000001']);
+  });
+
+  for (const [name, stopFail, start, end] of [
+    ['asks for the words again when it has stopped a copy', undefined, 'answer not delivered: ', SEND_AGAIN],
+    ['warns when it cannot stop a copy', 'fa8dbe2a', 'answer not confirmed: ', "; a session without the desk's settings may be running, check claude agents"],
+  ]) {
+    it(`answer --now ${name}`, async () => {
+      const w = busyWorld();
+      put(w, 'resume-other-id');
+      if (stopFail) put(w, 'stop-fail', stopFail);
+
+      assert.equal((await interrupt(w)).status, 1);
+
+      assert.equal(w.board()[0].note, `${start}claude started another session (fa8dbe2a)${end}${NOW_LOST}`);
+      assert.deepEqual(stoppedIds(w).slice(0, 2), ['00000001', 'fa8dbe2a']);
+    });
+  }
+
   it('a parked request leaves its slot, and start wakes it once the other one has left the board', async () => {
     const w = answerWorld({ state: 'done' });
     writeBoard(w, [...w.board(), { slug: 'other' }]);
