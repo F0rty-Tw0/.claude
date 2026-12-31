@@ -3,10 +3,12 @@
 # and give it a hard memory cap (run-cap.sh). Free memory and free CPU decide how many run at once: MemAvailable must cover
 # what CMD is expected to need, what the running runs are still expected to grow, and a reserve; beside another run
 # BUILD_JOBS cores must have been idle for 5 s, and the last admit was a gap ago. Then runs CMD at nice 19 with a job cap
-# and exits with CMD's code. The slot and its reservation free when CMD exits.
+# and exits with CMD's code, or 75 (below). The slot and its reservation free when CMD exits.
 # Expected need: the highest use of the last 5 runs like CMD plus 20% (`history`), without one the cap.
 # When memory gets tight, the newest run goes on hold (its slice is frozen) until there is room, and says so. When that is
 # not enough, or the hold lasts too long, it is stopped: exit code 75, no test failure, run it again.
+# A run that was on hold and then fails by itself ends with 75 too: the clock ran on meanwhile, so a time limit in CMD may
+# have passed. Exit 0 stays 0, and a run that hit its own cap keeps its code.
 # --bench: only the big cap; no slot, no wait, and the environment and niceness of the caller.
 #   RUN_SIZE            normal (6 GB) or big (11 GB); default: a rule on the words of CMD
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
@@ -65,16 +67,17 @@ grp=
 # CMD's group gets TERM, then KILL after 5 s if CMD still runs: a CMD that ignores TERM must not keep the cpu lock.
 # A CMD sharing build-slot's group (grp=$$) is only KILLed while alive, since that KILL takes build-slot down too;
 # the caller that made the group (gate) KILLs what is left.
-# `end_cmd all` KILLs the whole slice instead: what is left there would keep the memory that a stop must free.
+# `end_cmd all`, the stop to free memory, signals the slice instead: what is left there would keep the memory, and the group
+# can hold others (`build-slot CMD | tee log`), who did nothing.
 # A frozen CMD cannot run its TERM handler, so it goes on first.
 end_cmd() {
   local tick
   rc=0
   trap '' HUP INT TERM
   [ -z "$slice" ] || thaw "$slice"
-  kill -TERM -- -"$grp" 2>/dev/null || true
+  if [ "${1:-}" = all ]; then signal_slice TERM; else kill -TERM -- -"$grp" 2>/dev/null || true; fi
   for ((tick = 0; tick < 50; tick++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
-  if [ "${1:-}" = all ] && { echo 1 > "$slices/$slice/cgroup.kill"; } 2>/dev/null; then :
+  if [ "${1:-}" = all ]; then { echo 1 > "$slices/$slice/cgroup.kill"; } 2>/dev/null || signal_slice KILL
   elif [ "$grp" = "$pid" ] || kill -0 "$pid" 2>/dev/null; then kill -KILL -- -"$grp" 2>/dev/null || true; fi
   wait "$pid" || rc=$?
   drop_own_slice
@@ -173,5 +176,6 @@ wait "$pid" || rc=$?
 trap '' HUP INT TERM
 exec {sfd}>&-
 finish_run
+blame_hold
 record_use
 exit "$rc"

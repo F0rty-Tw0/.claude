@@ -827,6 +827,11 @@ describe('build-slot caps', { skip: !manager }, () => {
     [['cargo', 'test', '-p', 'a', '-p', 'b'], ['cargo', 'test', '--package=b', '--package', 'a']],
     [['cargo', 'test', '-p', 'a'], ['/x/cpu-lock', 'gate', 'nice', '-n', '19', 'bash', '-c', 'A=1 rtk cargo test -p a foo 2>&1 | tail -30']],
     [['cargo', 'nextest', 'run', '-p', 'a', '-E', 'test(x)'], ['flock', '-w', '9', '/tmp/l', 'cargo', '+nightly', 'nextest', 'run', '-p', 'a']],
+    [['cargo', 'test', '-p', 'a', '--lib', 'one'], ['cargo', 'test', '--lib', '-p', 'a', 'two', '--', '--test', 'x', '-j', '9', '--no-run']],
+    [['cargo', 'test', '--test', 'x', '--bin=y', 'one'], ['cargo', 'test', '--bin', 'y', '--test=x', 'two']],
+    [['cargo', 'test', '--bench', 'x', '--example=y'], ['cargo', 'test', '--example', 'y', '--bench=x']],
+    ...[['-j', '4'], ['-j=4'], ['--jobs', '4'], ['--jobs=4']].map((jobs) => [['cargo', 'build', '-j4'], ['cargo', 'build', ...jobs]]),
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--test-threads', '4']],
     [['pnpm', 'check'], ['/x/cpu-lock', 'gate', 'env', 'TOKEN=abc', 'pnpm', 'check']],
   ];
   const OTHER_KEY = [
@@ -837,6 +842,11 @@ describe('build-slot caps', { skip: !manager }, () => {
     [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cargo test -p a; cargo test -p b']],
     [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cd other && cargo test -p a']],
     [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--profile', 'slow']],
+    ...['--lib', '--bins', '--tests', '--benches', '--examples', '--all-targets', '--doc', '--no-run', '--bin=x', '--test=x', '--bench=x', '--example=x', '-j4']
+      .map((word) => [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', word]]),
+    [['cargo', 'test', '--test', 'x'], ['cargo', 'test', '--test', 'y']],
+    [['cargo', 'test', '--test', 'x'], ['cargo', 'test', '--bench', 'x']],
+    [['cargo', 'build', '-j', '4'], ['cargo', 'build', '-j', '20']],
     [['pnpm', 'lint'], ['pnpm', 'test']],
     [['node', '--test', 'a.mjs'], ['node', '--test', 'b.mjs']],
   ];
@@ -934,8 +944,8 @@ describe('build-slot caps', { skip: !manager }, () => {
   it('28c. WHEN memory runs out although the newest run is on hold THEN it stops with 75, all of it, and the older one goes on', async () => {
     const set = capped();
     const oldest = await startSleeper(set.env);
-    // The child leads a group of its own, as each test of nextest does: a TERM for the group of CMD misses it.
-    const newest = await startSleeper(set.env, 'setsid sleep 60 & wait');
+    // The child outlives CMD: it ignores TERM and leads a group of its own, as each test of nextest does.
+    const newest = await startSleeper(set.env, `setsid sh -c 'trap "" TERM; exec sleep 60' & wait`);
     setMemory(set, 1500);
     assert.ok(await onHold(newest), newest.err);
     setMemory(set, 900);
@@ -968,32 +978,52 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(sliceExists(sliceIn(newest.out)), false);
   });
 
-  it('28f. WHEN CMD dies on hold THEN a child it leaves is not left on hold', async () => {
+  it('28f. WHEN CMD dies on hold THEN build-slot ends with 75, and a child it leaves is not left on hold', async () => {
     const set = capped();
     await startSleeper(set.env);
     const newest = await startSleeper(set.env, 'sleep 61 > /dev/null 2>&1 & echo "pid $$"; wait');
     setMemory(set, 1500);
     assert.ok(await onHold(newest), newest.err);
     process.kill(Number(newest.out.match(/^pid (\d+)$/m)[1]), 'SIGKILL');
-    assert.equal(await exitOf(newest, 3000), 137);
+    assert.equal(await exitOf(newest, 3000), 75);
     assert.ok(sliceExists(sliceIn(newest.out)), 'the slice went although a child is left');
     // At once, not only when another run sweeps up a second later.
     assert.equal(frozen(newest), false, 'the child stayed on hold');
   });
 
-  it('28g. WHEN build-slot is killed on hold THEN a running run and a queued one let its CMD go on', async () => {
+  // A fake cgroup tree and fake systemd tools: other build-slots of this machine sweep the real tree, and would hide a fault here.
+  it('28g. WHEN build-slot was killed THEN a running run and a queued one let its CMD go on and remove its empty slice, not that of a live one', async () => {
+    const set = capped();
+    const bin = join(set.dir, 'bin');
+    const calls = join(set.dir, 'calls');
+    const slices = join(set.dir, 'build.slice');
+    const freezeOf = (name) => join(slices, name, 'cgroup.freeze');
+    const addSlice = (name, populated) => {
+      mkdirSync(join(slices, name), { recursive: true });
+      writeFileSync(freezeOf(name), '1\n');
+      writeFileSync(join(slices, name, 'cgroup.events'), `populated ${populated}\n`);
+    };
+    mkdirSync(bin);
+    writeFileSync(join(set.dir, 'memory.current'), '0\n');
+    symlinkSync(program('fake-systemctl', `[ "$2" = show ] && echo '/../../..${set.dir}' || echo "$*" >> '${calls}'`), join(bin, 'systemctl'));
+    symlinkSync(program('fake-busctl', 'exit 0'), join(bin, 'busctl'));
+    symlinkSync(program('fake-systemd-run', '[ "$1" = --help ] && exec echo --expand-environment; while [ "$1" != -- ]; do shift; done; shift; exec "$@"'), join(bin, 'systemd-run'));
+    const env = { ...set.env, PATH: `${bin}:${set.env.PATH}` };
+    const [gone, empty, living] = ['build-run9999999x1.slice', 'build-run9999998x1.slice', `build-run${process.pid}x1.slice`]; // above the highest pid
     for (const isQueued of [false, true]) {
-      const set = capped();
-      const oldest = await startSleeper(set.env);
-      const newest = await startSleeper(set.env);
-      setMemory(set, 1500);
-      assert.ok(await onHold(newest), newest.err);
-      if (isQueued) oldest.kill('SIGSTOP');
-      newest.kill('SIGKILL');
-      await newest.exited;
-      if (isQueued) start(set.env, ['true']);
-      assert.ok(await until(() => !frozen(newest), 3000), `still on hold, queued: ${isQueued}`);
-      if (isQueued) oldest.kill('SIGCONT');
+      rmSync(calls, { force: true });
+      if (isQueued) setMemory(set, 1024);
+      const run = isQueued ? start(env, ['true']) : await hold(env, 60);
+      if (isQueued) assert.ok(await queued(run), 'the run never queued');
+      addSlice(gone, 1);
+      addSlice(living, 0);
+      addSlice(empty, 0);
+      assert.ok(await until(() => readFileSync(freezeOf(gone), 'utf8') === '0\n', 3000), `still on hold, queued: ${isQueued}`);
+      assert.ok(await until(() => existsSync(calls), 3000), `the empty slice stayed, queued: ${isQueued}`);
+      assert.match(readFileSync(calls, 'utf8'), new RegExp(`^(--user stop ${empty}\n)+$`));
+      assert.equal(readFileSync(freezeOf(living), 'utf8'), '1\n');
+      run.kill();
+      await run.exited;
     }
   });
 
@@ -1100,5 +1130,109 @@ describe('build-slot caps', { skip: !manager }, () => {
       assert.equal(recorded.length, isRecorded ? 1 : 0, recorded.join());
       if (isRecorded) assert.ok(usedMb(recorded[0]) >= 60 && recorded[0].endsWith(` ${key}`), recorded[0]);
     }
+  });
+
+  it('28o. WHEN a run was on hold and then fails THEN it ends with 75 and says why; exit 0, its own cap and a signal keep their code', async () => {
+    // Gets its answer in time, but a hold makes it see that after its limit of 3 s.
+    const waits = 'now() { date +%s%3N; }; from=$(now); until [ -e "$BUILD_SLOT_DIR/answer" ]; do sleep 0.05; done';
+    const afterHold = async (script, signal) => {
+      const set = capped();
+      await startSleeper(set.env);
+      const from = Date.now();
+      const newest = await startSleeper(set.env, `${waits}; ${script}`);
+      setMemory(set, 1500);
+      assert.ok(await onHold(newest), newest.err);
+      writeFileSync(join(set.dir, 'answer'), '');
+      await sleep(Math.max(0, from + 4000 - Date.now()));
+      setMemory(set, 4096);
+      assert.ok(await until(() => newest.err.includes('goes on after'), 3000), newest.err);
+      if (signal) newest.kill(signal);
+
+      return { code: await exitOf(newest, 6000), err: newest.err, used: history(set.dir) };
+    };
+    const [late, fine, over, ended] = await Promise.all([
+      afterHold('[ $(($(now) - from)) -lt 3000 ] || exit 1'),
+      afterHold('exit 0'),
+      afterHold(`exec python3 -c '${EAT_300M}'`),
+      afterHold('exec sleep 60', 'SIGTERM'),
+    ]);
+    assert.equal(late.code, 75, late.err);
+    assert.match(late.err, /^build-slot: failed with exit code 1, but it was on hold for [1-9]\d* s, so the failure may come from the pause\. Run it again$/m);
+    assert.deepEqual(late.used, [], 'a failed run under its estimate was recorded');
+    assert.deepEqual([fine.code, over.code, ended.code], [0, 137, 143]);
+    assert.match(over.err, /hit its hard cap of 100 MB/);
+    assert.doesNotMatch(fine.err + over.err + ended.err, /may come from the pause/);
+  });
+
+  it('28p. WHEN hold.lock cannot be opened THEN build-slot stays with its CMD, puts nothing on hold, and lets a held one go on', async () => {
+    const lockOf = (set) => join(set.dir, 'hold.lock');
+    const never = capped();
+    mkdirSync(lockOf(never));
+    await startSleeper(never.env);
+    const running = await startSleeper(never.env);
+    setMemory(never, 1500);
+    await sleep(2500);
+    assert.deepEqual([running.exitCode, running.err], [null, '']);
+
+    const set = capped();
+    await startSleeper(set.env);
+    const held = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.ok(await onHold(held), held.err);
+    rmSync(lockOf(set));
+    mkdirSync(lockOf(set));
+    assert.ok(await until(() => held.err.includes('goes on after'), 4000), `still on hold: ${held.err}`);
+    assert.match(held.err, /^build-slot: goes on after \d+ s, cannot open \S+\/hold\.lock$/m);
+    assert.deepEqual([frozen(held), held.exitCode], [false, null]);
+  });
+
+  it('28q. WHEN hold.lock never comes free THEN a hold still ends at its limit', async () => {
+    const set = capped({ BUILD_HOLD_MAX_S: '3' });
+    await startSleeper(set.env);
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    live.push(spawn('flock', ['-o', join(set.dir, 'hold.lock'), 'sleep', '30']));
+    assert.equal(await exitOf(newest, 9000), 75, newest.err);
+  });
+
+  it('28r. WHEN the freeze fails THEN the run is not on hold and says nothing; WHEN only its stamp fails THEN it is', () => {
+    const { dir, meminfo } = fresh();
+    writeFileSync(meminfo, meminfoText(1500, 65536));
+    mkdirSync(join(dir, 'own'));
+    const watch = (freeze, stamp) => {
+      rmSync(join(dir, 'own', 'cgroup.freeze'), { force: true });
+      rmSync(join(dir, 'last-hold'), { force: true });
+      symlinkSync(freeze, join(dir, 'own', 'cgroup.freeze'));
+      symlinkSync(stamp, join(dir, 'last-hold'));
+
+      return inScript(dir, 100, `stamp_ms() { echo 0; }; sweep_slices() { :; } # a read of /dev/full never ends
+        read_runs() { newest_going='2 own' oldest='1 other' going=2; }
+        slices='${dir}' slice=own admitted=2 meminfo='${meminfo}' hold_mb=2048 stop_mb=1024 hold_max_ms=600000
+        { watch_run || true; } 2>&1; echo "held \${held_at:+yes}"`);
+    };
+    const file = join(dir, 'written');
+    assert.equal(watch('/dev/full', file), 'held');
+    assert.equal(watch(file, '/dev/full'), 'build-slot: on hold, only 1.4 GB of memory free; goes on when there is room\nheld yes');
+    assert.equal(readFileSync(file, 'utf8'), '1\n');
+  });
+
+  it('28s. WHEN build-slot leads a group with others in it THEN a stop to free memory ends only CMD', async () => {
+    const set = capped();
+    await startSleeper(set.env);
+    const script = `cat /proc/self/cgroup; trap 'echo cleaned; exit 9' TERM; sleep 60 & wait`;
+    // Job control: the pipeline is a group of its own, led by build-slot.
+    const pipeline = `set -m; '${SCRIPT}' sh -c "$CMD" 2> '${set.dir}/err' | tee '${set.dir}/log'; echo "codes \${PIPESTATUS[*]}"`;
+    const shell = spawn('bash', ['-c', pipeline], { env: { ...set.env, CMD: script } });
+    live.push(shell);
+    let out = '';
+    shell.stdout.on('data', (chunk) => { out += chunk; });
+    assert.ok(await until(() => sliceIn(out), 4000), 'CMD never ran');
+    started.push(Number(out.match(/build-run(\d+)x/)[1]));
+    setMemory(set, 1500);
+    assert.ok(await until(() => frozen({ out }), 4000), 'it never went on hold');
+    setMemory(set, 900);
+    assert.ok(await until(() => out.includes('codes'), 9000), 'it never stopped');
+    assert.match(out, /^cleaned\ncodes 75 0$/m);
   });
 });

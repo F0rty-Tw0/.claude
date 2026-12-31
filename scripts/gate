@@ -8,7 +8,8 @@
 // sharing a key queue on `<key>.lock`, so the second reads the first one's hit. Each run appends one line to
 // GATE_RUNS_FILE (default ~/.claude/state/gate-runs.jsonl).
 // Exit 0 green, 1 red or timeout, 2 usage, 3 config error, not opted in or tool missing, 4 unstable (a step changed
-// the tree), 75 stopped (build-slot stopped a step to free memory and no other step is red: run gate again),
+// the tree), 75 stopped (build-slot stopped a step to free memory, or it failed after a hold, and no other step is red:
+// run gate again),
 // 143 SIGTERM, SIGINT or SIGHUP.
 'use strict';
 

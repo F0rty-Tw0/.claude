@@ -73,7 +73,8 @@ A tier needs at least one step or (task tier only) a generator. Asking for a tie
   `bash -c '<run>'`. Mark only quick, low-CPU steps (fmt checks, linters on a few files) `"heavy": false`.
 - `timeoutMin` defaults to 60. On timeout gate kills the step's process group (TERM, then KILL after 10 s); the step's
   status is `timeout`, which counts as red.
-- A step that exits 75 was stopped by the build slot to free memory; its status is `stopped`, which is not red.
+- A step that exits 75 was stopped by the build slot to free memory, or failed after a hold that may be the cause; its
+  status is `stopped`, which is not red. Run gate again.
 - `when` (task tier only) is a list of globs. The step runs only when a touched file still on disk matches one. Globs do not match
   dot-dirs through `**`: write `.hidden/**/*.lua` for those.
 - `env` (optional) adds variables for this step only.
@@ -218,7 +219,7 @@ Every run that reaches the lookup appends one line to `GATE_RUNS_FILE` (default 
 | 2 | usage error |
 | 3 | config error, not opted in, or tool missing |
 | 4 | unstable: a step changed the tree |
-| 75 | stopped: a step was stopped to free memory and no other step is red; not a test failure, nothing cached, run gate again |
+| 75 | stopped: a step was stopped to free memory, or failed after a hold, and no other step is red; nothing cached, run gate again |
 | 143 | SIGTERM, SIGINT or SIGHUP: the step's group is killed, status `aborted`, nothing cached |
 
 ## Reviewer reuse

@@ -11,6 +11,7 @@ slice=  # slice of this run, from its reservation until it runs without a cap
 key=    # what the history knows this run by; empty: no history
 peak=0  # highest real use seen, MiB
 held_at= # start of the hold, ms; empty: not on hold
+held_ms=0 # length of the holds that are over
 hit_cap=
 HOLD_GAP_MS=10000 # one hold, one go-on or one stop needs time to show in MemAvailable before the next
 CPU_WINDOW_MS=5000
@@ -34,8 +35,9 @@ caps_ready() {
 # Prints normal or big, a space, and the shape of CMD: what decides how much memory it takes. Big: cargo with --workspace, --all or three -p/--package in one command; nx; turbo.
 # Reads the words of CMD, and those of a `bash -c` text with its quotes, comments and separators.
 # RUN_SIZE wins over the rule: first one set inside CMD (big wins over normal), then the one of the environment.
-# Shape: the commands without wrappers, settings and output filters. Of cargo only the subcommand, packages, profile and
-# what else widens the build, so a test filter does not change it; of all others every word, so a doubt means no history.
+# Shape: the commands without wrappers, settings and output filters. Of cargo only the words that decide what is built and
+# how much at once: subcommand, packages, features, profile, targets (--lib, --test x), --no-run and jobs, each in one form
+# (--test=x, -j=4). A test filter and what follows -- do not change it. Of all others every word, so a doubt means no history.
 run_size() {
   # shellcheck disable=SC2016 # $ belongs to awk
   local rule='
@@ -71,9 +73,11 @@ run_size() {
       if (tested[d]) return
       if (option[d] != "") { keep(option[d] "=" w, d); option[d] = ""; return }
       sub(/^--package/, "-p", w)
-      if (w ~ /^(-p|-F|--features|--profile|--cargo-profile|--manifest-path|--exclude)$/) { option[d] = w; return }
-      if (w ~ /^-p[^=]/) w = "-p=" substr(w, 3)
-      if (w ~ /^(-p=|-F|--features=|--profile=|--cargo-profile=|--manifest-path=|--exclude=|--workspace$|--all|--release$|-r$)/) keep(w, d)
+      sub(/^--jobs/, "-j", w)
+      if (w ~ /^(-p|-j|-F|--features|--profile|--cargo-profile|--manifest-path|--exclude|--bin|--test|--bench|--example)$/) { option[d] = w; return }
+      if (w ~ /^-[pj][^=]/) w = substr(w, 1, 2) "=" substr(w, 3)
+      if (w ~ /^(-p=|-j=|-F|--features=|--profile=|--cargo-profile=|--manifest-path=|--exclude=|--workspace$|--all|--release$|-r$)/) keep(w, d)
+      else if (w ~ /^(--(bin|test|bench|example)=|--(lib|bins|tests|benches|examples|doc|no-run)$)/) keep(w, d)
       else if (!named[d] && w !~ /^[-+]/) { named[d] = 1; keep(w, d) }
     }
     function take(w, d,    name) {
@@ -340,6 +344,21 @@ is_empty() { [[ $(cat "$slices/$1/cgroup.events" 2>/dev/null) == *"populated 0"*
 remove_slice() { systemctl --user stop "$1" 2>/dev/null || true; }
 thaw() { { echo 0 > "$slices/$1/cgroup.freeze"; } 2>/dev/null || true; }
 
+# signal_slice SIGNAL — to every process of this run, also one in a scope of its own. CMD itself while the slice has none yet.
+signal_slice() {
+  local pids
+  mapfile -t pids < <(grep -rhs --include=cgroup.procs '^[1-9]' "$slices/$slice")
+  kill "-$1" "${pids[@]:-$pid}" 2>/dev/null || true
+}
+
+# go_on WHY — ends the hold of this run.
+go_on() {
+  local ms=$(($(now_ms) - held_at))
+  thaw "$slice"
+  held_ms=$((held_ms + ms)) held_at=
+  tell "goes on after $((ms / 1000)) s, $1"
+}
+
 # Slices that outlived their build-slot: it was killed, or left a child. An empty one whose process lives may be about to start CMD.
 # One on hold goes on: nobody else would ever let it.
 sweep_slices() {
@@ -368,6 +387,9 @@ tell() {
 # The oldest run is never on hold, so something always moves: it may wait for a lock that another one on hold has. One that
 # becomes the oldest while on hold goes on. Of those on hold the oldest goes on first, and the next one a gap later: what
 # the first is about to take does not show in MemAvailable yet.
+# Without hold.lock there is no decision, but CMD does not stay on hold for good: it goes on when the lock cannot be opened,
+# and a hold ends at its limit also when the lock never comes free. Errors of a write to $dir are dropped: a reader of
+# stderr that went away would make them kill build-slot.
 watch_run() {
   local self="$admitted $slice" now lfd stop=
   use_mb "$slice"
@@ -375,33 +397,36 @@ watch_run() {
   sweep_slices
   read_memory
   if [ "$avail" = na ] || { [ -z "$held_at" ] && [ "$avail" -ge "$hold_mb" ]; }; then return 0; fi
-  exec {lfd}>"$dir/hold.lock"
+  if ! { exec {lfd}>"$dir/hold.lock"; } 2>/dev/null; then
+    [ -z "$held_at" ] || go_on "cannot open $dir/hold.lock"
+    return 0
+  fi
   if flock -w 1 "$lfd"; then
     read_runs
     now=$(now_ms)
     if [ -z "$held_at" ]; then
       if [ "$newest_going" = "$self" ] && [ "$oldest" != "$self" ] && [ "$going" -gt 1 ] \
         && [ $((now - $(stamp_ms last-hold))) -ge "$HOLD_GAP_MS" ] && [ -w "$slices/$slice/cgroup.freeze" ]; then
-        echo "$now" > "$dir/last-hold"
-        tell "on hold, only $(gb "$avail") GB of memory free; goes on when there is room"
-        held_at=$now
-        echo 1 > "$slices/$slice/cgroup.freeze"
+        { echo "$now" > "$dir/last-hold"; } 2>/dev/null
+        held_at=$now # before the freeze, so that the EXIT trap always knows of it
+        if { echo 1 > "$slices/$slice/cgroup.freeze"; } 2>/dev/null; then
+          tell "on hold, only $(gb "$avail") GB of memory free; goes on when there is room"
+        else held_at=; fi
       fi
     elif [ "$oldest_held" = "$self" ] \
       && { [ "$going" -eq 0 ] || [ "$oldest" = "$self" ] \
         || { [ "$avail" -ge $(($(growth_mb "$cap" "$slice" "$expect") + reserve_gb * 1024)) ] \
           && [ $((now - $(stamp_ms last-go-on))) -ge "$HOLD_GAP_MS" ]; }; }; then
-      echo "$now" > "$dir/last-go-on"
-      thaw "$slice"
-      tell "goes on after $(((now - held_at) / 1000)) s, $(gb "$avail") GB of memory free"
-      held_at=
-    elif [ $((now - held_at)) -gt "$hold_max_ms" ]; then stop=1
+      { echo "$now" > "$dir/last-go-on"; } 2>/dev/null
+      go_on "$(gb "$avail") GB of memory free"
     elif [ "$avail" -lt "$stop_mb" ] && [ "$newest" = "$self" ] && [ $((now - $(stamp_ms last-stop))) -ge "$HOLD_GAP_MS" ]; then
-      echo "$now" > "$dir/last-stop"
+      { echo "$now" > "$dir/last-stop"; } 2>/dev/null
       stop=1
     fi
   fi
   exec {lfd}>&-
+  now=$(now_ms)
+  if [ -n "$held_at" ] && [ $((now - held_at)) -gt "$hold_max_ms" ]; then stop=1; fi
   [ -n "$stop" ] || return 0
   tell "stopped to free memory ($(gb "$avail") GB free, on hold for $(((now - held_at) / 1000)) s); not a test failure. Run it again"
   end_cmd all
@@ -437,6 +462,14 @@ finish_run() {
     if [ "$rc" -eq 0 ]; then rc=137; fi
   fi
   drop_own_slice
+}
+
+# After finish_run: a run that was on hold and failed by itself ends with 75, unless it hit its own cap.
+blame_hold() {
+  [ -z "$held_at" ] || held_ms=$((held_ms + $(now_ms) - held_at))
+  if [ "$rc" -eq 0 ] || [ "$held_ms" -eq 0 ] || [ -n "$hit_cap" ]; then return 0; fi
+  tell "failed with exit code $rc, but it was on hold for $((held_ms / 1000)) s, so the failure may come from the pause. Run it again"
+  rc=75
 }
 
 # In the foreground: CMD keeps the process group, the stdin and the signals of the caller.
