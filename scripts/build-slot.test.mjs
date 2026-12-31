@@ -831,7 +831,8 @@ describe('build-slot caps', { skip: !manager }, () => {
     [['cargo', 'test', '--test', 'x', '--bin=y', 'one'], ['cargo', 'test', '--bin', 'y', '--test=x', 'two']],
     [['cargo', 'test', '--bench', 'x', '--example=y'], ['cargo', 'test', '--example', 'y', '--bench=x']],
     ...[['-j', '4'], ['-j=4'], ['--jobs', '4'], ['--jobs=4']].map((jobs) => [['cargo', 'build', '-j4'], ['cargo', 'build', ...jobs]]),
-    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--test-threads', '4']],
+    [['cargo', 'build', '--target', 'x'], ['cargo', 'build', '--target=x']],
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--', '--test-threads', '4']],
     [['pnpm', 'check'], ['/x/cpu-lock', 'gate', 'env', 'TOKEN=abc', 'pnpm', 'check']],
   ];
   const OTHER_KEY = [
@@ -842,11 +843,13 @@ describe('build-slot caps', { skip: !manager }, () => {
     [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cargo test -p a; cargo test -p b']],
     [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cd other && cargo test -p a']],
     [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--profile', 'slow']],
-    ...['--lib', '--bins', '--tests', '--benches', '--examples', '--all-targets', '--doc', '--no-run', '--bin=x', '--test=x', '--bench=x', '--example=x', '-j4']
+    ...['--lib', '--bins', '--tests', '--benches', '--examples', '--all-targets', '--doc', '--no-run', '--bin=x', '--test=x', '--bench=x', '--example=x', '-j4',
+      '--no-default-features', '--target=x', '--build-jobs=4', '--test-threads=4']
       .map((word) => [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', word]]),
     [['cargo', 'test', '--test', 'x'], ['cargo', 'test', '--test', 'y']],
     [['cargo', 'test', '--test', 'x'], ['cargo', 'test', '--bench', 'x']],
     [['cargo', 'build', '-j', '4'], ['cargo', 'build', '-j', '20']],
+    ...['--target', '--build-jobs', '--test-threads'].map((flag) => [['cargo', 'nextest', 'run', flag, '4'], ['cargo', 'nextest', 'run', flag, '20']]),
     [['pnpm', 'lint'], ['pnpm', 'test']],
     [['node', '--test', 'a.mjs'], ['node', '--test', 'b.mjs']],
   ];

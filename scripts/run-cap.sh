@@ -36,8 +36,9 @@ caps_ready() {
 # Reads the words of CMD, and those of a `bash -c` text with its quotes, comments and separators.
 # RUN_SIZE wins over the rule: first one set inside CMD (big wins over normal), then the one of the environment.
 # Shape: the commands without wrappers, settings and output filters. Of cargo only the words that decide what is built and
-# how much at once: subcommand, packages, features, profile, targets (--lib, --test x), --no-run and jobs, each in one form
-# (--test=x, -j=4). A test filter and what follows -- do not change it. Of all others every word, so a doubt means no history.
+# how much at once: subcommand, packages, features, profile, platform, targets (--lib, --test x), --no-run, jobs and nextest's
+# threads, each in one form (--test=x, -j=4). A test filter and what follows -- do not change it. Of all others every word,
+# so a doubt means no history.
 run_size() {
   # shellcheck disable=SC2016 # $ belongs to awk
   local rule='
@@ -74,9 +75,9 @@ run_size() {
       if (option[d] != "") { keep(option[d] "=" w, d); option[d] = ""; return }
       sub(/^--package/, "-p", w)
       sub(/^--jobs/, "-j", w)
-      if (w ~ /^(-p|-j|-F|--features|--profile|--cargo-profile|--manifest-path|--exclude|--bin|--test|--bench|--example)$/) { option[d] = w; return }
+      if (w ~ /^(-p|-j|-F|--features|--profile|--cargo-profile|--manifest-path|--exclude|--target|--build-jobs|--test-threads|--bin|--test|--bench|--example)$/) { option[d] = w; return }
       if (w ~ /^-[pj][^=]/) w = substr(w, 1, 2) "=" substr(w, 3)
-      if (w ~ /^(-p=|-j=|-F|--features=|--profile=|--cargo-profile=|--manifest-path=|--exclude=|--workspace$|--all|--release$|-r$)/) keep(w, d)
+      if (w ~ /^(-p=|-j=|-F|--features=|--profile=|--cargo-profile=|--manifest-path=|--exclude=|--target=|--build-jobs=|--test-threads=|--no-default-features$|--workspace$|--all|--release$|-r$)/) keep(w, d)
       else if (w ~ /^(--(bin|test|bench|example)=|--(lib|bins|tests|benches|examples|doc|no-run)$)/) keep(w, d)
       else if (!named[d] && w !~ /^[-+]/) { named[d] = 1; keep(w, d) }
     }
