@@ -2126,11 +2126,14 @@ function sendAnswer(row, session, answer, board) {
   return undefined;
 }
 
+// Names a kept answer to an older report, because the chat may send the printed words again, and then they would reach a
+// question that the user has not seen.
 function dropKept(row, note, board) {
   const lostWords = toLostWords(row.answer);
+  const hint = hasOtherReport(row.slug, row.answer, board) ? ' (it belongs to an older report, so do not send it again)' : '';
 
   saveRow(board, row.slug, { note, answer: undefined });
-  process.stdout.write(`dropped the kept answer of ${row.slug}${lostWords}\n`);
+  process.stdout.write(`dropped the kept answer of ${row.slug}${hint}${lostWords}\n`);
 }
 
 // Words that hold back a step go only when they are named, because the user may have taken back no more than an answer.
@@ -2589,8 +2592,7 @@ function answer(args) {
 
   if (isEmpty) throw new Error('empty answer: the text comes on stdin');
 
-  // The resume would fail on it, after the session has been stopped.
-  if (text.includes('\0')) throw new Error('the text has a null byte, which no prompt can hold');
+  refuseNullByte(text);
 
   const isLimited = isHold || isNow;
 
@@ -2644,12 +2646,19 @@ function endWords(kind, root) {
   tryList(() => withBoard(root, printUnfinished));
 }
 
+// A resume with such a text would fail, after the session has been stopped.
+function refuseNullByte(text) {
+  if (text.includes('\0')) throw new Error('the text has a null byte, which no prompt can hold');
+}
+
 // Reads the text from stdin and saves it with the time and what else belongs to it.
 function saveWords(kind, root, extra = {}) {
   const text = readFileSync(0, 'utf8').replace(/\r?\n$/, ''); // before the lock, because stdin may stay open for long
   const isEmpty = text.trim() === '';
 
   if (isEmpty) throw new Error(`${kind.empty}: the text comes on stdin`);
+
+  refuseNullByte(text);
 
   if (text.length > WORDS_MAX_CHARS) {
     throw new Error(`${kind.has} ${text.length} characters; the limit is ${WORDS_MAX_CHARS}`);
