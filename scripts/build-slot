@@ -10,6 +10,9 @@
 # A run that was on hold and then fails by itself ends with 75 too: the clock ran on meanwhile, so a time limit in CMD may
 # have passed. Exit 0 stays 0, and a run that hit its own cap keeps its code.
 # --bench: only the big cap; no slot, no wait, and the environment and niceness of the caller.
+# build-slot --room: runs nothing and writes nothing; prints how many more normal runs would fit now and why one more than
+# that would not, such as `3 avail 23G < 27G`. Takes 5 s, to measure the CPU. Exit 3, without a word: no memory or CPU
+# number, or no flock. The desk asks it before it starts one more heavy request.
 #   RUN_SIZE            normal (6 GB) or big (11 GB); default: a rule on the words of CMD
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
 #   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
@@ -30,8 +33,13 @@
 set -euo pipefail
 
 bench=
-if [ "${1:-}" = --bench ]; then bench=1; shift; fi
-[ "$#" -gt 0 ] || { echo "usage: build-slot [--bench] CMD..." >&2; exit 2; }
+room=
+if [ "${1:-}" = --bench ]; then bench=1; shift
+elif [ "${1:-}" = --room ]; then room=1; fi
+if [ "$#" -eq 0 ] || { [ -n "$room" ] && [ "$#" -gt 1 ]; }; then
+  echo "usage: build-slot [--bench] CMD... | build-slot --room" >&2
+  exit 2
+fi
 
 positive_or() { if [[ $1 =~ ^[1-9][0-9]*$ ]]; then echo "$1"; else echo "$2"; fi; }
 whole_or() { if [[ $1 =~ ^[0-9]+$ ]]; then echo $((10#$1)); else echo "$2"; fi; }
@@ -41,10 +49,15 @@ if [ -z "$bench" ]; then
   BUILD_JOBS=$(positive_or "${BUILD_JOBS:-}" 4)
   export BUILD_JOBS
 fi
-if [ "${BUILD_SLOT_OFF:-}" = 1 ] || [ "${BUILD_SLOT_HELD:-}" = 1 ]; then plainly "$@"; fi
+# Both only say how a CMD runs, so --room does not look at them.
+if [ -z "$room" ] && { [ "${BUILD_SLOT_OFF:-}" = 1 ] || [ "${BUILD_SLOT_HELD:-}" = 1 ]; }; then plainly "$@"; fi
 unset BUILD_SLOT_CAPPED
 # No flock (stock macOS, Git Bash): run CMD unslotted rather than fail every wrapped build.
-command -v flock >/dev/null || { echo "build-slot: flock not found, running without a slot" >&2; plainly "$@"; }
+if ! command -v flock >/dev/null; then
+  [ -z "$room" ] || exit 3
+  echo "build-slot: flock not found, running without a slot" >&2
+  plainly "$@"
+fi
 
 dir="${BUILD_SLOT_DIR:-$HOME/.cache/build-slot}"
 meminfo="${BUILD_SLOT_MEMINFO:-/proc/meminfo}"
@@ -60,6 +73,7 @@ gap_ms=$(($(whole_or "${BUILD_GAP_S:-}" 5) * 1000))
 . "$(dirname "$0")/run-cap.sh"
 caps=off
 if caps_ready; then caps=on; fi
+if [ -n "$room" ]; then print_room; exit; fi
 
 job=
 pid=
