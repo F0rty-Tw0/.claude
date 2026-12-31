@@ -4906,11 +4906,12 @@ process.kill = () => {
     assert.deepEqual(stops(w), []);
   });
 
-  it('answer --now refuses an empty text and one that is too long', async () => {
+  it('answer --now refuses an empty text, one that is too long and one with a null byte', async () => {
     const w = busyWorld();
 
     assert.deepEqual(await interrupt(w, { input: ' \n' }), { status: 1, stdout: '', stderr: 'desk: empty answer: the text comes on stdin\n' });
     assert.deepEqual(await interrupt(w, { input: 'x'.repeat(20_001) }), { status: 1, stdout: '', stderr: 'desk: the answer has 20001 characters; the limit is 20000\n' });
+    assert.deepEqual(await interrupt(w, { input: 'a\0b' }), { status: 1, stdout: '', stderr: 'desk: the text has a null byte, which no prompt can hold\n' });
     assert.deepEqual([stops(w), w.board()[0].note], [[], 'old note']);
   });
 

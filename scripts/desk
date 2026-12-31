@@ -2585,6 +2585,8 @@ function answer(args) {
   if (isEmpty) throw new Error('empty answer: the text comes on stdin');
 
   if ((isHold || isNow) && text.length > ANSWER_MAX_CHARS) throw new Error(`the answer has ${text.length} characters; the limit is ${ANSWER_MAX_CHARS}`);
+  // The resume would fail on it, after the turn has been stopped.
+  if (isNow && text.includes('\0')) throw new Error('the text has a null byte, which no prompt can hold');
 
   const keptAt = new Date().toISOString();
 
