@@ -73,6 +73,8 @@ A tier needs at least one step or (task tier only) a generator. Asking for a tie
   `bash -c '<run>'`. Mark only quick, low-CPU steps (fmt checks, linters on a few files) `"heavy": false`.
 - `timeoutMin` defaults to 60. On timeout gate kills the step's process group (TERM, then KILL after 10 s); the step's
   status is `timeout`, which counts as red.
+- A step that exits 75 was stopped by the build slot to free memory, or failed after a hold that may be the cause; its
+  status is `stopped`, which is not red. Run gate again.
 - `when` (task tier only) is a list of globs. The step runs only when a touched file still on disk matches one. Globs do not match
   dot-dirs through `**`: write `.hidden/**/*.lua` for those.
 - `env` (optional) adds variables for this step only.
@@ -165,8 +167,8 @@ adds the dependents. `BUILD_JOBS` comes from the build slot. No touched file →
 
 ## Known-red tests
 
-Gate parses no test names: a step is green on exit 0 and red otherwise. A test known to fail is skipped in the code
-with the runner's own skip marker, and the marker names its ticket:
+Gate parses no test names: a step is green on exit 0, stopped on 75 and red otherwise. A test known to fail is skipped
+in the code with the runner's own skip marker, and the marker names its ticket:
 
 - Rust: `#[ignore = "known-red: <ticket>"]`.
 - JS/TS: `test.skip` / `it.skip`, with a `// known-red: <ticket>` comment on the line above.
@@ -197,7 +199,7 @@ The key does **not** cover system libraries (mesa, GPU drivers, libc and the lik
 stdout carries `▶ <name>` and `✔|✘ <name> <secs>s` per step, then one status line:
 
 ```
-GATE <tier> <green|red|unstable|aborted> key=<12> tree=<12> steps=<n> failed=<names|-> cached=<yes|no> secs=<n> log=<path> json=<path>
+GATE <tier> <green|red|unstable|stopped|aborted> key=<12> tree=<12> steps=<n> failed=<names|-> cached=<yes|no> secs=<n> log=<path> json=<path>
 ```
 
 Step output goes to the `log=` file, not to stdout.
@@ -217,6 +219,7 @@ Every run that reaches the lookup appends one line to `GATE_RUNS_FILE` (default 
 | 2 | usage error |
 | 3 | config error, not opted in, or tool missing |
 | 4 | unstable: a step changed the tree |
+| 75 | stopped: a step was stopped to free memory, or failed after a hold, and no other step is red; nothing cached, run gate again |
 | 143 | SIGTERM, SIGINT or SIGHUP: the step's group is killed, status `aborted`, nothing cached |
 
 ## Reviewer reuse

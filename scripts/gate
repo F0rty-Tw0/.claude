@@ -8,7 +8,9 @@
 // sharing a key queue on `<key>.lock`, so the second reads the first one's hit. Each run appends one line to
 // GATE_RUNS_FILE (default ~/.claude/state/gate-runs.jsonl).
 // Exit 0 green, 1 red or timeout, 2 usage, 3 config error, not opted in or tool missing, 4 unstable (a step changed
-// the tree), 143 SIGTERM, SIGINT or SIGHUP.
+// the tree), 75 stopped (build-slot stopped a step to free memory, or it failed after a hold, and no other step is red:
+// run gate again),
+// 143 SIGTERM, SIGINT or SIGHUP.
 'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
@@ -36,7 +38,7 @@ const RUST_TOOLCHAIN = ['rustc -vV', 'cargo nextest --version'];
 const NODE_TOOLCHAIN = ['node --version', 'pnpm --version'];
 const CARGO_WIDE_FILES = ['Cargo.toml', 'Cargo.lock', '.cargo/**', 'rust-toolchain*', 'clippy.toml', 'rustfmt.toml'];
 const METADATA_MAX_BYTES = 512 * 1024 * 1024;
-const EXIT = { green: 0, red: 1, usage: 2, config: 3, unstable: 4, aborted: 143 };
+const EXIT = { green: 0, red: 1, usage: 2, config: 3, unstable: 4, stopped: 75, aborted: 143 };
 const OPTIONS = {
   base: { type: 'string' },
   status: { type: 'string' },
@@ -345,6 +347,7 @@ function stopStep(running) {
 function stepStatus(code, running) {
   if (running.aborted) return 'aborted';
   if (running.timedOut) return 'timeout';
+  if (code === EXIT.stopped) return 'stopped';
 
   return code === 0 ? 'green' : 'red';
 }
@@ -521,10 +524,13 @@ function statusLine(report, secs, statusPath) {
 
 function runStatus(results, context) {
   if (context.aborted) return 'aborted';
+  const failed = results.filter((result) => result.status !== 'green');
+  const isStopped = failed.length > 0 && failed.every((result) => result.status === 'stopped');
+  // Before the tree: a step stopped half way may not have cleaned up after itself.
+  if (isStopped) return 'stopped';
   if (context.treeAfter !== context.tree) return 'unstable';
-  const allGreen = results.every((result) => result.status === 'green');
 
-  return allGreen ? 'green' : 'red';
+  return failed.length === 0 ? 'green' : 'red';
 }
 
 function finish(results, context) {

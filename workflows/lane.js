@@ -153,7 +153,7 @@ function implText(task) {
 
 function gateText(task, head) {
   const launch = `Launch \`${gate.cmd}\` alone (no cpu-lock) with run_in_background as \`(${gate.cmd}) > <log> 2>&1; echo "EXIT=$?" >> <log>\`, <log> a new file in your scratch folder, and wait with await-exit per the rules.`;
-  const ask = 'Fix nothing. Return exit (the EXIT= value), log (the log= path of the last GATE line, else <log>) and tree (`git rev-parse HEAD^{tree}`).';
+  const ask = 'EXIT=75 means that the gate was stopped to free memory, not that a test failed: launch it again with a new log, at most twice. Fix nothing. Return exit (the last EXIT= value), log (the log= path of the last GATE line, else <log>) and tree (`git rev-parse HEAD^{tree}`).';
 
   return `${cdLines(head.workdir)}\nGate for task ${task.id} at commit ${head.commit} (tree ${head.tree}).\n${launch}\n${ask}`;
 }
@@ -241,6 +241,8 @@ async function runTask(task, at) {
       const gateOpts = { label: `gate:${tag}`, phase: 'gate', schema: GATE_SCHEMA, model: models.gate, effort: 'low' };
       gated = await agent(prompt(gate.expectedMin, scratchName(id, 'gate', round), gateText(task, head)), gateOpts);
       if (gated === null) return stop('gate');
+      // No fix round: there is no fault in the code to fix.
+      if (gated.exit === 75) return failure('gate', 'gate stopped to free memory (exit 75), not a test failure', gated.log);
       if (gated.exit !== 0) trouble = { stage: 'gate', reason: `gate exit ${gated.exit}`, text: gateTrouble(gated) };
     }
     if (!trouble) {

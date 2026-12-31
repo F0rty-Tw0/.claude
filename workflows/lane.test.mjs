@@ -138,6 +138,15 @@ describe('FEATURE: lane.js', () => {
     assert.ok(twice.logs.some((l) => /failed A at gate/.test(l)), twice.logs.join('\n'));
   });
 
+  it('6b. WHEN the gate was stopped to free memory THEN its agent runs it again, and a last 75 fails at stage gate with no fix agent', async () => {
+    const { result, calls } = await runLane(base(), { 'gate:A': { exit: 75, log: '/logs/A.log', tree: 't-A' } });
+
+    assert.ok(call(calls, 'gate:A').prompt.includes('EXIT=75 means that the gate was stopped to free memory'), call(calls, 'gate:A').prompt);
+    assert.deepEqual(labels(calls), ['impl:A', 'gate:A']);
+    assert.deepEqual(result.failed.map((f) => [f.id, f.stage, f.log]), [['A', 'gate', '/logs/A.log']]);
+    assert.match(result.failed[0].reason, /not a test failure/);
+  });
+
   it('7. WHEN review says CHANGES THEN fix then APPROVE is done; BLOCK THEN failed with no fix agent', async () => {
     const changes = await runLane(base(), { 'review:A': { verdict: 'CHANGES', findings: ['rename x'] } });
     const block = await runLane(base(), { 'review:A': { verdict: 'BLOCK', findings: ['wrong design'] } });

@@ -17,6 +17,7 @@ const env = {
   CPU_LOCK_FILE: join(root, 'cpu.lock'),
   BUILD_GAP_S: '0',
   BUILD_SLOT_MEMINFO: join(root, 'no-meminfo'),
+  BUILD_SLOT_CPUSTAT: join(root, 'no-stat'),
   BUILD_CAPS: 'off',
   GIT_CONFIG_GLOBAL: join(root, 'gitconfig'),
   GIT_CONFIG_NOSYSTEM: '1',
@@ -375,5 +376,24 @@ describe('merge-batch', () => {
     assert.equal(readFileSync(mine, 'utf8'), 'mine\n');
     assert.equal(st(s16).gateJson, join(`${s16}.gates`, 'batch.json'));
     assert.ok(existsSync(join(`${s16}.gates`, 'probe-base.json')));
+  });
+
+  it('17 WHEN the gate was stopped to free memory THEN exit 3 says to run it again, no branch is rejected, and a second run merges', () => {
+    const dir = repo();
+    const s17 = statusFile(17);
+    const marker = join(root, 'stopped-once');
+    const step = { name: 'big', run: `test -e '${marker}' || { touch '${marker}'; exit 75; }`, heavy: false };
+    const config = { version: 1, base: 'main', full: { steps: [step] }, merge: { target: 'main', mode: 'local', batch: 4 } };
+    commitFiles(dir, { '.claude/gate.json': JSON.stringify(config) }, 'a step that is stopped once');
+    const good = branch(dir, 'good', 'main', { 'g.txt': 'g' });
+    const before = rev(dir, 'main');
+    let r = mb(dir, '--status', s17, `good@${good}`);
+    assert.equal(r.status, 3, r.stdout);
+    assert.match(r.stderr, /merge-batch: gate was stopped to free memory \(exit 75\), not a test failure; run merge-batch again; see \S+\.log/);
+    assert.deepEqual(items(s17), [['good', 'unmerged']]);
+    assert.equal(rev(dir, 'main'), before);
+    r = mb(dir, '--status', s17, `good@${good}`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(items(s17), [['good', 'merged']]);
   });
 });

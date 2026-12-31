@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
@@ -11,11 +11,11 @@ const dir = mkdtempSync(join(tmpdir(), 'cpu-lock-'));
 const SLICE = `cpulocktest${process.pid}.slice`;
 // CPU_LOCK_HELD dropped: a suite run under `cpu-lock gate` would otherwise mark every call as nested.
 // Slot env dropped too: a suite run under cpu-lock gate inherits BUILD_SLOT_HELD and would bypass the slots.
-const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, DBUS_SESSION_BUS_ADDRESS, ...outer } = process.env;
+const { CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOT_OFF, BUILD_SLOT_CAPPED, BUILD_CAPS, BUILD_CAP_MB, RUN_SIZE, DBUS_SESSION_BUS_ADDRESS, ...outer } = process.env;
 // DBUS_SESSION_BUS_ADDRESS dropped too: it is off inside a capped run, and a test here checks that cpu-lock turns it off.
 // Own slot dir: without it the 1-3 s timeouts would queue behind the real ~/.cache/build-slot.
-// A missing meminfo file skips the RAM check: on a machine short of memory every case would queue and time out.
-const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_SLOT_MEMINFO: join(dir, 'no-meminfo'), BUILD_CAPS: 'off', CPU_LOCK_SLICE: SLICE };
+// Missing meminfo and CPU files skip those checks: on a busy machine every case would queue and time out.
+const env = { ...outer, CPU_LOCK_FILE: join(dir, 'l.lock'), BUILD_SLOT_DIR: join(dir, 'slots'), BUILD_GAP_S: '0', BUILD_SLOT_MEMINFO: join(dir, 'no-meminfo'), BUILD_SLOT_CPUSTAT: join(dir, 'no-stat'), BUILD_CAPS: 'off', CPU_LOCK_SLICE: SLICE };
 const noUserManager = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status !== 0 && 'no systemd user manager';
 const call = (secs, ...args) => spawnSync('timeout', [String(secs), LOCK_SCRIPT, ...args], { env, encoding: 'utf8' });
 // 1 s for calls that must block; 3 s for calls that must finish, so a slow start under load is no flake.
@@ -130,7 +130,9 @@ describe('cpu-lock', () => {
   }); // red without the BUILD_SLOT_OFF clause: cpu-lock and build-slot exec each other until the timeout (124)
 
   it('WHEN a gate is queued for a slot while a bench waits THEN CMD starts only after the bench ran', async () => {
-    const slotEnv = { ...env, BUILD_SLOTS: '1' };
+    const roomForOne = join(dir, 'room-for-one');
+    writeFileSync(roomForOne, 'MemAvailable: 7340032 kB\n');
+    const slotEnv = { ...env, BUILD_SLOT_MEMINFO: roomForOne };
     const first = spawn(LOCK_SCRIPT, ['gate', 'sleep', '3'], { env: slotEnv });
     const firstExit = exitOf(first);
     await untilHeld();

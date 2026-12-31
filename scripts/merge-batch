@@ -11,7 +11,7 @@
 // The last stdout line is `MERGE-BATCH <status> merged=<n>/<m> rejected=<branch:reason,…|-> head=<12> verified=… json=…`.
 // One run per repo at a time (flock on <git common dir>/merge-batch.lock); a second run exits 3.
 // Gate status files go to <status path>.gates/, so nothing beside the status file is overwritten.
-// Exit 0 merged, 1 partial or nothing, 2 usage, 3 precondition, gate error or another run, 5 base-red,
+// Exit 0 merged, 1 partial or nothing, 2 usage, 3 precondition, gate error, gate stopped or another run, 5 base-red,
 // 6 publish-blocked or publish-partial, 7 red. MERGE_BATCH_PRE_PUBLISH (tests only) is run with bash in the main
 // root before publishing.
 'use strict';
@@ -36,6 +36,7 @@ const EXIT = {
   merged: 0, partial: 1, nothing: 1, error: 3, 'base-red': 5, 'publish-blocked': 6, 'publish-partial': 6, red: 7,
 };
 const MAX_CULPRITS = 2;
+const GATE_STOPPED = 75;
 const OPTIONS = {
   target: { type: 'string' },
   mode: { type: 'string' },
@@ -285,6 +286,9 @@ const isBatched = (item) => item.status === 'batched';
 // Gates the worktree HEAD; red is a result, any other non-zero exit stops the run with exit 3.
 function gateHead(wt, name) {
   const gate = runGate(wt, `${report.statusPath}.gates`, name);
+  if (gate.code === GATE_STOPPED) {
+    fail(`gate was stopped to free memory (exit ${gate.code}), not a test failure; run merge-batch again; see ${gate.log}`);
+  }
   const isError = gate.code !== 0 && gate.code !== 1;
   if (isError) fail(`gate exited ${gate.code}; see ${gate.log}`);
 

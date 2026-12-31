@@ -12,7 +12,7 @@ const GATE = join(import.meta.dirname, 'gate');
 const root = mkdtempSync(join(tmpdir(), 'gate-'));
 // Slot and lock state dropped: cpu-guard runs this suite under `cpu-lock gate`, so it arrives nested.
 const { CPU_LOCK_HELD, BUILD_SLOT_HELD, ...outer } = process.env;
-// No meminfo file, as in cpu-lock.test.mjs: a heavy step must not queue on a busy machine's free RAM.
+// No meminfo and no CPU file, as in cpu-lock.test.mjs: a heavy step must not queue on a busy machine.
 const env = {
   ...outer,
   GATE_CACHE_DIR: join(root, 'cache'),
@@ -21,6 +21,7 @@ const env = {
   CPU_LOCK_FILE: join(root, 'cpu.lock'),
   BUILD_GAP_S: '0',
   BUILD_SLOT_MEMINFO: join(root, 'no-meminfo'),
+  BUILD_SLOT_CPUSTAT: join(root, 'no-stat'),
   BUILD_CAPS: 'off',
 };
 const GIT_ID = ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false'];
@@ -402,5 +403,30 @@ describe('gate', () => {
     assert.equal(r.status, 0);
     assert.match(last(r), /^GATE task green .* steps=1 failed=- /);
     assert.ok(!existsSync(c16));
+  });
+
+  it('17 WHEN a step was stopped with 75 THEN stopped, exit 75, not cached, the next run executes again; a red step wins', () => {
+    const caseEnv = freshEnv('case17');
+    const c17 = join(root, 'c17');
+    // Heavy, so the code also passes cpu-lock and build-slot. The file it leaves is no `unstable`: it could not clean up.
+    const stopped = { name: 'big', run: `echo x >> '${c17}'; echo x > left; exit 75` };
+    const dir = repo({ version: 1, base: 'base', task: { steps: [stopped, ok] } });
+    for (const runs of [1, 2]) {
+      const r = gateIn(caseEnv, dir, 'task');
+      assert.equal(r.status, 75);
+      assert.match(last(r), /^GATE task stopped .* failed=big cached=no /);
+      assert.deepEqual(statusJson(dir, 'task').steps.map((step) => step.status), ['stopped', 'green']);
+      assert.equal(lines(c17), runs);
+    }
+    assert.equal(storedJson(caseEnv.GATE_CACHE_DIR).length, 0);
+
+    const light = { name: 'big', run: 'exit 75', heavy: false };
+    const bad = { name: 'bad', run: 'exit 1', heavy: false };
+    const slow = { name: 'slow', run: 'sleep 30', heavy: false, timeoutMin: 0.01 };
+    for (const other of [bad, slow]) {
+      const r = gateIn(caseEnv, repo({ version: 1, base: 'base', task: { steps: [light, other] } }), 'task');
+      assert.equal(r.status, 1);
+      assert.match(last(r), new RegExp(`^GATE task red .* failed=big,${other.name} `));
+    }
   });
 });
