@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync,
+  symlinkSync, writeFileSync, writeSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, describe, it } from 'node:test';
@@ -8,11 +11,12 @@ import { after, afterEach, describe, it } from 'node:test';
 const SCRIPT = join(import.meta.dirname, 'build-slot');
 const MEM_64G = 'MemAvailable:   67108864 kB\n';
 const MEM_1G = 'MemAvailable:    1048576 kB\n';
-const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+\/3 avail_gb=64 cwd=\S+ cmd=.{1,60}$/;
+const MEM_7G = 'MemAvailable:    7340032 kB\n'; // covers one run without a cap (6 GB), not a second one beside it
+const LOG_LINE = /^\S+ admit slot=\d+ wait_s=\d+ busy=\d+ avail_gb=64\.0 need_gb=6\.0 idle_cores=na cwd=\S+ cmd=.{1,60}$/;
 // Inherited slot/lock state would mark every call as nested (cpu-guard wraps `node --test` in cpu-lock gate).
 const {
-  CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_SLOTS, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
-  BUILD_CAPS, BUILD_CAP_MB, BUILD_BUDGET_GB, BUILD_RESERVE_GB, RUN_SIZE,
+  CPU_LOCK_HELD, BUILD_SLOT_HELD, BUILD_JOBS, BUILD_SLOT_OFF, BUILD_GAP_S, BUILD_MEM_FLOOR_GB,
+  BUILD_CAPS, BUILD_CAP_MB, BUILD_RESERVE_GB, BUILD_HOLD_GB, BUILD_STOP_GB, BUILD_HOLD_MAX_S, BUILD_SLOT_CPUSTAT, RUN_SIZE,
   DBUS_SESSION_BUS_ADDRESS, ...outer // off inside a capped run; without it busctl takes the bus of the user
 } = process.env;
 const root = mkdtempSync(join(tmpdir(), 'build-slot-'));
@@ -25,25 +29,40 @@ const call = (env, secs, ...cmd) => spawnSync('timeout', [String(secs), SCRIPT, 
 const which = (tool) => spawnSync('which', [tool], { encoding: 'utf8' }).stdout.trim();
 const logLines = (dir) => readFileSync(join(dir, 'admit.log'), 'utf8').trim().split('\n');
 
-// Own temp BUILD_SLOT_DIR and a 64 G meminfo, so real RAM never flakes a case. Caps off: slot count and floor apply.
+// Own temp BUILD_SLOT_DIR, a 64 G meminfo and no CPU file, so the real machine never flakes a case. Caps off: the floor applies.
 function fresh(extra = {}) {
   made += 1;
   const dir = join(root, String(made));
   mkdirSync(dir);
   const meminfo = join(dir, 'meminfo');
   writeFileSync(meminfo, MEM_64G);
-  const env = { ...outer, BUILD_SLOT_DIR: dir, BUILD_SLOT_MEMINFO: meminfo, BUILD_GAP_S: '0', BUILD_CAPS: 'off', ...extra };
+  const files = { BUILD_SLOT_DIR: dir, BUILD_SLOT_MEMINFO: meminfo, BUILD_SLOT_CPUSTAT: join(dir, 'no-stat') };
+  const env = { ...outer, ...files, BUILD_GAP_S: '0', BUILD_CAPS: 'off', ...extra };
 
   return { dir, meminfo, env };
 }
 
+// Room for one run at a time.
+function freshForOne() {
+  const run = fresh();
+  writeFileSync(run.meminfo, MEM_7G);
+
+  return run;
+}
+
+// Renamed into place: a watcher that reads a half-written file would see no value.
+function replaceFile(file, text) {
+  writeFileSync(`${file}.new`, text);
+  renameSync(`${file}.new`, file);
+}
+
 // detached: build-slot leads its own process group, as under gate (cpu-lock execs build-slot in a detached step).
-function start(env, cmd, cwd, detached = false) {
-  const child = spawn(SCRIPT, cmd, { env, cwd, detached });
+function start(env, cmd, cwd, detached = false, stderr = 'pipe') {
+  const child = spawn(SCRIPT, cmd, { env, cwd, detached, stdio: ['pipe', 'pipe', stderr] });
   child.out = '';
   child.err = '';
   child.stdout.on('data', (chunk) => { child.out += chunk; });
-  child.stderr.on('data', (chunk) => { child.err += chunk; });
+  child.stderr?.on('data', (chunk) => { child.err += chunk; });
   child.exited = new Promise((resolve) => {
     child.on('exit', (code) => resolve(code));
     child.on('error', () => resolve(-1));
@@ -51,6 +70,22 @@ function start(env, cmd, cwd, detached = false) {
   live.push(child);
 
   return child;
+}
+
+// The write end of a pipe that is full and that nobody reads.
+function fullPipe(dir) {
+  const path = join(dir, 'full');
+  spawnSync('mkfifo', [path]);
+  const filler = openSync(path, constants.O_RDWR | constants.O_NONBLOCK);
+  try {
+    while (true) writeSync(filler, Buffer.alloc(4096));
+  } catch (error) {
+    assert.equal(error.code, 'EAGAIN');
+  }
+  const end = openSync(path, constants.O_RDWR);
+  closeSync(filler);
+
+  return end;
 }
 
 async function until(check, ms) {
@@ -91,14 +126,28 @@ async function hold(env, secs) {
   return child;
 }
 
-// Three runs hold a slot, a fourth waits.
-async function assertThreeAtOnce(env, message) {
-  await hold(env, 5);
-  await hold(env, 5);
-  await hold(env, 5);
-  const fourth = call(env, 1, 'true');
-  assert.equal(fourth.status, 124, message);
-  assert.match(fourth.stderr, /build-slot: queued \(busy 3\/3\)/, message);
+// More at once than the three that a fixed count once allowed.
+async function assertFiveAtOnce(env) {
+  for (let run = 0; run < 5; run++) await hold(env, 8);
+}
+
+// A /proc/stat that moves on by itself; `idle` is how many of the cores do nothing.
+function fakeCpu(file, cores) {
+  const cpu = { idle: 0 };
+  let idleTicks = 0;
+  let busyTicks = 0;
+  const write = () => {
+    idleTicks += cpu.idle * 10;
+    busyTicks += (cores - cpu.idle) * 10;
+    const perCore = Array.from({ length: cores }, (_, core) => `cpu${core} 0 0 0 0 0 0 0 0 0 0\n`).join('');
+    // Under nice, as every run here; the guest time of a VM is already in the user time.
+    replaceFile(file, `cpu  0 ${busyTicks} 0 ${idleTicks} 0 0 0 0 999999 0\n${perCore}intr 5\n`);
+  };
+  write();
+  const timer = setInterval(write, 100);
+  cpu.stop = () => clearInterval(timer);
+
+  return cpu;
 }
 
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -109,17 +158,27 @@ describe('build-slot', () => {
     live.length = 0;
   });
 
-  it('1. WHEN BUILD_SLOTS=1 and a build runs THEN a second call blocks and says queued', async () => {
-    const { env } = fresh({ BUILD_SLOTS: '1' });
+  it('1. WHEN a build runs and there is room for one THEN a second call blocks and says queued', async () => {
+    const { env } = freshForOne();
     await hold(env, 3);
     const second = call(env, 1, 'true');
     assert.equal(second.status, 124);
-    // Names the real reason: free disk (64G) is above the floor, so it must not blame disk.
-    assert.match(second.stderr, /build-slot: queued \(busy 1\/1\)/);
+    assert.match(second.stderr, /build-slot: queued \(avail 7G < 12G\)/);
+  });
+
+  it('1a. WHEN nobody reads the stderr of a queued call THEN it still starts once there is room', async () => {
+    const { dir, env, meminfo } = fresh();
+    writeFileSync(meminfo, MEM_1G);
+    const stderr = fullPipe(dir);
+    const waiter = start(env, ['true'], undefined, false, stderr);
+    await sleep(500);
+    writeFileSync(meminfo, MEM_64G);
+    assert.equal(await exitOf(waiter, 4000), 0);
+    closeSync(stderr);
   });
 
   it('2. WHEN a slot is busy and BUILD_GAP_S=2 THEN the next admit waits ≥ 2 s; on an idle machine it is at once', async () => {
-    const { dir, env } = fresh({ BUILD_SLOTS: '2', BUILD_GAP_S: '2' });
+    const { dir, env } = fresh({ BUILD_GAP_S: '2' });
     const first = start(env, ['sh', '-c', 'date +%s%3N; sleep 4']);
     assert.ok(await until(() => first.out.trim() !== '', 3000), 'the first build never started');
     // From the first admit, not the first CMD's start: a slow fork under load would eat the margin.
@@ -180,7 +239,7 @@ describe('build-slot', () => {
   });
 
   it('5. WHEN CMD leaves a background child THEN the slot frees at once', () => {
-    const { env } = fresh({ BUILD_SLOTS: '1' });
+    const { env } = freshForOne();
     // stdio ignored: an inherited pipe would make spawnSync wait for the background child too.
     spawnSync(SCRIPT, ['sh', '-c', 'sleep 5 & exit 0'], { env, stdio: 'ignore' });
     assert.equal(call(env, 2, 'true').status, 0);
@@ -198,14 +257,14 @@ describe('build-slot', () => {
   });
 
   it('7. WHEN BUILD_SLOT_HELD=1 (nested) THEN CMD runs without a slot even when all are busy', async () => {
-    const { dir, env } = fresh({ BUILD_SLOTS: '1' });
+    const { dir, env } = freshForOne();
     await hold(env, 3);
     assert.equal(call({ ...env, BUILD_SLOT_HELD: '1' }, 1, 'true').status, 0);
     assert.equal(logLines(dir).length, 1);
   });
 
   it('8. WHEN SIGTERM arrives THEN a running CMD is stopped and the slot frees; a queued call exits 143 and CMD never ran', async () => {
-    const running = fresh({ BUILD_SLOTS: '1' });
+    const running = freshForOne();
     const pidFile = join(running.dir, 'pid');
     // The pid is a grandchild, so only a kill of CMD's whole process group stops it.
     const build = start(running.env, ['sh', '-c', 'sleep 30 & echo $! > pid; wait'], running.dir);
@@ -217,7 +276,7 @@ describe('build-slot', () => {
     assert.ok(await until(() => !alive(pid), 1000), `CMD's child ${pid} outlived the TERM`);
     assert.equal(call(running.env, 2, 'true').status, 0);
 
-    const queued = fresh({ BUILD_SLOTS: '1' });
+    const queued = freshForOne();
     await hold(queued.env, 3);
     const waiter = start(queued.env, ['sh', '-c', 'touch ran'], queued.dir);
     assert.ok(await until(() => waiter.err.includes('queued'), 3000), 'the waiter never queued');
@@ -230,13 +289,14 @@ describe('build-slot', () => {
     assert.ok(await until(() => polling.err.includes('queued'), 3000), 'the poller never queued');
     const behind = start(queued.env, ['sh', '-c', 'touch ran'], queued.dir);
     assert.ok(await until(() => childRuns(behind.pid, 'flock \\d+'), 3000), 'the call behind never waited on admit.lock');
+    assert.match(behind.err, /^build-slot: queued \(behind another call\)$/m);
     behind.kill('SIGTERM');
     assert.equal(await exitOf(behind, 500), 143);
     assert.equal(existsSync(join(queued.dir, 'ran')), false);
   });
 
   it('8a. WHEN build-slot leads its group (gate step) and the group gets SIGKILL THEN a TERM-ignoring CMD dies too', async () => {
-    const { dir, env } = fresh({ BUILD_SLOTS: '1' });
+    const { dir, env } = freshForOne();
     const pidFile = join(dir, 'pid');
     const build = start(env, ['bash', '-c', 'trap "" TERM; sleep 30 & echo $! > pid; wait'], dir, true);
     assert.ok(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 3000), 'CMD never wrote its pid');
@@ -246,7 +306,7 @@ describe('build-slot', () => {
   });
 
   it('8b. WHEN SIGTERM arrives and CMD ignores it THEN build-slot KILLs its group after the grace and exits 137', async () => {
-    const { dir, env } = fresh({ BUILD_SLOTS: '1' });
+    const { dir, env } = freshForOne();
     const pidFile = join(dir, 'pid');
     const build = start(env, ['bash', '-c', 'trap "" TERM; sleep 30 & echo $! > pid; wait'], dir);
     assert.ok(await until(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 3000), 'CMD never wrote its pid');
@@ -257,28 +317,39 @@ describe('build-slot', () => {
     assert.equal(call(env, 2, 'true').status, 0);
   });
 
-  it('9. WHEN the live slots file says 1 THEN the count is 1 with BUILD_SLOTS unset; 0, blank or text fall back to 3; env beats file', async () => {
-    const one = fresh();
-    writeFileSync(join(one.dir, 'slots'), '1\n');
-    await hold(one.env, 3);
-    const blocked = call(one.env, 1, 'true');
-    assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /busy 1\/1/);
-
-    for (const value of ['0\n', '\n', 'abc\n']) {
-      const bad = fresh();
-      writeFileSync(join(bad.dir, 'slots'), value);
-      await assertThreeAtOnce(bad.env, `slots file ${JSON.stringify(value)}`);
-    }
-
-    const envWins = fresh({ BUILD_SLOTS: '2' });
-    writeFileSync(join(envWins.dir, 'slots'), '1\n');
-    await hold(envWins.env, 3);
-    assert.equal(call(envWins.env, 3, 'true').status, 0);
+  it('9. WHEN there is room THEN more than three runs go at once, whatever an old slots file says', async () => {
+    const { dir, env } = fresh();
+    writeFileSync(join(dir, 'slots'), '1\n');
+    await assertFiveAtOnce(env);
   });
 
-  it('9a. WHEN neither BUILD_SLOTS nor a slots file is there THEN three runs go at once and a fourth waits', async () => {
-    await assertThreeAtOnce(fresh().env);
+  it('9a. WHEN every core has a run THEN the next one waits', async () => {
+    const { dir, env } = fresh();
+    writeFileSync(join(dir, 'one-core'), 'cpu 1 0 1 1 0 0 0 0 0 0\ncpu0 1 0 1 1 0 0 0 0 0 0\nintr 5\n');
+    const oneCore = { ...env, BUILD_SLOT_CPUSTAT: join(dir, 'one-core') };
+    await hold(oneCore, 3);
+    assert.match(call(oneCore, 1, 'true').stderr, /build-slot: queued \(busy 1, one run per core\)/);
+  });
+
+  it('9b. WHEN under 4 cores are idle THEN a run waits beside another one and starts when they are; alone it starts at once', async () => {
+    const { dir, env } = fresh();
+    const cpu = fakeCpu(join(dir, 'stat'), 20);
+    const busyMachine = { ...env, BUILD_SLOT_CPUSTAT: join(dir, 'stat') };
+    try {
+      cpu.idle = 0;
+      const first = start(busyMachine, ['sleep', '20']);
+      assert.ok(await until(() => childRuns(first.pid, 'sleep 20'), 2000), 'CPU held back a run with nothing beside it');
+
+      cpu.idle = 2;
+      const second = start(busyMachine, ['true']);
+      assert.ok(await until(() => second.err.includes('(cpu '), 9000), second.err);
+      assert.match(second.err, /build-slot: queued \(cpu [12]\.\d of 20 cores idle, needs 4\)/);
+      cpu.idle = 10;
+      assert.equal(await exitOf(second, 9000), 0);
+      assert.match(logLines(dir)[1], / need_gb=6\.0 idle_cores=([4-9]|10)\.\d cwd=/);
+    } finally {
+      cpu.stop();
+    }
   });
 
   it('10. WHEN two calls are admitted THEN admit.log has one line each; over 5 MB it moves to admit.log.1', () => {
@@ -352,7 +423,14 @@ describe('build-slot caps', { skip: !manager }, () => {
     live.length = 0;
   });
   // Only slices whose name holds the pid of a build-slot started here.
-  after(() => stopUnits(...started.map((pid) => `build-run${pid}x*.slice`)));
+  after(() => {
+    for (const name of readdirSync(SLICES)) {
+      const isOwn = started.includes(Number(name.match(/^build-run(\d+)x/)?.[1]));
+      if (isOwn) writeFileSync(join(SLICES, name, 'cgroup.freeze'), '0');
+    }
+
+    stopUnits(...started.map((pid) => `build-run${pid}x*.slice`));
+  });
 
   it('11. WHEN CMD takes more than its cap THEN it dies, the line names the cap, and a neighbour lives on', async () => {
     const { env } = capped();
@@ -388,36 +466,20 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.doesNotMatch(r.stderr, /hard cap/);
   });
 
-  it('13a. WHEN the caps leave room for more THEN still only three runs go at once', async () => {
-    await assertThreeAtOnce(capped().env);
+  it('13a. WHEN the memory has room for more THEN more than three capped runs go at once', async () => {
+    await assertFiveAtOnce(capped().env);
   });
 
-  it('14. WHEN the budget is full THEN a third run waits and says "caps"; a SIGKILLed holder frees its share at once', async () => {
-    const { env } = capped({ BUILD_SLOTS: '3', BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '500' });
+  it('14. WHEN the memory is taken THEN a third run waits; a SIGKILLed holder frees its share at once', async () => {
+    const { env, meminfo } = capped({ BUILD_CAP_MB: '500' });
+    writeFileSync(meminfo, meminfoText(4200, 65536)); // reserve 3072 plus two caps, not three
     const first = await hold(env, 4);
     await hold(env, 4);
     const third = start(env, ['true']);
     assert.ok(await queued(third), 'the third run never queued');
-    assert.match(third.err, /build-slot: queued \(caps 1\+0\.5 > 1 GB\)/);
+    assert.match(third.err, /build-slot: queued \(avail 4G < 5G\)/);
     first.kill('SIGKILL');
     assert.equal(await exitOf(third, 2500), 0);
-  });
-
-  it('14a. WHEN the cap is above the budget THEN the run starts when nothing else runs, and waits beside another run', async () => {
-    const { env } = capped({ BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '1100' });
-    assert.equal(call(env, 5, 'true').status, 0);
-    await hold({ ...env, BUILD_CAP_MB: '100' }, 3);
-    const beside = call(env, 1, 'true');
-    assert.equal(beside.status, 124);
-    assert.match(beside.stderr, /build-slot: queued \(caps 0\.1\+1\.1 > 1 GB\)/);
-  });
-
-  it('14b. WHEN no budget is set THEN it is 18 GB: three normal runs fit and a fourth waits', async () => {
-    const { env } = capped({ BUILD_SLOTS: '4', BUILD_CAP_MB: '' });
-    await hold(env, 5);
-    await hold(env, 5);
-    await hold(env, 5);
-    assert.match(call(env, 1, 'true').stderr, /build-slot: queued \(caps 18\+6 > 18 GB\)/);
   });
 
   it('15. WHEN MemAvailable covers the cap but not the growth of a running run THEN the next one waits', async () => {
@@ -439,8 +501,8 @@ describe('build-slot caps', { skip: !manager }, () => {
 
   it('15a. WHEN the growth of a run is read THEN page cache is no use, shared memory is; unreadable counts as the full cap', () => {
     const slice = join(root, 'use.slice');
-    const growth = (name) => {
-      const script = `set -euo pipefail; . '${RUN_CAP}'; slices='${root}'; growth_mb 500 ${name}`;
+    const growth = (name, need = '') => {
+      const script = `set -euo pipefail; . '${RUN_CAP}'; slices='${root}'; growth_mb 500 ${name} ${need}`;
 
       return spawnSync('bash', ['-c', script], { encoding: 'utf8' }).stdout.trim();
     };
@@ -456,6 +518,13 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(use(600, 0, 0), '0');
     assert.equal(use(10, 20, 0), '500');
     assert.equal(growth('gone.slice'), '500');
+
+    // Up to the expected need, and to the cap once the run is above that.
+    assert.equal(growth('gone.slice', 200), '500');
+    use(150, 0, 0);
+    assert.equal(growth('use.slice', 200), '50');
+    use(201, 0, 0);
+    assert.equal(growth('use.slice', 200), '299');
   });
 
   it('15b. WHEN a run with a cap is busy THEN a run without one needs the floor plus only what that run can still grow', async () => {
@@ -466,7 +535,8 @@ describe('build-slot caps', { skip: !manager }, () => {
   });
 
   it('16. WHEN a big run waits at the front THEN a later normal run does not pass it', async () => {
-    const { dir, env } = capped({ BUILD_BUDGET_GB: '1', BUILD_CAP_MB: '500' });
+    const { dir, env, meminfo } = capped({ BUILD_CAP_MB: '500' });
+    writeFileSync(meminfo, meminfoText(4000, 65536)); // beside the holder it covers the normal run, not the big one
     const holder = await hold(env, 20);
     const big = start({ ...env, BUILD_CAP_MB: '600' }, ['sh', '-c', 'echo big >> order'], dir);
     assert.ok(await queued(big), 'the big run never queued');
@@ -486,6 +556,12 @@ describe('build-slot caps', { skip: !manager }, () => {
     const second = call(env, 1, 'true');
     assert.equal(second.status, 124);
     assert.match(second.stderr, /queued \(avail 2G < 4G\)/);
+
+    const unread = capped();
+    writeFileSync(unread.meminfo, meminfoText(2900, 3000));
+    const stderr = fullPipe(unread.dir);
+    assert.equal(await exitOf(start(unread.env, ['true'], undefined, false, stderr), 5000), 0, 'it hangs when nobody reads its stderr');
+    closeSync(stderr);
   });
 
   it('18. WHEN CMD ends THEN its slice is gone; with a child left it stays until the child ends and another run is admitted', async () => {
@@ -524,25 +600,27 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(sliceExists(sliceIn(run.out)), false);
   });
 
-  it('19. WHEN there is no user systemd THEN slot count and floor apply and CMD runs', async () => {
-    const { env, meminfo } = capped({ BUILD_SLOTS: '1', XDG_RUNTIME_DIR: join(root, 'none'), DBUS_SESSION_BUS_ADDRESS: '' });
+  it('19. WHEN there is no user systemd THEN the floor applies and CMD runs', async () => {
+    const { env, meminfo } = capped({ XDG_RUNTIME_DIR: join(root, 'none'), DBUS_SESSION_BUS_ADDRESS: '' });
     const seen = call(env, 3, 'cat', '/proc/self/cgroup');
     assert.deepEqual([seen.status, seen.stderr, sliceIn(seen.stdout)], [0, '', outerSlice]);
     await hold(env, 2);
-    assert.match(call(env, 1, 'true').stderr, /queued \(busy 1\/1\)/);
     writeFileSync(meminfo, MEM_1G);
-    assert.match(call({ ...env, BUILD_SLOTS: '2' }, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
+    assert.match(call(env, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
   });
 
-  it('19a. WHEN the slice cannot be made THEN build-slot says so, and slot count and floor apply to that run', () => {
+  it('19a. WHEN the slice cannot be made THEN build-slot says so, and the floor applies to that run', async () => {
     const { dir, env, meminfo } = capped({ BUILD_RESERVE_GB: '0' });
     const bin = join(dir, 'bin');
     mkdirSync(bin);
-    symlinkSync(program('no-busctl', 'exit 1'), join(bin, 'busctl'));
+    symlinkSync(program('no-busctl', 'echo no bus >&2; exit 1'), join(bin, 'busctl'));
     const broken = { ...env, PATH: `${bin}:${env.PATH}` };
     const seen = call(broken, 3, 'cat', '/proc/self/cgroup');
     assert.deepEqual([seen.status, sliceIn(seen.stdout)], [0, outerSlice]);
-    assert.match(seen.stderr, /build-slot: could not make a memory cap, running without one/);
+    assert.match(seen.stderr, /^build-slot: could not make a memory cap, running without one \(no bus\)$/m);
+    const stderr = fullPipe(dir);
+    assert.equal(await exitOf(start(broken, ['true'], undefined, false, stderr), 5000), 0, 'it hangs when nobody reads its stderr');
+    closeSync(stderr);
 
     const bench = call(broken, 3, '--bench', 'sh', '-c', 'exit 7');
     assert.equal(bench.status, 7);
@@ -563,14 +641,15 @@ describe('build-slot caps', { skip: !manager }, () => {
   });
 
   it('21. WHEN a slot is held without a valid reservation THEN it counts with the normal cap', async () => {
-    const { dir, env } = capped({ BUILD_BUDGET_GB: '6' });
+    const { dir, env, meminfo } = capped();
     // A finished run leaves its reservation in the file; a run without caps must not inherit it.
     assert.equal(call(env, 3, 'true').status, 0);
     assert.match(readFileSync(join(dir, 'slot.1.lock'), 'utf8'), /^100 build-run\d+x\d+\.slice\n$/);
     await hold({ ...env, BUILD_CAPS: 'off' }, 3);
+    writeFileSync(meminfo, meminfoText(9000, 65536)); // cap 100, reserve 3072, and 6144 for the other run
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /queued \(caps 6\+0\.1 > 6 GB\)/);
+    assert.match(blocked.stderr, /queued \(avail 8G < 10G\)/);
   });
 
   it('22. WHEN a capped CMD exits 7, is missing, or reads stdin THEN it behaves as without a cap', () => {
@@ -651,5 +730,375 @@ describe('build-slot caps', { skip: !manager }, () => {
     delete env.BUILD_CAP_MB;
     assert.equal(call(env, 3, cargo, 'test', '--workspace').stdout.trim(), String(BIG));
     assert.equal(call(env, 3, cargo, 'test', '-p', 'a').stdout.trim(), String(NORMAL));
+  });
+
+  // Named cargo, so that calls differ only in their words: takes 40 MB, or $EAT_MB, for 1.5 s.
+  mkdirSync(join(root, 'eater'));
+  const eater = program('eater/cargo', `python3 -c "import time; b=bytearray(\${EAT_MB:-40}*1024*1024); time.sleep(1.5)"; exit \${EXIT:-0}`);
+  const history = (dir) => (existsSync(join(dir, 'history')) ? readFileSync(join(dir, 'history'), 'utf8').trim().split('\n') : []);
+  const usedMb = (line) => Number(line.split(' ')[0]);
+  const inScript = (dir, cap, script) => {
+    const text = `set -euo pipefail; . '${RUN_CAP}'; dir='${dir}'; cap=${cap}; ${script}`;
+
+    return spawnSync('bash', ['-c', text, 'bash'], { encoding: 'utf8', cwd: root }).stdout.trim();
+  };
+  const quoted = (words) => words.map((word) => `'${word.replaceAll("'", String.raw`'\''`)}'`).join(' ');
+  const keyOf = (cap, ...words) => inScript(root, cap, `read_key "$(run_size ${quoted(words)})"; echo "$key"`);
+
+  it('26. WHEN a run was measured THEN the next one with the same words needs that plus 20%; other packages need the cap', () => {
+    const { dir, env, meminfo } = capped({ BUILD_CAP_MB: '2000' });
+    assert.equal(call(env, 10, eater, 'test', '-p', 'a', 'first_filter').status, 0);
+    const [line] = history(dir);
+    assert.ok(usedMb(line) >= 40 && usedMb(line) < 80, line);
+
+    // Reserve 3072: the measured need fits, the cap of 2000 does not.
+    writeFileSync(meminfo, meminfoText(4000, 65536));
+    assert.equal(call(env, 10, eater, 'test', '-p', 'a', 'other_filter').status, 0);
+    assert.match(logLines(dir)[1], / need_gb=0\.0 /);
+    const other = call(env, 1, eater, 'test', '-p', 'b');
+    assert.equal(other.status, 124);
+    assert.match(other.stderr, /queued \(avail 3G < 5G\)/);
+  });
+
+  it('26a. WHEN the history holds more than five runs THEN the highest of the last five counts, never above the cap', () => {
+    const { dir } = fresh();
+    const need = (cap) => inScript(dir, cap, 'key=app:1; expected_need');
+    assert.equal(need(1000), '1000');
+    writeFileSync(join(dir, 'history'), '900 app:1\n100 app:1\n300 app:1\n800 app:2\n100 app:1\n100 app:1\n101 app:1\n');
+    assert.equal(need(1000), '360');
+    assert.equal(need(200), '200');
+  });
+
+  it('26b. WHEN a run fails THEN it is recorded only above its estimate; one stopped by a signal never is', async () => {
+    const { dir, env } = capped({ BUILD_CAP_MB: '500' });
+    const words = [eater, 'test', '-p', 'a'];
+    const failing = { ...env, EXIT: '1' };
+    assert.equal(call(failing, 10, ...words).status, 1);
+    assert.deepEqual(history(dir), []);
+
+    const key = inScript(root, 500, `cd '${process.cwd()}'; read_key "$(run_size ${quoted(words)})"; echo "$key"`);
+    writeFileSync(join(dir, 'history'), `10 ${key}\n`);
+    assert.equal(call(failing, 10, ...words).status, 1);
+    assert.equal(history(dir).length, 2, 'a failed run above its estimate was not recorded');
+    assert.equal(call(failing, 10, ...words).status, 1);
+    assert.equal(history(dir).length, 2, 'a failed run under its estimate was recorded');
+
+    const stopped = start({ ...env, EAT_MB: '200' }, words);
+    await sleep(1300);
+    stopped.kill('SIGTERM');
+    assert.equal(await exitOf(stopped, 3000), 143);
+    assert.equal(history(dir).length, 2, 'a stopped run was recorded');
+  });
+
+  it('26c. WHEN a run hits its cap THEN the cap is recorded; the words of CMD never are', () => {
+    const { dir, env } = capped();
+    assert.equal(call(env, 10, 'python3', '-c', EAT_300M, 'hunter2').status, 137);
+    assert.deepEqual(history(dir).map(usedMb), [100]);
+    assert.doesNotMatch(history(dir)[0], /hunter2|bytearray|python/);
+  });
+
+  it('26d. WHEN many runs are recorded at once THEN no line is lost, and the file stays short', () => {
+    const { dir } = fresh();
+    writeFileSync(join(dir, 'history'), '5 old:1\n'.repeat(1100));
+    inScript(dir, 100, 'rc=0; hit_cap=; expect=100; peak=7; for i in {1..30}; do key="new:$i" record_use & done; wait');
+    const lines = history(dir);
+    assert.equal(lines.filter((line) => /^7 new:\d+$/.test(line)).length, 30);
+    assert.ok(lines.length <= 1000, `${lines.length} lines`);
+  });
+
+  it('26e. WHEN a running run is within its estimate THEN it grows to that; above it, to its cap', async () => {
+    const words = ['python3', '-uc', 'import time; b=bytearray(60*1024*1024); print("full"); time.sleep(5)'];
+    const beside = async (estimate) => {
+      const { dir, env, meminfo } = capped({ BUILD_CAP_MB: '500' });
+      const key = inScript(root, 500, `cd '${process.cwd()}'; read_key "$(run_size ${quoted(words)})"; echo "$key"`);
+      writeFileSync(join(dir, 'history'), `${estimate} ${key}\n`);
+      const holder = start(env, words);
+      assert.ok(await until(() => holder.out.includes('full'), 4000), 'the holder never filled its memory');
+      writeFileSync(meminfo, meminfoText(3500, 65536)); // cap 100 and reserve 3072 leave 328 for the holder
+
+      return call({ ...env, BUILD_CAP_MB: '100' }, 1, 'true').status;
+    };
+    assert.equal(await beside(100), 0);
+    assert.equal(await beside(10), 124);
+  });
+
+  const SAME_KEY = [
+    [['cargo', 'test', '-p', 'a', 'one'], ['cargo', 'test', '-pa', '--', 'two', '--nocapture']],
+    [['cargo', 'test', '-p', 'a', '-p', 'b'], ['cargo', 'test', '--package=b', '--package', 'a']],
+    [['cargo', 'test', '-p', 'a'], ['/x/cpu-lock', 'gate', 'nice', '-n', '19', 'bash', '-c', 'A=1 rtk cargo test -p a foo 2>&1 | tail -30']],
+    [['cargo', 'nextest', 'run', '-p', 'a', '-E', 'test(x)'], ['flock', '-w', '9', '/tmp/l', 'cargo', '+nightly', 'nextest', 'run', '-p', 'a']],
+    [['pnpm', 'check'], ['/x/cpu-lock', 'gate', 'env', 'TOKEN=abc', 'pnpm', 'check']],
+  ];
+  const OTHER_KEY = [
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'build', '-p', 'a']],
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '-p', 'b']],
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--release']],
+    [['cargo', 'test'], ['cargo', 'test', '--workspace']],
+    [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cargo test -p a; cargo test -p b']],
+    [['cargo', 'test', '-p', 'a'], ['bash', '-c', 'cd other && cargo test -p a']],
+    [['cargo', 'test', '-p', 'a'], ['cargo', 'test', '-p', 'a', '--profile', 'slow']],
+    [['pnpm', 'lint'], ['pnpm', 'test']],
+    [['node', '--test', 'a.mjs'], ['node', '--test', 'b.mjs']],
+  ];
+
+  it('27. WHEN only wrappers, settings or a test filter differ THEN the key is the same; anything that can take more memory changes it', () => {
+    for (const [one, other] of SAME_KEY) assert.equal(keyOf(100, ...one), keyOf(100, ...other), other.join(' '));
+    for (const [one, other] of OTHER_KEY) assert.notEqual(keyOf(100, ...one), keyOf(100, ...other), other.join(' '));
+    assert.notEqual(keyOf(100, 'cargo', 'test'), keyOf(200, 'cargo', 'test'), 'a run that hit a small cap says nothing about a larger one');
+  });
+
+  it('27a. WHEN two worktrees run the same words THEN they share the key; another folder of the repo and another repo do not', () => {
+    const git = (...args) => spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', ...args], { cwd: root });
+    git('init', '-q', 'app');
+    git('-C', 'app', 'commit', '-q', '--allow-empty', '-m', 'x');
+    git('-C', 'app', 'worktree', 'add', '-q', '../app-wt');
+    git('init', '-q', 'app2');
+    mkdirSync(join(root, 'app', 'sub'));
+    const keyIn = (folder) => inScript(root, 100, `cd '${root}/${folder}'; read_key "$(run_size cargo test)"; echo "$key"`);
+    assert.match(keyIn('app'), /^app:\d+$/);
+    assert.equal(keyIn('app-wt'), keyIn('app'));
+    assert.notEqual(keyIn('app/sub'), keyIn('app'));
+    assert.notEqual(keyIn('app2'), keyIn('app'));
+  });
+
+  const frozen = (run) => readFileSync(join(SLICES, sliceIn(run.out), 'cgroup.events'), 'utf8').includes('frozen 1');
+  const onHold = (run) => until(() => run.err.includes('on hold') && frozen(run), 4000);
+  const setMemory = ({ meminfo }, mb) => replaceFile(meminfo, meminfoText(mb, 65536));
+  // Runs its script beside a CMD that waits, and says where it is.
+  async function startSleeper(env, script = 'exec sleep 60') {
+    const run = start(env, ['sh', '-c', `cat /proc/self/cgroup; ${script}`]);
+    assert.ok(await until(() => sliceIn(run.out), 4000), `CMD never ran: ${run.err}`);
+
+    return run;
+  }
+
+  it('28. WHEN memory gets tight THEN only the newest run goes on hold and says so; with room again it goes on', async () => {
+    const set = capped();
+    const oldest = await startSleeper(set.env);
+    const middle = await startSleeper(set.env);
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1843);
+    assert.ok(await onHold(newest), newest.err);
+    assert.match(newest.err, /^build-slot: on hold, only 1\.7 GB of memory free; goes on when there is room$/m);
+    await sleep(2500);
+    assert.deepEqual([frozen(oldest), frozen(middle)], [false, false]);
+
+    setMemory(set, 3100); // above the hold limit, under reserve plus growth
+    await sleep(1500);
+    assert.ok(frozen(newest), 'it went on without room for its growth');
+    setMemory(set, 4096);
+    assert.ok(await until(() => newest.err.includes('goes on after'), 3000), newest.err);
+    assert.match(newest.err, /^build-slot: goes on after \d+ s, 4\.0 GB of memory free$/m);
+    assert.equal(frozen(newest), false);
+    assert.equal(oldest.err + middle.err, '');
+  });
+
+  it('28a. WHEN memory stays tight THEN the next hold comes after 10 s, never for the oldest; without other runs the first held one goes on', async () => {
+    const set = capped();
+    const oldest = await startSleeper(set.env);
+    const middle = await startSleeper({ ...set.env, BUILD_CAP_MB: '3000' });
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    const heldAt = Date.now();
+    assert.ok(await until(() => middle.err.includes('on hold'), 14000), 'the second run never went on hold');
+    assert.ok(Date.now() - heldAt >= 8000, `the second hold came after ${Date.now() - heldAt} ms`);
+    await sleep(1500);
+    assert.equal(oldest.err, '');
+
+    setMemory(set, 4096); // room for the newest, which must not pass the one before it
+    await sleep(1500);
+    assert.deepEqual([frozen(middle), frozen(newest)], [true, true]);
+    setMemory(set, 1500);
+    oldest.kill();
+    await oldest.exited;
+    assert.ok(await until(() => middle.err.includes('goes on'), 3000), 'nothing went on');
+    await sleep(1500);
+    assert.equal(frozen(newest), true);
+  });
+
+  it('28b. WHEN memory is tight with one run only, or a newer run without a cap or a bench, THEN none of them goes on hold', async () => {
+    const set = capped();
+    const only = await startSleeper(set.env);
+    setMemory(set, 1500);
+    await sleep(2500);
+    setMemory(set, 65536);
+    const uncapped = start({ ...set.env, BUILD_CAPS: 'off' }, ['sleep', '60']);
+    const bench = start(set.env, ['--bench', 'sleep', '60']);
+    assert.ok(await until(() => childRuns(uncapped.pid, 'sleep 60') && childRuns(bench.pid, 'sleep 60'), 4000));
+    setMemory(set, 1500);
+    await sleep(2500);
+    assert.equal(only.err + uncapped.err + bench.err, '');
+  });
+
+  it('28c. WHEN memory runs out although the newest run is on hold THEN it stops with 75, all of it, and the older one goes on', async () => {
+    const set = capped();
+    const oldest = await startSleeper(set.env);
+    // The child leads a group of its own, as each test of nextest does: a TERM for the group of CMD misses it.
+    const newest = await startSleeper(set.env, 'setsid sleep 60 & wait');
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    setMemory(set, 900);
+    assert.equal(await exitOf(newest, 8000), 75);
+    assert.match(newest.err, /^build-slot: stopped to free memory \(0\.8 GB free, on hold for \d+ s\); not a test failure\. Run it again$/m);
+    assert.equal(sliceExists(sliceIn(newest.out)), false);
+    assert.ok(childRuns(oldest.pid, 'sleep 60'), 'the older run died');
+    assert.deepEqual(history(set.dir), []);
+  });
+
+  it('28d. WHEN a hold lasts too long THEN the run stops with 75: an older one may wait for a lock it holds', async () => {
+    const set = capped({ BUILD_HOLD_MAX_S: '2' });
+    await startSleeper(set.env);
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.equal(await exitOf(newest, 8000), 75);
+    assert.match(newest.err, /stopped to free memory \(1\.4 GB free, on hold for [23] s\)/);
+  });
+
+  it('28e. WHEN SIGTERM arrives on hold THEN CMD can still clean up and end by itself, and leaves no slice', async () => {
+    const set = capped();
+    await startSleeper(set.env);
+    // With a handler: a TERM that nobody handles kills a frozen process all the same.
+    const newest = await startSleeper(set.env, 'trap "echo cleaned; exit 9" TERM; sleep 60 & wait');
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    newest.kill('SIGTERM');
+    assert.equal(await exitOf(newest, 2000), 9);
+    assert.match(newest.out, /^cleaned$/m);
+    assert.equal(sliceExists(sliceIn(newest.out)), false);
+  });
+
+  it('28f. WHEN CMD dies on hold THEN a child it leaves is not left on hold', async () => {
+    const set = capped();
+    await startSleeper(set.env);
+    const newest = await startSleeper(set.env, 'sleep 61 > /dev/null 2>&1 & echo "pid $$"; wait');
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    process.kill(Number(newest.out.match(/^pid (\d+)$/m)[1]), 'SIGKILL');
+    assert.equal(await exitOf(newest, 3000), 137);
+    assert.ok(sliceExists(sliceIn(newest.out)), 'the slice went although a child is left');
+    // At once, not only when another run sweeps up a second later.
+    assert.equal(frozen(newest), false, 'the child stayed on hold');
+  });
+
+  it('28g. WHEN build-slot is killed on hold THEN a running run and a queued one let its CMD go on', async () => {
+    for (const isQueued of [false, true]) {
+      const set = capped();
+      const oldest = await startSleeper(set.env);
+      const newest = await startSleeper(set.env);
+      setMemory(set, 1500);
+      assert.ok(await onHold(newest), newest.err);
+      if (isQueued) oldest.kill('SIGSTOP');
+      newest.kill('SIGKILL');
+      await newest.exited;
+      if (isQueued) start(set.env, ['true']);
+      assert.ok(await until(() => !frozen(newest), 3000), `still on hold, queued: ${isQueued}`);
+      if (isQueued) oldest.kill('SIGCONT');
+    }
+  });
+
+  it('28h. WHEN a run of the version before holds a slot THEN it counts as a running run by the start in its slice name', async () => {
+    const set = capped();
+    const lock = join(set.dir, 'slot.1.lock');
+    writeFileSync(lock, `100 build-run1x${Date.now() - 1000}.slice\n`);
+    const other = spawn('flock', ['-o', lock, 'sleep', '30']);
+    live.push(other);
+    await sleep(200);
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+  });
+
+  // Two on hold beside the oldest, without the 10 s between two holds.
+  async function holdTwo(set) {
+    const oldest = await startSleeper(set.env);
+    const middle = await startSleeper(set.env);
+    const newest = await startSleeper(set.env);
+    setMemory(set, 1500);
+    assert.ok(await onHold(newest), newest.err);
+    rmSync(join(set.dir, 'last-hold'));
+    assert.ok(await onHold(middle), middle.err);
+
+    return { oldest, middle, newest };
+  }
+
+  it('28i. WHEN the oldest run ends THEN the held one that is now the oldest goes on, though a newer run goes, and stays so', async () => {
+    const set = capped();
+    const oldest = await startSleeper(set.env);
+    const next = await startSleeper(set.env);
+    await hold({ ...set.env, BUILD_CAPS: 'off' }, 60);
+    setMemory(set, 1500);
+    assert.ok(await onHold(next), next.err);
+    rmSync(join(set.dir, 'last-hold')); // so that only its age keeps it from the next hold
+    oldest.kill();
+    await oldest.exited;
+    assert.ok(await until(() => next.err.includes('goes on after'), 3000), 'the oldest run stayed on hold');
+    await sleep(2500);
+    assert.equal(frozen(next), false);
+    assert.equal(next.err.match(/on hold, only/g).length, 1);
+  });
+
+  it('28j. WHEN there is room for one of two runs on hold THEN the second goes on 10 s after the first', async () => {
+    const set = capped();
+    const { middle, newest } = await holdTwo(set);
+    setMemory(set, 4096);
+    assert.ok(await until(() => middle.err.includes('goes on after'), 3000), middle.err);
+    const wentOnAt = Date.now();
+    assert.ok(await until(() => newest.err.includes('goes on after'), 14000), 'the second one never went on');
+    assert.ok(Date.now() - wentOnAt >= 8000, `the second one went on after ${Date.now() - wentOnAt} ms`);
+  });
+
+  it('28k. WHEN memory runs out with two runs on hold THEN the newest stops, and the other one 10 s later', async () => {
+    const set = capped();
+    const { oldest, middle, newest } = await holdTwo(set);
+    setMemory(set, 900);
+    assert.equal(await exitOf(newest, 8000), 75);
+    const stoppedAt = Date.now();
+    assert.equal(await exitOf(middle, 16000), 75);
+    // The first stop was decided up to 1 s before its exit.
+    assert.ok(Date.now() - stoppedAt >= 8000, `the second stop came after ${Date.now() - stoppedAt} ms`);
+    assert.ok(childRuns(oldest.pid, 'sleep 60'), 'the oldest run died');
+  });
+
+  it('28l. WHEN nobody reads the stderr of a run that goes on hold THEN the holds of the others still work', async () => {
+    const set = capped();
+    await startSleeper(set.env);
+    const middle = await startSleeper(set.env);
+    const stderr = fullPipe(set.dir);
+    const newest = start(set.env, ['sh', '-c', 'cat /proc/self/cgroup; exec sleep 60'], undefined, false, stderr);
+    assert.ok(await until(() => sliceIn(newest.out), 4000), 'CMD never ran');
+    setMemory(set, 1500);
+    assert.ok(await until(() => frozen(newest), 5000), 'the write to the full pipe kept it from its hold');
+    rmSync(join(set.dir, 'last-hold'));
+    assert.ok(await onHold(middle), 'hold.lock never came free');
+    closeSync(stderr);
+  });
+
+  it('28m. WHEN a line is written under a lock THEN the writer, which can outlive build-slot, has none of the locks', () => {
+    const { dir } = fresh();
+    const script = `for lock in afd lfd sfd; do exec {fd}>"$dir/$lock.lock"; printf -v "$lock" %s "$fd"; done
+      timeout() { for fd in /proc/"$BASHPID"/fd/*; do readlink "$fd" || true; done; }
+      tell hi 2>&1; readlink /proc/$$/fd/"$lfd"`;
+    assert.deepEqual(inScript(dir, 100, script).match(/\w+\.lock/g), ['lfd.lock']);
+  });
+
+  it('28n. WHEN a run is stopped with 75 THEN its use is recorded only above its estimate, whatever its CMD exits with', async () => {
+    const script = `trap 'exit 0' TERM; cat /proc/self/cgroup; python3 -c "import time; b=bytearray(60*1024*1024); print('full', flush=True); time.sleep(60)" & wait`;
+    const words = ['sh', '-c', script];
+    const key = inScript(root, 500, `cd '${process.cwd()}'; read_key "$(run_size ${quoted(words)})"; echo "$key"`);
+    for (const [known, isRecorded] of [[10, true], [200, false]]) {
+      const set = capped({ BUILD_CAP_MB: '500' });
+      writeFileSync(join(set.dir, 'history'), `${known} ${key}\n`);
+      await startSleeper(set.env);
+      const newest = start(set.env, words);
+      assert.ok(await until(() => newest.out.includes('full'), 5000), newest.err);
+      setMemory(set, 1500);
+      assert.ok(await onHold(newest), newest.err);
+      setMemory(set, 900);
+      assert.equal(await exitOf(newest, 8000), 75);
+      const recorded = history(set.dir).slice(1);
+      assert.equal(recorded.length, isRecorded ? 1 : 0, recorded.join());
+      if (isRecorded) assert.ok(usedMb(recorded[0]) >= 60 && recorded[0].endsWith(` ${key}`), recorded[0]);
+    }
   });
 });

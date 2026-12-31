@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # cpu-lock MODE CMD... — coordinate CPU-heavy work between Claude sessions on this machine.
 #   bench: exclusive lock; waits until no gate or bench holds it (timing runs, perf A/B, tripwires).
-#   gate:  shared lock; at most BUILD_SLOTS gates run together (default 3), none while a bench holds it.
+#   gate:  shared lock; as many gates run together as memory and CPU allow, none while a bench holds it.
 #          gate mode queues for a build slot first (scripts/build-slot; BUILD_SLOT_OFF=1 skips it).
 # Replaces "perf start?" / "perf done" messages for the wait itself; the lock frees when CMD exits.
 # Memory: build-slot gives a gate, and a bench, a hard cap of its own (scripts/run-cap.sh), where the user systemd allows it.
+# A gate with a cap can go on hold when memory gets tight, or be stopped with exit code 75: no test failure, run it again.
 # Any other CMD runs in a systemd scope of its own, and all of them share one slice with a memory ceiling.
 # Over it, the kernel kills the biggest process in the slice (exit 137 or 143), which need not be in the job
 # that grew, but not the terminal tab with every Claude session in it (2026-12-25: two tabs lost that way).
