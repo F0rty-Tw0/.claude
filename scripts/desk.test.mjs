@@ -834,13 +834,24 @@ describe('desk', { concurrency: 4 }, () => {
         "Handoffs: don't copy these rules. The first line under `## Standing grants` is the one that the end of this paragraph gives.",
         `Under \`## Stop after\` write only: \`Stop after and all rules: ${request}. Read it with the Read tool, to its last line, before the first step. When it is missing or can't be read: decide nothing, push nothing, open and merge no PR, and write a blocked report to ${report}, with "blocked <the question, on one line>" as its first line.\``,
         `The Verify command starts with \`test -s "${request}" &&\`.`,
-        'Under `## Standing grants`, below that first line, quote word for word, and take over from an earlier handoff: every yes to a push, a PR or a merge that the user gave after the start, or that is used up, with whether it is used up; for a yes in the request itself, one line that says whether it is used up, also when it is not; every answer of the user that allows, forbids or holds back something; and the `text` of `' + agreement + '`, the standing yes, when there is one (only the rules of the request file say whether it still holds). When a question is open, copy your whole blocked report word for word under `## Blocked / open questions`. What the handoff says about a used yes, or about an answer that forbids or holds back something, wins over the request file, also without the user\'s words. An answer that allows something wins over it only when it is quoted in the user\'s words; without them it is no yes. When the size limit of skill:handoff leaves too little room, shorten other things, never these quotes or an open question. Create no grants file.',
+        'Under `## Standing grants`, below that first line, quote word for word, and take over from an earlier handoff: every yes to a push, a PR or a merge that the user gave after the start, or that is used up, with whether it is used up; for a yes in the request itself, one line that says whether it is used up, also when it is not; every answer of the user that allows, forbids or holds back something; all words of the user that came in the middle of your work; and the `text` of `' + agreement + '`, the standing yes, when there is one (only the rules of the request file say whether it still holds). When a question is open, copy your whole blocked report word for word under `## Blocked / open questions`. What the handoff says about a used yes, or about an answer that forbids or holds back something, wins over the request file, also without the user\'s words. An answer that allows something wins over it only when it is quoted in the user\'s words; without them it is no yes. When the size limit of skill:handoff leaves too little room, shorten other things, never these quotes or an open question. Create no grants file.',
       ].join(' ');
       assert.equal(handoffs.slice(0, expected.length), expected);
       const rest = handoffs.slice(expected.length);
       assert.match(rest, /^ Before you write a handoff, read the deciding words /);
     });
   }
+
+  it('the request file says that words of the user can come in the middle of the work', async () => {
+    const w = world();
+    await addAll(w, ['abc']);
+
+    await w.desk(['start']);
+
+    const text = w.requestFile('abc');
+    assert.match(text, /The desk delivers the answer of the user [^.]*\. It can also come in the middle of your work: the desk then stops your turn, and the prompt says so\. A prompt that starts with /);
+    assert.match(text, /^Handoffs: .* all words of the user that came in the middle of your work; and the `text` of /m);
+  });
 
   it('the handoff skill lets the request file of a desk request say what goes under Stop after', () => {
     const skill = readFileSync(join(import.meta.dirname, '..', 'skills', 'handoff', 'SKILL.md'), 'utf8');
@@ -4360,6 +4371,16 @@ process.kill = () => {
     assert.deepEqual(resumes(parts), []);
     await parts.desk(['answer', 'abc', '--send']);
     assert.match(resumes(parts)[0].args[3], /^Answer from the user:\n2, merge\nThe user has not answered the other questions .*\n\nAfter that answer .*:\ndo not merge yet\n/);
+  });
+
+  it('a joined hold with a newer answer says that the answer wins', async () => {
+    const w = answerWorld();
+    await w.desk(['answer', 'abc', '--hold'], { input: 'do not push\n' });
+
+    await answer(w);
+
+    const [{ args }] = resumes(w);
+    assert.ok(args[3].includes('do not push\n\nAfter that the user wrote this. Where the two differ, it is newer and wins:\n2\n'), args[3]);
   });
 
   it('words that hold back a step do not wake a request that sleeps over its question, and the next answer takes them along', async () => {
