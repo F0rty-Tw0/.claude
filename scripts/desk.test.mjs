@@ -3675,7 +3675,7 @@ process.kill = () => {
 
     assert.deepEqual(r, {
       status: 1,
-      stdout: `dropped the kept answer of abc (it belongs to an older report, so do not send it again)${WORDS}\n`,
+      stdout: `dropped the kept answer of abc (it belongs to an older report, so send no choice and no yes of it again)${WORDS}\n`,
       stderr: 'desk: abc: answer not delivered: its report has changed since\n',
     });
     assert.deepEqual([keptOf(w), w.board()[0].note, resumes(w)], [undefined, `${LOST}newer words came${WORDS}`, []]);
@@ -3695,6 +3695,18 @@ process.kill = () => {
     assert.deepEqual(await w.desk(['answer', 'abc', '--drop']), { status: 0, stdout: `dropped the kept answer of abc${WORDS}\n`, stderr: '' });
     assert.deepEqual([keptOf(w), w.board()[0].note], [undefined, null]);
     assert.deepEqual(await w.desk(['answer', 'abc', '--drop']), { status: 1, stdout: '', stderr: 'desk: there is no kept answer for abc\n' });
+  });
+
+  it('answer --drop takes the kept answer back when the report cannot be read', async () => {
+    const w = await keptWorld();
+    const report = join(w.dir, 'reports', 'abc.md');
+    rmSync(report);
+    mkdirSync(report);
+
+    const r = await w.desk(['answer', 'abc', '--drop']);
+
+    assert.deepEqual([r.status, r.stdout], [0, `dropped the kept answer of abc (it belongs to an older report, so send no choice and no yes of it again)${WORDS}\n`], r.stderr);
+    assert.equal(keptOf(w), undefined);
   });
 
   it('cancel --finished refuses while an answer is kept, and a plain cancel removes it', async () => {
@@ -4770,7 +4782,7 @@ process.kill = () => {
 
     const r = await interrupt(w);
 
-    assert.deepEqual([r.status, r.stdout], [1, 'dropped the kept answer of abc (it belongs to an older report, so do not send it again); the words were: 2\n']);
+    assert.deepEqual([r.status, r.stdout], [1, 'dropped the kept answer of abc (it belongs to an older report, so send no choice and no yes of it again); the words were: 2\n']);
     assert.deepEqual([w.board()[0].answer, resumes(w)], [undefined, []]);
   });
 
@@ -4897,7 +4909,7 @@ process.kill = () => {
 
   for (const [name, changes, dropped] of [
     ['a note with other words', { note: 'answer not delivered: gone; the words were: in red' }, 'dropped the note of abc: answer not delivered: gone; the words were: in red\n'],
-    ['a kept answer whose report is gone', { answer: { text: 'in red', reportHash: 'x', keptAt: '2026-01-02T03:04:05.000Z' } }, 'dropped the kept answer of abc (it belongs to an older report, so do not send it again); the words were: in red\n'],
+    ['a kept answer whose report is gone', { answer: { text: 'in red', reportHash: 'x', keptAt: '2026-01-02T03:04:05.000Z' } }, 'dropped the kept answer of abc (it belongs to an older report, so send no choice and no yes of it again); the words were: in red\n'],
   ]) {
     it(`answer --now prints the words of ${name} before it takes their place`, async () => {
       const w = busyWorld();
