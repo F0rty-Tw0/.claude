@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
   utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -686,6 +686,7 @@ const ownScope = readOwnScope();
 const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
 const NO_USER_SYSTEMD = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status === 0 ? false : 'no systemd user manager';
 const NO_PROC = existsSync('/proc/self/cwd') ? false : 'no /proc';
+const NO_FILE_MODES = process.getuid?.() > 0 ? false : 'this user may write everywhere';
 
 // A process with the command line of an Nx daemon that works in `folder`.
 async function spawnNxDaemon(w, folder) {
@@ -1664,6 +1665,7 @@ describe('desk', { concurrency: 4 }, () => {
       const lock = join(w.dir, 'lock');
       const before = w.board();
       writeFileSync(lock, holder);
+      utimesSync(lock, new Date(), new Date(Date.now() - 24 * 60 * 60_000)); // the lock of a board has no age limit
 
       for (const args of [['add', 'new', '--mode', 'auto'], ['start'], ['cancel', 'abc'], ['answer', 'abc']]) {
         const r = await w.desk(args, { input: 'x', env: { DESK_LOCK_TIMEOUT_MS: '200' } });
@@ -4262,16 +4264,52 @@ childProcess.spawnSync = (command, args, options) => {
     assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
   });
 
-  it('a lock of the room that is 15 minutes old was left behind, also when its process id is in use', async () => {
+  for (const [name, holder] of [['its process id is in use', String(process.pid)], ['it holds no process id', '']]) {
+    it(`a lock of the room that is 15 minutes old was left behind, also when ${name}`, async () => {
+      const w = await refusedBoard();
+      const lock = join(w.home, '.room', 'lock');
+      mkdirSync(join(w.home, '.room'));
+      writeFileSync(lock, holder);
+      w.memory(8);
+      assert.equal(await waitTwoRounds(w), 'replaced\n'); // a new one holds
+
+      utimesSync(lock, new Date(), new Date(Date.now() - 16 * 60_000));
+
+      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+      assert.deepEqual(await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } }), { status: 0, stdout: 'started next [00000003]\n', stderr: '' });
+    });
+  }
+
+  it('wait names no request while this user may not write the lock of the room', { skip: NO_FILE_MODES }, async () => {
     const w = await refusedBoard();
-    const lock = join(w.home, '.room', 'lock');
-    mkdirSync(join(w.home, '.room'));
-    writeFileSync(lock, String(process.pid));
-    utimesSync(lock, new Date(), new Date(Date.now() - 16 * 60_000));
+    const dir = join(w.home, '.room');
+    mkdirSync(dir);
+    chmodSync(dir, 0o555);
     w.memory(8);
 
+    try {
+      assert.match((await w.desk(['start'])).stdout, / another project starts requests\n$/);
+      assert.equal(await waitTwoRounds(w), 'replaced\n');
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+
     assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
-    assert.deepEqual(await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } }), { status: 0, stdout: 'started next [00000003]\n', stderr: '' });
+  });
+
+  it('a start leaves the lock of the room to the command that took it over', async () => {
+    const w = await busyBoard();
+    const lock = join(w.home, '.room', 'lock');
+    w.memory(8);
+    put(w, 'bg-hold');
+
+    const starting = w.desk(['start']);
+    await until(() => w.calls().some(({ args }) => args.includes('--worktree')));
+    writeFileSync(lock, String(process.pid));
+    rmSync(join(w.fake, 'bg-hold'));
+
+    assert.equal((await starting).stdout, 'started next [00000003]\n');
+    assert.equal(readFileSync(lock, 'utf8'), String(process.pid));
   });
 
   for (const [name, save, line] of [

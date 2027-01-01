@@ -79,7 +79,8 @@
 const { spawnSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const {
-  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync,
+  writeFileSync,
 } = require('node:fs');
 const { homedir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
@@ -158,8 +159,8 @@ const NO_ROOM = ', and there is no room for one more: ';
 const ROOM = /^(\d+) (.+)\n$/; // what build-slot --room prints: how many more builds fit, and why not one more than that
 const ROOM_TIMEOUT_MS = 15_000; // it takes 5 to 6 s, to measure the CPU
 const ROOM_LOCK_TIMEOUT_MS = 30_000; // another board measures for 5 s and then starts its requests
-// A start that was killed leaves its lock, and another process can get its id. No start takes this long, and with a lock that
-// nobody gives back none would go above the limits again.
+// A start that was killed leaves its lock, and another process can get its id. Hardly any start takes this long, and with a
+// lock that nobody gives back none would go above the limits again.
 const ROOM_LOCK_MAX_AGE_MS = 900_000;
 const MAX_NAMINGS = 2; // how often wait says that there is room for a request, until a start has judged it
 const FRESH_MS = 300_000; // a request that was started or woken so shortly before a measurement does not show there what it uses
@@ -526,7 +527,8 @@ function isGone(pid) {
   return false;
 }
 
-// Whether nobody holds the lock with this text any more.
+// Whether nobody holds the lock with this text any more. A lock without text, from a command that was killed before it wrote its
+// id, counts only by its age, because isGone is false for its id 0.
 function isLeftBehind(path, holder, maxAgeMs) {
   const madeAt = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
 
@@ -545,9 +547,6 @@ function tryLock(path, maxAgeMs) {
   }
 
   const holder = readText(path) ?? '';
-
-  if (holder === '') return holder;
-
   const isStale = isLeftBehind(path, holder, maxAgeMs);
 
   if (!isStale) return holder;
@@ -594,10 +593,13 @@ function tryStep(action) {
 
 // Taking the lock makes the board folder, so a command that was refused on a new board removes it again. A lock that
 // cannot be deleted does no harm: its process is about to end, and the next command takes a stale lock over.
+// A lock with another id belongs to a command that took this one over because of its age.
 function dropLock(path) {
   const dir = dirname(path);
 
-  tryStep(() => retryWhileBusy(() => rmSync(path, { force: true })));
+  tryStep(() => {
+    if (readText(path) === String(process.pid)) retryWhileBusy(() => rmSync(path, { force: true }));
+  });
 
   try {
     rmdirSync(dir);
@@ -3021,12 +3023,25 @@ function findRoomy(noted, sessions, board) {
   });
 }
 
-// Whether another command holds the lock of the room, as takeLock would find.
+function canWriteInto(dir) {
+  try {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+
+    return true;
+  } catch (error) {
+    return error.code === 'ENOENT'; // takeLock makes the folder
+  }
+}
+
+// Whether start could not get the lock of the room now: another command holds it, or this user may not write in its folder.
 function isRoomTaken(board) {
   const path = toRoomLockPath(board);
+
+  if (!canWriteInto(dirname(path))) return true;
+
   const holder = readText(path);
 
-  return holder !== undefined && (holder === '' || !isLeftBehind(path, holder, ROOM_LOCK_MAX_AGE_MS));
+  return holder !== undefined && !isLeftBehind(path, holder, ROOM_LOCK_MAX_AGE_MS);
 }
 
 // What wait takes for the room: the lower of its last two measurements, so that a short dip in the load does not end it.
