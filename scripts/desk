@@ -6,8 +6,10 @@
 // desk status [--all] — one line per request plus the counts; --all adds the cancelled ones. A working request also shows its
 //   age, its commits and the step that its worker last wrote down; heavy requests in the queue show how long they may take.
 // desk start — send the kept answers that have room now, wake the parked requests whose wait is over, then start the queued requests that have a free slot, each in its own
-//   background session and worktree. At most two heavy ones and one native one work at a time; a request passes one that waits
-//   for this.
+//   background session and worktree. At most one native one works at a time. A heavy one starts while fewer than two
+//   heavy ones work on this board and fewer than three on all boards; above that only when `build-slot --room` finds memory
+//   and CPU for one more build. Without a number from it, as on Windows and macOS, these limits hold. A request passes one
+//   that waits for this.
 // desk edit <slug> [--after a,b | --no-after] [--heavy | --native | --no-heavy] [--mode auto|review] [--note] — change what a
 //   queued request waits for, its weight, its mode, or several at once; everything else about it stays, also its place. --note
 //   adds the text on stdin below the words of the request. The weight alone can also change while the request is started.
@@ -48,26 +50,28 @@
 //   handoff-trigger mod does not tell them to start no new agents. It writes ~/.claude/state/quota-policy.
 // desk wait — run until a request changes, print the changes and exit; a newer wait ends an older one, which then prints
 //   `replaced`. It says nothing of a waiting request that only wakes for a moment, nor of a prompt that soon ends by itself.
-//   It also says once when a kept answer can go out.
+//   It also says once when a kept answer can go out, and when there is room for one that start refused for lack of it.
 //   Between changes it closes finished sessions: work reported as done, nothing running, no open prompt. That stops only the
 //   process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one, and per
-// `answer <slug>` the kept answer that wait has named), waiter
-// (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
+// `answer <slug>` the kept answer that wait has named, and `room <slug>` for one that start refused for want of room, as how
+// often wait may still say that there is room), waiter (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
 // a wait that closes sessions; status and report take no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
 // holds/<slug>.md (words that hold back a step and are still on their way), repairs.json (the user's word that lets the chat add repairs, if there is one),
 // requests/<slug>.md (a copy of the row's text plus the rules, written again by start) and reports/<slug>.md (written by the
 // request's own session; <slug>.answered.md while an answer is on its way). Next to it the session keeps its present step in
 // reports/<slug>.progress, one line that only status reads.
+// Next to the board folders, .room/lock holds the process id of the command that measures the room, until it has started its requests.
 // States: desk-state.js.
 // Tests set DESK_HOME (parent of the board folders), DESK_CLAUDE (a Node script run in place of claude), DESK_POLL_MS
 // (pause between two rounds of wait), DESK_GRACE_MS (how long a prompt is open, or a waiting request awake, before wait reports it),
 // DESK_LIST_TIMEOUT_MS (limit for claude agents and claude stop),
 // DESK_LOCK_TIMEOUT_MS (how long a command waits for the lock), DESK_EXIT_TIMEOUT_MS (how long answer and wait give a
-// stopped session's process to end), DESK_RESUME_TIMEOUT_MS (limit for the resume of answer) and DESK_SETTLE_MS (how old a
-// session must be before answer --now stops it).
+// stopped session's process to end), DESK_RESUME_TIMEOUT_MS (limit for the resume of answer), DESK_SETTLE_MS (how old a
+// session must be before answer --now stops it) and DESK_ROOM_TIMEOUT_MS (limit for build-slot --room, which reads the
+// variables of build-slot).
 // DESK_STATE is the folder of quota-policy. desk-oom.js reads two more, DESK_ROSTER and DESK_SYSTEMCTL.
 // Exit 0 done (a cleanup or a list that failed is named on stderr), 1 refused or failed (reason on stderr), 2 usage.
 'use strict';
@@ -75,7 +79,8 @@
 const { spawnSync } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
 const {
-  existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync,
+  accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync,
+  writeFileSync,
 } = require('node:fs');
 const { homedir } = require('node:os');
 const { basename, dirname, join, resolve } = require('node:path');
@@ -147,8 +152,18 @@ const WEIGHT_LIMITS = new Map([
   ['heavy', { max: 2, reason: 'two heavy requests are working' }],
   ['native', { max: 1, reason: 'a native app request is working' }],
 ]);
-// All boards share the memory of this computer. Above the 2 of one board, so that two projects can both go on.
+// All boards share the memory of this computer. Above the 2 of one board, so that two projects can both go on. Above these two
+// limits for heavy requests, free memory and CPU decide, see judgeRoom.
 const MAX_HEAVY_TOTAL = 3;
+const NO_ROOM = ', and there is no room for one more: ';
+const ROOM = /^(\d+) (.+)\n$/; // what build-slot --room prints: how many more builds fit, and why not one more than that
+const ROOM_TIMEOUT_MS = 15_000; // it takes 5 to 6 s, to measure the CPU
+const ROOM_LOCK_TIMEOUT_MS = 30_000; // another board measures for 5 s and then starts its requests
+// A start that was killed leaves its lock, and another process can get its id. Hardly any start takes this long, and with a
+// lock that nobody gives back none would go above the limits again.
+const ROOM_LOCK_MAX_AGE_MS = 900_000;
+const MAX_NAMINGS = 2; // how often wait says that there is room for a request, until a start has judged it
+const FRESH_MS = 300_000; // a request that was started or woken so shortly before a measurement does not show there what it uses
 const WEIGHT_OPTIONS = new Map([['heavy', 'heavy'], ['native', 'native'], ['no-heavy', 'light']]);
 const WEIGHT_FIELDS = new Map([
   ['light', { heavy: false, native: false }], ['heavy', { heavy: true, native: false }], ['native', { heavy: true, native: true }],
@@ -421,11 +436,57 @@ function findBoardDir(root) {
   return join(parent, `${basename(root)}-${hash}`);
 }
 
+// Asks how many more normal builds fit now. Returns undefined when that cannot be told: then the fixed limits hold.
+function measureRoom() {
+  const timeout = Number(process.env.DESK_ROOM_TIMEOUT_MS || ROOM_TIMEOUT_MS);
+  const { status, stdout } = spawnSync(join(__dirname, 'build-slot'), ['--room'], { timeout, encoding: 'utf8' });
+  const match = status === 0 ? ROOM.exec(stdout) : null;
+
+  if (!match) return undefined;
+
+  const [, count, reason] = match;
+  const room = { count: Number(count), reason, at: Date.now() };
+
+  return room;
+}
+
+const toRoomLockPath = ({ dir }) => join(dirname(dir), '.room', 'lock');
+
+// Measures with the lock that all boards share, which withBoard gives back. Without it two boards could give away the same free
+// place: each would measure before the request of the other is on its board. A lock that stays taken is no room, and not a
+// failed measurement: start then notes the refusal, so that wait names the request later.
+function measureLocked(board) {
+  const lockPath = toRoomLockPath(board);
+  const isLocked = tryStep(() => takeLock(lockPath, { timeoutMs: ROOM_LOCK_TIMEOUT_MS, maxAgeMs: ROOM_LOCK_MAX_AGE_MS, what: 'the lock of the room' }));
+
+  if (!isLocked) return { count: 0, reason: 'another project starts requests', at: Date.now() };
+
+  board.roomLockPath = lockPath;
+
+  return measureRoom();
+}
+
+// A command measures only when a limit is reached, and then once: each time costs 5 s.
+function readRoomOnce(board) {
+  board.measured ??= { room: measureLocked(board) };
+
+  return board.measured.room;
+}
+
+// Judges with the sessions, and once more with new ones when the judgement measured the room: in these seconds a session can
+// begin a turn, which must not be stopped, and another board can start a request, which takes a place.
+function judgeFresh(sessions, board, judge) {
+  const { measured } = board;
+  const judgement = judge(sessions);
+
+  return board.measured === measured ? judgement : judge(listSessions());
+}
+
 function openBoard(root) {
   const dir = findBoardDir(root);
   const rows = readJson(join(dir, 'board.json'), []);
   const seen = readJson(join(dir, 'seen.json'), {});
-  const board = { root, dir, rows, seen };
+  const board = { root, dir, rows, seen, readRoom: () => readRoomOnce(board) };
 
   return board;
 }
@@ -466,9 +527,17 @@ function isGone(pid) {
   return false;
 }
 
+// Whether nobody holds the lock with this text any more. A lock without text, from a command that was killed before it wrote its
+// id, counts only by its age, because isGone is false for its id 0.
+function isLeftBehind(path, holder, maxAgeMs) {
+  const madeAt = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+
+  return isGone(Number(holder)) || Date.now() - madeAt > maxAgeMs;
+}
+
 // Returns undefined once this process holds the lock, else the text of the lock: a process id, or nothing while its
 // holder is still writing it.
-function tryLock(path) {
+function tryLock(path, maxAgeMs) {
   try {
     writeInFolder(path, String(process.pid), 'wx');
 
@@ -478,10 +547,7 @@ function tryLock(path) {
   }
 
   const holder = readText(path) ?? '';
-
-  if (holder === '') return holder;
-
-  const isStale = isGone(Number(holder));
+  const isStale = isLeftBehind(path, holder, maxAgeMs);
 
   if (!isStale) return holder;
 
@@ -492,11 +558,11 @@ function tryLock(path) {
   return holder;
 }
 
-function takeLock(path) {
-  const end = Date.now() + Number(process.env.DESK_LOCK_TIMEOUT_MS || LOCK_TIMEOUT_MS);
+function takeLock(path, { timeoutMs = LOCK_TIMEOUT_MS, maxAgeMs = Infinity, what = 'the board' } = {}) {
+  const end = Date.now() + Number(process.env.DESK_LOCK_TIMEOUT_MS || timeoutMs);
 
   for (;;) {
-    const holder = tryLock(path);
+    const holder = tryLock(path, maxAgeMs);
 
     if (holder === undefined) return;
 
@@ -505,7 +571,7 @@ function takeLock(path) {
     if (now > end) {
       const name = holder || 'unknown';
 
-      throw new Error(`process ${name} holds the board; if that is no desk command, delete ${path}`);
+      throw new Error(`process ${name} holds ${what}; if that is no desk command, delete ${path}`);
     }
 
     sleep(LOCK_POLL_MS);
@@ -527,10 +593,13 @@ function tryStep(action) {
 
 // Taking the lock makes the board folder, so a command that was refused on a new board removes it again. A lock that
 // cannot be deleted does no harm: its process is about to end, and the next command takes a stale lock over.
+// A lock with another id belongs to a command that took this one over because of its age.
 function dropLock(path) {
   const dir = dirname(path);
 
-  tryStep(() => retryWhileBusy(() => rmSync(path, { force: true })));
+  tryStep(() => {
+    if (readText(path) === String(process.pid)) retryWhileBusy(() => rmSync(path, { force: true }));
+  });
 
   try {
     rmdirSync(dir);
@@ -546,11 +615,14 @@ function withBoard(root, action) {
 
   takeLock(lockPath);
 
-  try {
-    const board = openBoard(root);
+  let board;
 
+  try {
+    board = openBoard(root);
     action(board);
   } finally {
+    if (board?.roomLockPath) dropLock(board.roomLockPath);
+
     dropLock(lockPath);
   }
 }
@@ -1147,7 +1219,7 @@ function readHeavyTimes(board) {
 }
 
 // Returns undefined when nothing heavy waits or too few are finished to tell.
-function formatQueue(board) {
+function formatQueue(sessions, board) {
   const { length: queued } = board.rows.filter((row) => row.stored === 'queued' && toWeight(row) === 'heavy');
 
   if (queued === 0) return undefined;
@@ -1157,7 +1229,9 @@ function formatQueue(board) {
   if (times.length < PACE_MIN_ROWS) return undefined;
 
   const mean = times.reduce((sum, hours) => sum + hours, 0) / times.length;
-  const hours = Math.max(1, Math.round((queued * mean) / WEIGHT_LIMITS.get('heavy').max));
+  const heavy = board.rows.filter((row) => row.stored === 'started' && toWeight(row) === 'heavy').map((row) => ({ row, board }));
+  const places = Math.max(WEIGHT_LIMITS.get('heavy').max, findAtWork(heavy, sessions).length);
+  const hours = Math.max(1, Math.round((queued * mean) / places));
 
   return `queue: ${queued} heavy, about ${hours} hours at the pace of the last ${times.length}`;
 }
@@ -1228,7 +1302,7 @@ function status(args) {
   const lines = rows.map((row, index) => formatRow(row, readings[index], board));
   const counts = formatCounts(readings.map(({ state }) => state));
 
-  const queue = formatQueue(board);
+  const queue = formatQueue(sessions, board);
 
   process.stdout.write(`${lines.join('\n')}\n${counts}\n${queue ? `${queue}\n` : ''}${wordText}`);
 
@@ -1257,26 +1331,52 @@ function readHeavyElsewhere({ dir }) {
   return found;
 }
 
-const countAtWork = (items, sessions) => items.filter(({ row, board }) => isAtWork(sessions.get(row.sessionId8), readReport(row.slug, board))).length;
+// The rows whose session is at work, of items that each hold a row and its board.
+function findAtWork(items, sessions) {
+  const atWork = items.filter(({ row, board }) => isAtWork(sessions.get(row.sessionId8), readReport(row.slug, board)));
 
-// Returns which limit keeps the row from working next to the running ones, undefined when there is room. `heavyElsewhere` is
-// the number of heavy requests at work on other boards.
-function findLimit(row, running, heavyElsewhere) {
+  return atWork.map(({ row }) => row);
+}
+
+// A row from before 2027-01-01 has no `wokenAt`, and one from before 2026-12-28 no `startedAt` either.
+const isFresh = ({ startedAt, wokenAt }, { at }) => [startedAt, wokenAt].some((time) => time && at - Date.parse(time) < FRESH_MS);
+
+// At a fixed limit, whose text is `reason`: returns why the machine has no room for one more next to the heavy rows at work,
+// undefined when it has. The measurement does not show the fresh ones yet, so each of them takes one of the free places.
+function judgeRoom(reason, heavyRows, board) {
+  const room = board.readRoom();
+
+  if (!room) return reason;
+
+  const { length: fresh } = heavyRows.filter((row) => isFresh(row, room));
+
+  if (room.count > fresh) return undefined;
+
+  const hint = room.count > 0 ? `${fresh} started or woken in the last 5 minutes, ` : '';
+
+  return `${reason}${NO_ROOM}${hint}${room.reason}`;
+}
+
+// Returns which limit keeps the row from working next to the running ones, undefined when there is room. `heavyElsewhere` are
+// the heavy rows at work on other boards.
+function findLimit(row, running, heavyElsewhere, board) {
   const weight = toWeight(row);
   const limit = WEIGHT_LIMITS.get(weight);
   const { busy } = countRunning(running);
-  const { busy: sameBusy } = countRunning(running.filter((item) => toWeight(item) === weight));
+  const sameBusy = running.filter((item) => toWeight(item) === weight && countRunning([item]).busy > 0);
+  const limitReason = limit && sameBusy.length >= limit.max ? limit.reason : undefined;
 
   if (busy >= MAX_BUSY) return 'no free slot';
+  if (weight !== 'heavy') return limitReason;
 
-  if (limit && sameBusy >= limit.max) return limit.reason;
+  const heavyRows = [...sameBusy, ...heavyElsewhere];
+  const totalReason = heavyRows.length >= MAX_HEAVY_TOTAL ? 'three heavy requests are working in all projects' : undefined;
+  const reason = limitReason ?? totalReason;
 
-  const isTotalFull = weight === 'heavy' && sameBusy + heavyElsewhere >= MAX_HEAVY_TOTAL;
-
-  return isTotalFull ? 'three heavy requests are working in all projects' : undefined;
+  return reason && judgeRoom(reason, heavyRows, board);
 }
 
-// Returns why the row cannot start now, undefined when it can. `running` holds the state and the weight of each started row.
+// Returns why the row cannot start now, undefined when it can. `running` and `heavyElsewhere` come from readRunning.
 function findObstacle(row, running, heavyElsewhere, board) {
   const { slug, after } = row;
   const cancelled = board.rows.filter((item) => item.stored === 'cancelled').map((item) => item.slug);
@@ -1288,7 +1388,7 @@ function findObstacle(row, running, heavyElsewhere, board) {
 
   if (open >= MAX_OPEN) return 'no free slot';
 
-  const limit = findLimit(row, running, heavyElsewhere);
+  const limit = findLimit(row, running, heavyElsewhere, board);
 
   if (limit) return limit;
 
@@ -1391,6 +1491,54 @@ function launchRow(row, { target, branches }, board) {
   return sessionId8;
 }
 
+// What works next to a queued row: the started rows of this board, each with its state, and the heavy ones at work elsewhere.
+// start and wait both take it from here. With two ways of counting, wait could find room where start finds none, and the two
+// would call each other without end.
+function readRunning(elsewhere, sessions, board) {
+  const startedRows = board.rows.filter((row) => row.stored === 'started');
+  const readings = readRows(startedRows, sessions, board);
+  const running = startedRows.map((row, index) => ({ ...row, state: readings[index].state }));
+  const heavyElsewhere = findAtWork(elsewhere, sessions);
+
+  return { running, heavyElsewhere };
+}
+
+const toRoomKey = (slug) => `room ${slug}`; // in seen.json, as toAnswerKey
+
+// Notes for wait that start refused the request for lack of room, as the number of times that wait may still name it. Each naming
+// takes one. A start that fails before it has judged the request leaves the note, so wait names it again; but a start that fails
+// each time, as on a detached HEAD, ends that by itself. A measurement that failed tells nothing, so it leaves the note too.
+function noteRoom({ slug }, obstacle, board) {
+  const key = toRoomKey(slug);
+  const isRefused = obstacle?.includes(NO_ROOM) === true;
+  const isUnknown = obstacle !== undefined && board.measured !== undefined && !board.measured.room;
+
+  if (isUnknown) return;
+  // A refusal is always written, because wait may have changed the note since the board was read.
+  if (isRefused || board.seen[key] != null) saveSeen(board, { [key]: isRefused ? MAX_NAMINGS : null });
+}
+
+const canWaitForRoom = ({ slug, stored }, board) => stored === 'queued' || (stored === 'started' && readReport(slug, board)?.kind === 'parked');
+const findNoted = (board) => board.rows.filter(({ slug }) => board.seen[toRoomKey(slug)]);
+
+// A request can leave the queue or its park another way, such as by an answer. Its note must not count when it parks again.
+function dropOldNotes(board) {
+  const old = findNoted(board).filter((row) => !canWaitForRoom(row, board));
+
+  if (old.length > 0) saveSeen(board, Object.fromEntries(old.map(({ slug }) => [toRoomKey(slug), null])));
+}
+
+// Counts for startQueued. A session that was just launched may not be in the list yet.
+function readQueueWork(launched, board) {
+  const startedRows = board.rows.filter((row) => row.stored === 'started');
+  const elsewhere = readHeavyElsewhere(board);
+  const sessions = readSessions([...startedRows, ...elsewhere.map(({ row }) => row)]);
+  const { running, heavyElsewhere } = readRunning(elsewhere, sessions, board);
+  const counted = running.map((row) => (launched.has(row.slug) ? { ...row, state: 'working' } : row));
+
+  return { running: counted, heavyElsewhere };
+}
+
 function startQueued(board) {
   const target = readTarget(board.root);
   const queued = board.rows.filter((row) => row.stored === 'queued');
@@ -1402,15 +1550,19 @@ function startQueued(board) {
   }
 
   const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
-  const startedRows = board.rows.filter((row) => row.stored === 'started');
-  const elsewhere = readHeavyElsewhere(board);
-  const sessions = readSessions([...startedRows, ...elsewhere.map(({ row }) => row)]);
-  const heavyElsewhere = countAtWork(elsewhere, sessions);
-  const readings = readRows(startedRows, sessions, board);
-  const running = startedRows.map(({ heavy, native }, index) => ({ state: readings[index].state, heavy, native }));
+  const launched = new Set();
+  let work = readQueueWork(launched, board);
 
   for (const row of queued) {
-    const obstacle = findObstacle(row, running, heavyElsewhere, board);
+    const { measured } = board;
+    let obstacle = findObstacle(row, work.running, work.heavyElsewhere, board);
+
+    if (board.measured !== measured) { // as in judgeFresh
+      work = readQueueWork(launched, board);
+      obstacle = findObstacle(row, work.running, work.heavyElsewhere, board);
+    }
+
+    noteRoom(row, obstacle, board); // before the launch, which can fail
 
     if (obstacle) {
       process.stdout.write(`${row.slug}: ${obstacle}\n`);
@@ -1420,7 +1572,8 @@ function startQueued(board) {
     const sessionId8 = launchRow(row, pushTargets, board);
 
     spareDaemon();
-    running.push({ state: 'working', heavy: row.heavy, native: row.native });
+    launched.add(row.slug);
+    work.running.push({ ...row, state: 'working' });
     process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
   }
 }
@@ -1432,6 +1585,7 @@ function start(args) {
   withBoard(findRoot(), (board) => {
     sendKept(board); // before the queue: these requests are further than the queued ones
     sendHolds(board); // after the answers, which take these words along; until then the file of the hold stops the step
+    dropOldNotes(board);
     wakeParked(board);
     startQueued(board);
   });
@@ -1898,11 +2052,11 @@ function isAtWork(session, report) {
 
 // Returns which limit keeps the session of the row from waking now, undefined when there is room.
 function findAnswerLimit(row, sessions, board) {
-  const heavyElsewhere = countAtWork(readHeavyElsewhere(board), sessions);
+  const heavyElsewhere = findAtWork(readHeavyElsewhere(board), sessions);
   const others = board.rows.filter(({ slug, stored }) => stored === 'started' && slug !== row.slug);
-  const atWork = others.filter(({ slug, sessionId8 }) => isAtWork(sessions.get(sessionId8), readReport(slug, board)));
+  const atWork = findAtWork(others.map((other) => ({ row: other, board })), sessions);
 
-  return findLimit(row, atWork.map(({ heavy, native }) => ({ state: 'working', heavy, native })), heavyElsewhere);
+  return findLimit(row, atWork.map((other) => ({ ...other, state: 'working' })), heavyElsewhere, board);
 }
 
 const toAnswerKey = (slug) => `answer ${slug}`; // in seen.json; no slug has a space
@@ -2114,8 +2268,10 @@ function sendAnswer(row, session, answer, board) {
 
   const { answeredPath } = toReportPaths(slug, board);
 
+  const wokenAt = new Date().toISOString();
+
   // The worker has the text by now. An error here would get it sent a second time.
-  tryStep(() => saveRow(board, slug, { note: isAnswer ? null : findLostNote(row) ?? null, given }));
+  tryStep(() => saveRow(board, slug, { note: isAnswer ? null : findLostNote(row) ?? null, given, wokenAt }));
 
   if (isHeld) tryStep(() => clearSentHold({ slug, hold }, board));
 
@@ -2250,8 +2406,9 @@ function hold(root, { slug, text, keptAt }) {
 
 function sendHold(row, board) {
   const { slug, sessionId8, startedAt } = row;
-  const sessions = listSessions();
-  const obstacle = findHoldObstacle(row, sessions, board);
+  const { session, obstacle } = judgeFresh(listSessions(), board, (sessions) => {
+    return { session: sessions.get(sessionId8), obstacle: findHoldObstacle(row, sessions, board) };
+  });
 
   if (obstacle) {
     // A worker from before 2026-12-28 does not look for the file, but it reads agreement.json before each step. Only a start
@@ -2265,7 +2422,7 @@ function sendHold(row, board) {
   }
 
   const message = { text: `${HOLD_HEAD}\n${row.hold.text}`, reportHash: hashReport(slug, board), kind: 'hold' };
-  const reason = tryWake(row, sessions.get(sessionId8), message, board);
+  const reason = tryWake(row, session, message, board);
 
   if (!reason) return;
 
@@ -2297,12 +2454,13 @@ function sendSaved(board, slug) {
   if (findNewWords(row, board).text === '') throw new Error(`${slug} has all saved words, or there are none`);
 
   const reportHash = hashReport(slug, board);
-  const sessions = listSessions();
-  const session = sessions.get(row.sessionId8);
+  const { session, limit } = judgeFresh(listSessions(), board, (sessions) => {
+    const found = sessions.get(row.sessionId8);
 
-  refuseSession(slug, session, readReport(slug, board));
+    refuseSession(slug, found, readReport(slug, board));
 
-  const limit = findAnswerLimit(row, sessions, board);
+    return { session: found, limit: findAnswerLimit(row, sessions, board) };
+  });
 
   if (limit) throw new Error(`${slug}: ${limit}; try again later`);
 
@@ -2344,11 +2502,12 @@ function answerRow(board, { slug, text: newText, reportId, isPart = false, keptA
   }
 
   const reportHash = hashReport(slug, board); // before the session list, because the session can write while that runs
-  const sessions = listSessions();
-  const session = sessions.get(row.sessionId8);
+  const listed = listSessions();
 
   // An answer to the report that is still there can wait for the end of the turn.
-  refuseSession(slug, session, readReport(slug, board), reportHash !== undefined && toReportId(reportHash) === reportId);
+  const canWait = reportHash !== undefined && toReportId(reportHash) === reportId;
+
+  refuseSession(slug, listed.get(row.sessionId8), readReport(slug, board), canWait);
   refuseReport(slug, reportHash, reportId);
 
   if (isPart) {
@@ -2360,8 +2519,16 @@ function answerRow(board, { slug, text: newText, reportId, isPart = false, keptA
     return;
   }
 
-  const isAwake = isAtWork(session, readReport(slug, board));
-  const limit = isAwake ? AWAKE : findAnswerLimit(row, sessions, board);
+  const { session, isAwake, limit } = judgeFresh(listed, board, (sessions) => {
+    const found = sessions.get(row.sessionId8);
+    const report = readReport(slug, board);
+
+    refuseSession(slug, found, report, canWait);
+
+    const isTurnOpen = isAtWork(found, report);
+
+    return { session: found, isAwake: isTurnOpen, limit: isTurnOpen ? AWAKE : findAnswerLimit(row, sessions, board) };
+  });
 
   if (limit) {
     if (!reportHash) throw new Error(`${limit}, and ${slug} has no report that a kept answer could belong to`);
@@ -2463,8 +2630,9 @@ function findDamage(board) {
 
 function sendKeptRow(row, board) {
   const { slug, sessionId8, answer: kept } = row;
-  const sessions = listSessions();
-  const { lost, waits } = judgeKept(row, sessions, board);
+  const { session, lost, waits } = judgeFresh(listSessions(), board, (sessions) => {
+    return { session: sessions.get(sessionId8), ...judgeKept(row, sessions, board) };
+  });
   const obstacle = lost ? undefined : waits ?? findDamage(board);
 
   if (obstacle) {
@@ -2475,7 +2643,7 @@ function sendKeptRow(row, board) {
 
   const note = lost
     ? `answer not delivered: ${lost}${toLostWords(kept)}`
-    : trySendKept(row, sessions.get(sessionId8), board);
+    : trySendKept(row, session, board);
 
   if (!note) return;
 
@@ -2494,6 +2662,13 @@ function findParkObstacle(row, report, sessions, board) {
   return isPending ? `waits for ${other.slug}` : findAnswerLimit(row, sessions, board);
 }
 
+// Whether the request sleeps and nothing else is on its way to it. start and wait look only at these.
+function isLeftParked({ answer: kept, hold: held }, report, session) {
+  const isAsleep = session !== undefined && session.status !== 'waiting' && !isAtWork(session, report);
+
+  return report?.kind === 'parked' && isAsleep && !kept && !held;
+}
+
 function toWakeText({ slug }, { slug: otherSlug }, board) {
   const other = findParkTarget(otherSlug, board);
   const isOver = other !== undefined && other.slug !== slug && other.stored === 'cancelled';
@@ -2508,16 +2683,20 @@ function wakeParked(board) {
   const rows = board.rows.filter(({ slug, stored }) => stored === 'started' && readReport(slug, board)?.kind === 'parked');
 
   for (const row of rows) {
-    const { slug, sessionId8, answer: kept } = row;
+    const { slug, sessionId8 } = row;
     const reportHash = hashReport(slug, board); // before the report is read, so that a newer one is noticed
     const report = readReport(slug, board);
-    const sessions = listSessions(); // again for each one, because the one before may have woken a session
-    const session = sessions.get(sessionId8);
-    const isAsleep = session !== undefined && session.status !== 'waiting' && !isAtWork(session, report);
+    const listed = listSessions(); // again for each one, because the one before may have woken a session
+    const { session, isLeft, obstacle } = judgeFresh(listed, board, (sessions) => {
+      const found = sessions.get(sessionId8);
+      const isAsleep = isLeftParked(row, report, found);
 
-    if (kept || row.hold || !isAsleep || report?.kind !== 'parked') continue;
+      return { session: found, isLeft: isAsleep, obstacle: isAsleep ? findParkObstacle(row, report, sessions, board) : undefined };
+    });
 
-    const obstacle = findParkObstacle(row, report, sessions, board);
+    if (!isLeft) continue; // the note stays too: the session may only be awake for a moment
+
+    noteRoom(row, obstacle, board);
 
     if (obstacle) {
       process.stdout.write(`${slug}: ${obstacle}\n`);
@@ -2803,17 +2982,19 @@ function noteBrief(readings, brief) {
 }
 
 // Returns the rows whose kept answer `start` would send or drop now and that no wait has named yet. With damaged saved words
-// start sends none, so naming them would let wait and start call each other without end.
+// start sends none, so naming them would let wait and start call each other without end. A named one is not judged again: that
+// could make wait measure the room in each round for nothing.
 function findSendable(sessions, board) {
   const kept = findKept(board);
   const isDamaged = kept.length > 0 && findDamage(board) !== undefined;
 
-  return kept.filter((row) => {
-    const isNamed = board.seen[toAnswerKey(row.slug)] === row.answer.keptAt;
+  const unnamed = kept.filter(({ slug, answer: { keptAt } }) => board.seen[toAnswerKey(slug)] !== keptAt);
+
+  return unnamed.filter((row) => {
     const { lost, waits } = judgeKept(row, sessions, board);
     const isStuck = waits !== undefined || (isDamaged && !lost);
 
-    return !isNamed && !isStuck;
+    return !isStuck;
   });
 }
 
@@ -2826,11 +3007,61 @@ function findSendableHolds(sessions, board) {
   });
 }
 
-function trySessions(rows) {
+// Returns the noted requests that nothing holds back now. It asks what start asks, and counts as start does.
+function findRoomy(noted, sessions, board) {
+  if (noted.length === 0) return [];
+
+  const { running, heavyElsewhere } = readRunning(readHeavyElsewhere(board), sessions, board);
+
+  return noted.filter((row) => {
+    if (row.stored === 'queued') return !findObstacle(row, running, heavyElsewhere, board);
+
+    const report = readReport(row.slug, board);
+    const isLeft = isLeftParked(row, report, sessions.get(row.sessionId8));
+
+    return isLeft && !findParkObstacle(row, report, sessions, board);
+  });
+}
+
+function canWriteInto(dir) {
+  try {
+    accessSync(dir, constants.W_OK | constants.X_OK);
+
+    return true;
+  } catch (error) {
+    return error.code === 'ENOENT'; // takeLock makes the folder
+  }
+}
+
+// Whether start could not get the lock of the room now: another command holds it, or this user may not write in its folder.
+function isRoomTaken(board) {
+  const path = toRoomLockPath(board);
+
+  if (!canWriteInto(dirname(path))) return true;
+
+  const holder = readText(path);
+
+  return holder !== undefined && !isLeftBehind(path, holder, ROOM_LOCK_MAX_AGE_MS);
+}
+
+// What wait takes for the room: the lower of its last two measurements, so that a short dip in the load does not end it.
+// Returns undefined, so that the fixed limits hold, while there are fewer or one of them failed.
+function toSteadyRoom(rooms) {
+  const isUsable = rooms.length === 2 && !rooms.includes(undefined);
+
+  if (!isUsable) return undefined;
+
+  const [older, newer] = rooms;
+
+  return older.count < newer.count ? older : newer;
+}
+
+// With a noted request the sessions of other boards count too, also when nothing is started here.
+function trySessions(rows, hasNoted) {
   const result = {};
 
   try {
-    result.sessions = readSessions(rows);
+    result.sessions = hasNoted ? listSessions() : readSessions(rows);
   } catch (error) {
     result.error = error;
   }
@@ -2888,11 +3119,22 @@ async function waitForChange(root, waiterPath, token) {
   const isShort = ({ slug }) => brief.has(slug) && Date.now() - brief.get(slug).since < graceMs;
   let lastStates = new Map();
   let failures = 0;
+  let rooms = [];
 
   while (!isReplaced()) {
     const board = openBoard(root);
     const rows = board.rows.filter((row) => row.stored !== 'cancelled');
-    const { sessions, error } = trySessions(rows);
+    const noted = findNoted(board).filter((row) => canWaitForRoom(row, board));
+    const { sessions, error } = trySessions(rows, noted.length > 0);
+    let isRoomNeeded = false;
+
+    // Measured only after the round: in the 5 s that it takes, a start could change the states that this round saves.
+    board.readRoom = () => {
+      isRoomNeeded = true;
+
+      // A start would be refused now, so a name would only let the two call each other.
+      return isRoomTaken(board) ? undefined : toSteadyRoom(rooms);
+    };
 
     failures += 1;
 
@@ -2910,7 +3152,9 @@ async function waitForChange(root, waiterPath, token) {
 
     const holds = sessions ? findSendableHolds(sessions, board) : [];
 
-    if (changed.length > 0 || sendable.length > 0 || holds.length > 0) {
+    const roomy = sessions ? findRoomy(noted, sessions, board) : [];
+
+    if (changed.length > 0 || sendable.length > 0 || holds.length > 0 || roomy.length > 0) {
       const isOutdated = isReplaced(); // asked again, now that the states are read
 
       if (isOutdated) break;
@@ -2922,9 +3166,12 @@ async function waitForChange(root, waiterPath, token) {
       const holdLines = holds.map(({ slug }) => `${slug}: the words that hold back a step can go out now`);
       const namedHolds = Object.fromEntries(holds.map(({ slug, hold: { keptAt } }) => [toHoldKey(slug), keptAt]));
 
-      saveSeen(board, { ...toSeen(changed), ...named, ...namedHolds });
+      const roomLines = roomy.map(({ slug }) => `${slug}: there is room for it now`);
+      const namedRooms = Object.fromEntries(roomy.map(({ slug }) => [toRoomKey(slug), board.seen[toRoomKey(slug)] - 1]));
 
-      return [...lines, ...answerLines, ...holdLines];
+      saveSeen(board, { ...toSeen(changed), ...named, ...namedHolds, ...namedRooms });
+
+      return [...lines, ...answerLines, ...holdLines, ...roomLines];
     }
 
     const finished = sessions ? findFinished(sessions, board).map(({ slug }) => slug) : [];
@@ -2934,6 +3181,7 @@ async function waitForChange(root, waiterPath, token) {
 
     // Empty after a failed session list, so that round confirms no state for the next one.
     lastStates = new Map(readings.map(({ slug, state }) => [slug, state]));
+    rooms = isRoomNeeded ? [...rooms, measureRoom()].slice(-2) : [];
     await delay(pollMs);
   }
 

@@ -3,7 +3,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync,
+  chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -212,6 +213,34 @@ childProcess.spawnSync = (command, args, options) => {
   return spawnSync(command, args, options);
 };
 `;
+// Loaded with --require: writes to steps.log each measurement of the room, each read of this board and each change of its seen
+// states. With `outputs` it answers in place of build-slot, from the first again after the last; an object is the whole result.
+const spyRoom = (outputs) => `
+const childProcess = require('node:child_process');
+const fs = require('node:fs');
+const { basename, join } = require('node:path');
+const { spawnSync } = childProcess;
+const { appendFileSync, readFileSync, renameSync } = fs;
+const outputs = ${JSON.stringify(outputs ?? null)};
+const log = (step) => appendFileSync(join(__dirname, 'steps.log'), step + '\\n');
+let measured = 0;
+childProcess.spawnSync = (command, args, options) => {
+  if (args[0] !== '--room') return spawnSync(command, args, options);
+  log('room');
+  if (outputs === null) return spawnSync(command, args, options);
+  const output = outputs[measured % outputs.length];
+  measured += 1;
+  return typeof output === 'string' ? { status: 0, stdout: output, stderr: '' } : output;
+};
+fs.readFileSync = (path, ...rest) => {
+  if (basename(String(path)) === 'board.json') log('board');
+  return readFileSync(path, ...rest);
+};
+fs.renameSync = (from, to) => {
+  if (basename(to) === 'seen.json') log('seen');
+  return renameSync(from, to);
+};
+`;
 const GONE_PID = '999999999'; // above the highest process id of every system
 const CHILD_TIMEOUT_MS = 30_000;
 const templateRepo = join(tempRoot, 'template');
@@ -273,6 +302,8 @@ function boardDir(home, repo) {
 // stderr), resume-no-id and resume-hold work as for a launch. resume-hang holds the state its session wakes in, or, next to
 // resume-other-id, makes the copy hang. stop-writes holds the path of a report, which every stop overwrites with a newer
 // question.
+// `memory` gives build-slot that many GB of free memory, 6 of which one more build needs. Without a call it finds no numbers of
+// the machine, so the desk keeps its fixed limits.
 function world() {
   made += 1;
 
@@ -283,16 +314,21 @@ function world() {
   const claude = join(fake, 'claude.cjs');
   const callsFile = join(fake, 'calls.jsonl');
   const noRoster = join(home, 'no-roster.json'); // else every start would call the real systemctl
+  const meminfo = join(base, 'meminfo');
+  const machine = {
+    BUILD_CAPS: 'off', BUILD_MEM_FLOOR_GB: '6', BUILD_SLOT_DIR: join(base, 'slots'), BUILD_SLOT_MEMINFO: meminfo, BUILD_SLOT_CPUSTAT: join(base, 'no-stat'),
+  };
   const dir = boardDir(home, repo);
   const readBoardFile = (name) => readFileSync(join(dir, name), 'utf8');
   const sessions = (rows) => writeFileSync(join(fake, 'sessions.json'), JSON.stringify(rows));
+  const memory = (gb) => writeFileSync(meminfo, `MemTotal: 33554432 kB\nMemAvailable: ${gb * 1024 * 1024} kB\n`);
 
   mkdirSync(fake);
   writeFileSync(claude, FAKE_CLAUDE);
   sessions([]);
 
   async function desk(args, { input = '', cwd = repo, env = {} } = {}) {
-    const fullEnv = { ...process.env, DESK_HOME: home, DESK_CLAUDE: claude, DESK_POLL_MS: '50', DESK_ROSTER: noRoster, ...env };
+    const fullEnv = { ...process.env, ...machine, DESK_HOME: home, DESK_CLAUDE: claude, DESK_POLL_MS: '50', DESK_ROSTER: noRoster, ...env };
     const child = spawn(process.execPath, [SCRIPT, ...args], { cwd, env: fullEnv, timeout: CHILD_TIMEOUT_MS });
     const closed = once(child, 'close');
 
@@ -341,7 +377,7 @@ function world() {
   }
 
   return {
-    repo, home, dir, fake, desk, sessions, calls, report, commitOn, subfolder,
+    repo, home, dir, fake, desk, sessions, memory, calls, report, commitOn, subfolder,
     board: () => JSON.parse(readBoardFile('board.json')),
     seen: () => JSON.parse(readBoardFile('seen.json')),
     requestPath: (slug) => join(dir, 'requests', `${slug}.md`),
@@ -650,6 +686,7 @@ const ownScope = readOwnScope();
 const NO_SCOPE = ownScope ? false : 'the tests do not run in a systemd scope';
 const NO_USER_SYSTEMD = spawnSync('systemctl', ['--user', 'show', '-p', 'Version'], { stdio: 'ignore' }).status === 0 ? false : 'no systemd user manager';
 const NO_PROC = existsSync('/proc/self/cwd') ? false : 'no /proc';
+const NO_FILE_MODES = process.getuid?.() > 0 ? false : 'this user may write everywhere';
 
 // A process with the command line of an Nx daemon that works in `folder`.
 async function spawnNxDaemon(w, folder) {
@@ -995,6 +1032,11 @@ describe('desk', { concurrency: 4 }, () => {
 
     writeBoard(w, [...two, done('d3x', 12), ...queued]);
     assert.match((await w.desk(['status'])).stdout, /\n3 queued\nqueue: 3 heavy, about 12 hours at the pace of the last 3\n$/);
+
+    const working = startedRows(w, 4).map((row) => ({ ...row, heavy: true }));
+    w.sessions(working.map(({ sessionId8 }, index) => ({ id: sessionId8, state: index === 3 ? 'blocked' : 'working' })));
+    writeBoard(w, [...two, done('d3x', 12), ...working, ...queued]);
+    assert.match((await w.desk(['status'])).stdout, /\nqueue: 3 heavy, about 8 hours at the pace of the last 3\n$/);
 
     writeBoard(w, [...two, done('d3x', 12)]);
     assert.doesNotMatch((await w.desk(['status'])).stdout, /queue:/);
@@ -1623,6 +1665,7 @@ describe('desk', { concurrency: 4 }, () => {
       const lock = join(w.dir, 'lock');
       const before = w.board();
       writeFileSync(lock, holder);
+      utimesSync(lock, new Date(), new Date(Date.now() - 24 * 60 * 60_000)); // the lock of a board has no age limit
 
       for (const args of [['add', 'new', '--mode', 'auto'], ['start'], ['cancel', 'abc'], ['answer', 'abc']]) {
         const r = await w.desk(args, { input: 'x', env: { DESK_LOCK_TIMEOUT_MS: '200' } });
@@ -3770,6 +3813,580 @@ process.kill = () => {
     setSession(w, '00000002', { state: 'blocked' });
 
     assert.equal((await w.desk(['wait'])).stdout, 'one: working -> waiting\nabc: its kept answer can go out now\n');
+  });
+
+  const NO_ROOM = 'and there is no room for one more:';
+  const FAILED_ROOM = { status: 3, stdout: '3 avail 23G < 27G\n' };
+  const ROOM_LINE = 'next: there is room for it now\n';
+  const minutesAgo = (minutes) => new Date(Date.now() - minutes * 60_000).toISOString();
+  const stepsOf = (w) => (existsSync(join(w.fake, 'steps.log')) ? readFileSync(join(w.fake, 'steps.log'), 'utf8').trim().split('\n') : []);
+  const measurementsOf = (w) => stepsOf(w).filter((step) => step === 'room').length;
+  const roomNote = (w, slug = 'next') => w.seen()[`room ${slug}`];
+
+  // In one step, because build-slot may read it at any time.
+  function replaceStat(path, text) {
+    writeFileSync(`${path}.new`, text);
+    renameSync(`${path}.new`, path);
+  }
+
+  // `count` heavy requests that have worked for long, their states seen, and the queued heavy ones `slugs`.
+  async function busyBoard({ count = 2, slugs = ['next'] } = {}) {
+    const w = world();
+    const rows = startedRows(w, count).map((row) => ({ ...row, heavy: true, startedAt: minutesAgo(60) }));
+
+    writeBoard(w, [...rows, ...slugs.map((slug) => ({ slug, text: 'x', heavy: true }))]);
+    w.sessions(rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'working' })));
+    await w.desk(['status']);
+
+    return w;
+  }
+
+  // The same after a start that found no room for `next`.
+  async function refusedBoard() {
+    const w = await busyBoard();
+
+    w.memory(5);
+    assert.equal((await w.desk(['start'])).stdout, `next: two heavy requests are working, ${NO_ROOM} avail 5G < 6G\n`);
+    assert.equal(roomNote(w), 2);
+
+    return w;
+  }
+
+  // Another board with heavy requests at work, one for each start time.
+  function workElsewhere(w, startTimes) {
+    const elsewhere = join(w.home, 'shop-00000000');
+    const rows = startTimes.map((startedAt, index) => ({ slug: `far-${index}`, stored: 'started', heavy: true, sessionId8: `9000000${index}`, startedAt }));
+
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, 'board.json'), JSON.stringify(rows));
+    w.sessions([...sessionsOf(w).filter(({ id }) => !id.startsWith('9')), ...rows.map(({ sessionId8 }) => ({ id: sessionId8, state: 'working' }))]);
+  }
+
+  it('start goes above two heavy requests while there is room, less one place for each that it has just started', async () => {
+    const w = await busyBoard({ slugs: ['aaa', 'bbb', 'ccc', 'ddd'] });
+    w.memory(14);
+    const reason = `two heavy requests are working, ${NO_ROOM} 2 started or woken in the last 5 minutes, avail 14G < 18G`;
+
+    const r = await w.desk(['start'], { env: preload(w, spyRoom()) });
+
+    assert.deepEqual(r, {
+      status: 0, stdout: `started aaa [00000003]\nstarted bbb [00000004]\nccc: ${reason}\nddd: ${reason}\n`, stderr: '',
+    });
+    assert.equal(measurementsOf(w), 1);
+    assert.deepEqual([roomNote(w, 'aaa'), roomNote(w, 'ccc')], [undefined, 2]);
+  });
+
+  it('start measures nothing below the limits, nor for a light or a native request', async () => {
+    const w = await busyBoard({ count: 1 });
+    w.memory(1);
+    const env = preload(w, spyRoom());
+    assert.equal((await w.desk(['start'], { env })).stdout, 'started next [00000002]\n');
+
+    writeBoard(w, [...w.board(), { slug: 'light', text: 'x', heavy: false }, { slug: 'app', text: 'x', heavy: true, native: true }]);
+    assert.equal((await w.desk(['start'], { env })).stdout, 'started light [00000003]\nstarted app [00000004]\n');
+    assert.equal(measurementsOf(w), 0);
+  });
+
+  it('an answer takes the free place for 5 minutes from the next one', async () => {
+    const w = fullWorld();
+    const child = spawnIdle();
+    writeBoard(w, [...w.board(), startedRow(w, 'def', '00000004')]);
+    w.sessions([...sessionsOf(w), { id: '00000004', sessionId: FIRST_SESSION_ID, pid: child.pid, status: 'idle', state: 'blocked' }]);
+    w.report('def', QUESTION);
+    w.memory(8);
+
+    assert.equal((await answer(w)).stdout, 'answered abc [00000001]\n');
+    assert.equal(
+      (await w.desk(['answer', 'def', '--report', idOf(QUESTION)], { input: '1' })).stdout,
+      `kept the answer for def: two heavy requests are working, ${NO_ROOM} 1 started or woken in the last 5 minutes, avail 8G < 12G; desk start sends it when there is room\n`,
+    );
+
+    writeBoard(w, w.board().map((row) => (row.slug === 'abc' ? { ...row, wokenAt: minutesAgo(6) } : row)));
+    assert.equal((await w.desk(['start'])).stdout, 'answered def [00000004]\nnothing queued\n');
+  });
+
+  for (const [name, args, text] of [
+    ['--hold', ['answer', 'abc', '--hold'], 'done nothing'], ['--now', ['answer', 'abc', '--now'], undefined],
+    ['--saved', ['answer', 'abc', '--saved'], QUESTION], ['the wake of a parked request', ['start'], 'parked nope needs it\n'],
+  ]) {
+    it(`${name} notes when the words have reached the session, and nothing when they have not`, async () => {
+      const w = answerWorld({ state: 'done' });
+      const run = () => w.desk(args, { input: 'x', env: { DESK_SETTLE_MS: '0' } });
+      if (text) w.report('abc', text);
+      else rmSync(join(w.dir, 'reports', 'abc.md'));
+      writeAgreement(w);
+      put(w, 'resume-fail', 'no room\n');
+      await run();
+      assert.equal(w.board()[0].wokenAt, undefined);
+
+      rmSync(join(w.fake, 'resume-fail'));
+      const before = Date.now();
+      const r = await run();
+
+      assert.equal(resumes(w).length, 2, r.stderr);
+      assert.ok(Date.parse(w.board()[0].wokenAt) >= before, w.board()[0].wokenAt);
+    });
+  }
+
+  it('a request that another board has just started takes a free place too', async () => {
+    const w = await busyBoard({ count: 0 });
+    w.memory(8);
+    workElsewhere(w, [minutesAgo(60), minutesAgo(60), minutesAgo(4)]);
+    assert.equal(
+      (await w.desk(['start'])).stdout,
+      `next: three heavy requests are working in all projects, ${NO_ROOM} 1 started or woken in the last 5 minutes, avail 8G < 12G\n`,
+    );
+
+    workElsewhere(w, [minutesAgo(60), minutesAgo(60), undefined]);
+    assert.match((await w.desk(['start'])).stdout, /^started next /);
+  });
+
+  for (const [name, output] of [
+    ['of another form', '3\n'], ['with a second line', '3 avail 23G < 27G\nmore\n'], ['that failed', FAILED_ROOM],
+    ['without a build-slot to run', { status: null, stdout: null, error: { message: 'ENOENT' } }],
+  ]) {
+    it(`a measurement ${name} leaves the two heavy requests as they were`, async () => {
+      const w = await busyBoard();
+
+      assert.equal((await w.desk(['start'], { env: preload(w, spyRoom([output])) })).stdout, 'next: two heavy requests are working\n');
+      assert.deepEqual([measurementsOf(w), roomNote(w)], [1, undefined]);
+    });
+  }
+
+  it('a measurement that takes too long counts as failed', async () => {
+    const w = await busyBoard();
+    const still = join(w.fake, 'stat');
+    writeFileSync(still, 'cpu  0 10 0 10 0 0 0 0 0 0\ncpu0 0 10 0 10 0 0 0 0 0 0\n'); // build-slot reads it for 6 s
+    w.memory(20);
+
+    const r = await w.desk(['start'], { env: { BUILD_SLOT_CPUSTAT: still, DESK_ROOM_TIMEOUT_MS: '300' } });
+
+    assert.deepEqual(r, { status: 0, stdout: 'next: two heavy requests are working\n', stderr: '' });
+  });
+
+  it('wait names a request when there is room for it, and start then starts it', async () => {
+    const w = await refusedBoard();
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+
+    w.memory(8);
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+    assert.equal(roomNote(w), 1);
+    assert.equal((await w.desk(['start'])).stdout, 'started next [00000003]\n');
+  });
+
+  it('wait names at once a request that a fixed limit no longer holds back', async () => {
+    const w = await refusedBoard();
+    writeBoard(w, w.board().map((row, index) => (index === 0 ? { ...row, heavy: false } : row)));
+
+    assert.equal((await w.desk(['wait'], { env: preload(w, spyRoom()) })).stdout, ROOM_LINE);
+    assert.equal(measurementsOf(w), 0);
+  });
+
+  for (const [name, outputs] of [['dips', ['1 a\n', '0 b\n']], ['cannot always be measured', ['1 a\n', FAILED_ROOM]]]) {
+    it(`wait does not end while the load ${name}`, async () => {
+      const w = await refusedBoard();
+      const waiting = w.desk(['wait'], { env: preload(w, spyRoom(outputs)) });
+      await until(() => measurementsOf(w) >= 6);
+      endWait(w);
+
+      assert.equal((await waiting).stdout, 'replaced\n');
+      assert.equal(roomNote(w), 2);
+    });
+  }
+
+  it('wait measures between its rounds, and reads the board again before it saves a state', async () => {
+    const w = await refusedBoard();
+
+    assert.equal((await w.desk(['wait'], { env: preload(w, spyRoom(['1 a\n'])) })).stdout, ROOM_LINE);
+    assert.deepEqual(stepsOf(w), ['board', 'board', 'room', 'board', 'room', 'board', 'seen']); // the first is for the waiter file
+  });
+
+  it('wait forgets a measurement after a round that needed none', async () => {
+    const w = await refusedBoard();
+    const seen = w.seen();
+    const waiting = w.desk(['wait'], { env: { ...preload(w, spyRoom(['1 a\n'])), DESK_POLL_MS: '500' } });
+    await until(() => measurementsOf(w) === 1);
+    writeSeen(w, { ...seen, 'room next': null });
+    await twoRounds(w);
+    writeSeen(w, seen);
+
+    assert.equal((await waiting).stdout, ROOM_LINE);
+    assert.equal(measurementsOf(w), 3);
+  });
+
+  it('wait names no request for which start finds no room: a stalled one counts for both', async () => {
+    const w = await busyBoard();
+    setSession(w, '00000002', { state: 'done' });
+    await w.desk(['status']); // the stalled state is seen
+    w.memory(5);
+    assert.match((await w.desk(['start'])).stdout, /^next: two heavy requests are working, and /);
+
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+    assert.equal(roomNote(w), 2);
+  });
+
+  it('wait counts the heavy work of other boards also when nothing is started here', async () => {
+    const w = await busyBoard({ count: 0 });
+    w.memory(5);
+    workElsewhere(w, [minutesAgo(60), minutesAgo(60), minutesAgo(60)]);
+    assert.equal((await w.desk(['start'])).stdout, `next: three heavy requests are working in all projects, ${NO_ROOM} avail 5G < 6G\n`);
+
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+    assert.equal(roomNote(w), 2);
+
+    w.memory(8);
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+  });
+
+  it('wait names a parked request when there is room to wake it', async () => {
+    const w = fullWorld({ state: 'done' });
+    writeBoard(w, [...w.board(), { slug: 'other', stored: 'cancelled' }]);
+    w.report('abc', 'parked other needs its form\n');
+    await w.desk(['status']);
+    w.memory(5);
+    assert.equal((await w.desk(['start'])).stdout, `abc: two heavy requests are working, ${NO_ROOM} avail 5G < 6G\nnothing queued\n`);
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+
+    w.memory(8);
+    assert.equal((await w.desk(['wait'])).stdout, 'abc: there is room for it now\n');
+    assert.equal((await w.desk(['start'])).stdout, 'woke abc [00000001]\nnothing queued\n');
+    assert.equal(roomNote(w, 'abc'), null);
+  });
+
+  for (const [name, change, line] of [
+    ['starts it', (w) => w.memory(8), /^started next /],
+    ['cannot launch it', (w) => [w.memory(8), put(w, 'bg-fail', 'broken\n')], /^$/],
+    ['finds that it waits for another', (w) => w.desk(['edit', 'next', '--after', 'row-00000001']), /^next: waits for row-00000001\n$/],
+    ['no longer finds it in the queue', (w) => w.desk(['cancel', 'next']), /^nothing queued\n$/],
+  ]) {
+    it(`a start that ${name} clears the note that there was no room`, async () => {
+      const w = await refusedBoard();
+      await change(w);
+
+      assert.match((await w.desk(['start'])).stdout, line);
+      assert.equal(roomNote(w), null);
+    });
+  }
+
+  it('wait does not name a parked request that a kept answer will wake', async () => {
+    const w = await keptWorld({ state: 'done' });
+    w.report('abc', 'parked other needs its form\n');
+    const reportHash = createHash('sha256').update(reportNow(w)).digest('hex');
+    const [abc, one, two] = w.board();
+    const part = { ...abc.answer, isPart: true, reportHash };
+    writeBoard(w, [{ ...abc, answer: part }, one, { ...two, heavy: false }, { slug: 'other', stored: 'cancelled' }]); // there is room
+    await w.desk(['status']);
+    writeSeen(w, { ...w.seen(), 'room abc': 2 });
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+
+  });
+
+  it('start notes a refusal again when wait has cleared the note meanwhile', async () => {
+    const w = await refusedBoard();
+    const clears = `
+const { readFileSync, writeFileSync } = require('node:fs');
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+const path = ${JSON.stringify(join(w.dir, 'seen.json'))};
+childProcess.spawnSync = (command, args, options) => {
+  if (args[0] === '--room') writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), 'room next': null }));
+  return spawnSync(command, args, options);
+};
+`;
+
+    await w.desk(['start'], { env: preload(w, clears) });
+
+    assert.equal(roomNote(w), 2);
+  });
+
+  for (const [name, fail, repair] of [
+    ['cannot list the sessions', () => {}, () => {}],
+    ['cannot list the sessions for a kept answer', (w) => {
+      const [one] = w.board();
+      w.report('row-00000001', QUESTION);
+      const reportHash = createHash('sha256').update(readFileSync(join(w.dir, 'reports', 'row-00000001.md'), 'utf8')).digest('hex');
+      writeBoard(w, [{ ...one, answer: { text: '1', reportHash, keptAt: minutesAgo(1), firstAt: minutesAgo(1) } }, ...w.board().slice(1)]);
+      return w.desk(['status']);
+    }, () => {}],
+    ['is not on a branch', (w) => git(w.repo, 'checkout', '-q', '--detach'), (w) => git(w.repo, 'checkout', '-q', 'main')],
+  ]) {
+    it(`a start that ${name} leaves the note, so wait names the request again, but not without end`, async () => {
+      const w = await refusedBoard();
+      w.memory(8);
+      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+      await fail(w);
+      if (name.includes('sessions')) put(w, 'agents-fail');
+      assert.equal((await w.desk(['start'])).status, 1);
+      if (name.includes('sessions')) rmSync(join(w.fake, 'agents-fail'));
+      assert.equal(roomNote(w), 1);
+
+      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+      assert.equal(await waitTwoRounds(w), 'replaced\n');
+      assert.equal(roomNote(w), 0);
+
+      await repair(w);
+      assert.match((await w.desk(['start'])).stdout, /^started next /m);
+      assert.equal(roomNote(w), null);
+    });
+  }
+
+  it('a start that cannot measure leaves the note, and a real refusal gives it new namings', async () => {
+    const w = await refusedBoard();
+    w.memory(8);
+    const env = preload(w, spyRoom([FAILED_ROOM]));
+    for (const left of [1, 0]) {
+      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+      assert.equal((await w.desk(['start'], { env })).stdout, 'next: two heavy requests are working\n');
+      assert.equal(roomNote(w), left);
+    }
+    assert.equal(await waitTwoRounds(w), 'replaced\n');
+
+    w.memory(5);
+    await w.desk(['start']);
+    assert.equal(roomNote(w), 2);
+  });
+
+  it('a request whose launch fails does not take the notes of the ones behind it', async () => {
+    const w = await busyBoard({ slugs: ['aaa', 'bbb'] });
+    w.memory(5);
+    await w.desk(['start']);
+    w.memory(8);
+    assert.equal((await w.desk(['wait'])).stdout, 'aaa: there is room for it now\nbbb: there is room for it now\n');
+    put(w, 'bg-fail', 'broken\n');
+
+    assert.deepEqual(await w.desk(['start']), { status: 1, stdout: '', stderr: 'desk: aaa did not start: broken\n' });
+    assert.deepEqual([roomNote(w, 'aaa'), roomNote(w, 'bbb')], [null, 1]);
+    assert.equal((await w.desk(['wait'])).stdout, 'bbb: there is room for it now\n');
+  });
+
+  it('start counts a request that it has just launched, also while claude does not list it yet', async () => {
+    const w = await busyBoard({ count: 1, slugs: ['aaa', 'bbb'] });
+    w.memory(5);
+    writeFileSync(join(w.fake, 'sessions-queue.json'), JSON.stringify([sessionsOf(w)]));
+
+    assert.equal((await w.desk(['start'])).stdout, `started aaa [00000002]\nbbb: two heavy requests are working, ${NO_ROOM} avail 5G < 6G\n`);
+  });
+
+  it('a start leaves the note of a parked request that is awake for a moment', async () => {
+    const w = fullWorld({ state: 'done' });
+    writeBoard(w, [...w.board(), { slug: 'other', stored: 'cancelled' }]);
+    w.report('abc', 'parked other needs its form\n');
+    await w.desk(['status']);
+    w.memory(5);
+    await w.desk(['start']);
+    setSession(w, '00000001', { state: 'working', status: 'busy' });
+    await w.desk(['start']);
+
+    assert.equal(roomNote(w, 'abc'), 2);
+  });
+
+  it('an answer fails when the session opens a prompt while the desk measures the room', async () => {
+    const w = fullWorld();
+    w.memory(20);
+    const asking = sessionsOf(w).map((row) => (row.id === '00000001' ? { ...row, status: 'waiting' } : row));
+
+    const r = await answer(w, { env: preload(w, whileMeasuring([join(w.fake, 'sessions.json'), JSON.stringify(asking)])) });
+
+    assert.deepEqual(r, { status: 1, stdout: '', stderr: 'desk: abc has an open prompt; answer it in claude agents\n' });
+    assert.equal(resumes(w).length, 0);
+  });
+
+  // Loaded with --require: writes these files, each a path and its text, while the desk measures the room, as another program would.
+  const whileMeasuring = (...files) => `
+const { writeFileSync } = require('node:fs');
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+childProcess.spawnSync = (command, args, options) => {
+  if (args[0] === '--room') for (const [path, text] of ${JSON.stringify(files)}) writeFileSync(path, text);
+  return spawnSync(command, args, options);
+};
+`;
+
+  for (const [name, args, text, stdout] of [
+    ['answer', ['answer', 'abc', '--report', idOf(QUESTION)], QUESTION, /^kept the answer for abc: the request is awake;/],
+    ['start with a kept answer', ['start'], QUESTION, /^abc: its answer waits: the request is awake\n/],
+    ['answer --saved', ['answer', 'abc', '--saved'], QUESTION, /^$/],
+    ['answer --hold', ['answer', 'abc', '--hold'], 'done nothing', /^abc: the words that hold back a step wait: the request is awake;/],
+    ['start with a parked request', ['start'], 'parked nope needs it\n', /^nothing queued\n/],
+  ]) {
+    it(`${name} does not stop a turn that began while it measured the room`, async () => {
+      const w = name.includes('kept') ? await keptWorld() : fullWorld({ state: 'done' });
+      w.report('abc', text);
+      writeAgreement(w);
+      w.memory(20);
+      const awake = sessionsOf(w).map((row) => (row.id === '00000001' ? { ...row, state: 'working', status: 'busy' } : row));
+      const env = preload(w, whileMeasuring([join(w.fake, 'sessions.json'), JSON.stringify(awake)]));
+
+      const r = await w.desk(args, { input: '1', env });
+
+      assert.match(r.stdout, stdout, r.stderr);
+      assert.deepEqual(w.calls().filter((call) => ['stop', '--bg'].includes(call.args[0])), []);
+    });
+  }
+
+  it('boards that start at the same moment share the free places', async () => {
+    const w = await busyBoard();
+    const repo = makeRepo(join(w.repo, '..', 'other'));
+    const dir = boardDir(w.home, repo);
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'board.json'), JSON.stringify(w.board().filter(({ slug }) => slug === 'next').map((row) => ({ ...row, slug: 'far' }))));
+    w.sessions([...sessionsOf(w), { id: '00000003', state: 'working' }]);
+    writeBoard(w, [...w.board(), { ...w.board()[0], slug: 'third', sessionId8: '00000003' }]);
+    w.memory(8);
+    put(w, 'bg-hold');
+
+    const starts = [w.desk(['start']), w.desk(['start'], { cwd: repo })];
+    await until(() => w.calls().some(({ args }) => args.includes('--worktree')));
+    await delay(300); // the other one now waits for the lock
+    rmSync(join(w.fake, 'bg-hold'));
+    const lines = (await Promise.all(starts)).map(({ stdout }) => stdout);
+
+    assert.equal(lines.filter((line) => line.startsWith('started ')).length, 1, lines.join(''));
+    assert.equal(lines.filter((line) => line.includes(`${NO_ROOM} 1 started or woken in the last 5 minutes, avail 8G < 12G`)).length, 1, lines.join(''));
+    assert.equal(existsSync(join(w.home, '.room')), false);
+  });
+
+  it('a start that cannot get the lock of the room starts nothing above the limits, and notes it for wait', async () => {
+    const w = await busyBoard();
+    w.memory(20);
+    mkdirSync(join(w.home, '.room'));
+    writeFileSync(join(w.home, '.room', 'lock'), String(process.pid));
+
+    const r = await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } });
+
+    assert.equal(r.stdout, `next: two heavy requests are working, ${NO_ROOM} another project starts requests\n`);
+    assert.match(r.stderr, new RegExp(`^desk: process ${process.pid} holds the lock of the room; if that is no desk command, delete `));
+    assert.equal(roomNote(w), 2);
+    assert.equal(readFileSync(join(w.home, '.room', 'lock'), 'utf8'), String(process.pid));
+
+    assert.equal(await waitTwoRounds(w), 'replaced\n'); // else the two would call each other until the lock is free
+    rmSync(join(w.home, '.room', 'lock'));
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+  });
+
+  for (const [name, holder] of [['its process id is in use', String(process.pid)], ['it holds no process id', '']]) {
+    it(`a lock of the room that is 15 minutes old was left behind, also when ${name}`, async () => {
+      const w = await refusedBoard();
+      const lock = join(w.home, '.room', 'lock');
+      mkdirSync(join(w.home, '.room'));
+      writeFileSync(lock, holder);
+      w.memory(8);
+      assert.equal(await waitTwoRounds(w), 'replaced\n'); // a new one holds
+
+      utimesSync(lock, new Date(), new Date(Date.now() - 16 * 60_000));
+
+      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+      assert.deepEqual(await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } }), { status: 0, stdout: 'started next [00000003]\n', stderr: '' });
+    });
+  }
+
+  it('wait names no request while this user may not write the lock of the room', { skip: NO_FILE_MODES }, async () => {
+    const w = await refusedBoard();
+    const dir = join(w.home, '.room');
+    mkdirSync(dir);
+    chmodSync(dir, 0o555);
+    w.memory(8);
+
+    try {
+      assert.match((await w.desk(['start'])).stdout, / another project starts requests\n$/);
+      assert.equal(await waitTwoRounds(w), 'replaced\n');
+    } finally {
+      chmodSync(dir, 0o755);
+    }
+
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+  });
+
+  it('a start leaves the lock of the room to the command that took it over', async () => {
+    const w = await busyBoard();
+    const lock = join(w.home, '.room', 'lock');
+    w.memory(8);
+    put(w, 'bg-hold');
+
+    const starting = w.desk(['start']);
+    await until(() => w.calls().some(({ args }) => args.includes('--worktree')));
+    writeFileSync(lock, String(process.pid));
+    rmSync(join(w.fake, 'bg-hold'));
+
+    assert.equal((await starting).stdout, 'started next [00000003]\n');
+    assert.equal(readFileSync(lock, 'utf8'), String(process.pid));
+  });
+
+  for (const [name, save, line] of [
+    ['a kept answer', () => {}, 'abc: its kept answer can go out now\n'],
+    ['words that hold back a step', (w) => {
+      w.report('abc', 'done nothing');
+      writeBoard(w, w.board().map((row) => (row.slug === 'abc' ? { ...row, answer: undefined, hold: { text: 'wait', keptAt: minutesAgo(1) } } : row)));
+    }, 'abc: the words that hold back a step can go out now\n'],
+  ]) {
+    it(`wait does not name ${name} while another board holds the lock of the room`, async () => {
+      const w = await keptWorld({ state: 'done' });
+      const lock = join(w.home, '.room', 'lock');
+      await save(w);
+      await w.desk(['status']);
+      w.memory(20);
+      mkdirSync(join(w.home, '.room'));
+      writeFileSync(lock, String(process.pid));
+      const waiting = w.desk(['wait'], { env: preload(w, spyRoom()) });
+      await until(() => measurementsOf(w) >= 4); // it takes two to name a request
+      endWait(w);
+      assert.equal((await waiting).stdout, 'replaced\n');
+
+      rmSync(lock);
+      assert.equal((await w.desk(['wait'])).stdout, line);
+    });
+  }
+
+  it('a request counts as fresh by its age at the measurement, not at the end of a long start', async () => {
+    const w = await busyBoard();
+    w.memory(8);
+    writeBoard(w, w.board().map((row, index) => (index === 0 ? { ...row, startedAt: minutesAgo(4.9) } : row)));
+    const slowClock = `
+const childProcess = require('node:child_process');
+const { spawnSync } = childProcess;
+const { now } = Date;
+let isMeasured = false;
+childProcess.spawnSync = (command, args, options) => {
+  if (isMeasured) Date.now = () => now() + 60_000;
+  if (args[0] === '--room') isMeasured = true;
+  return spawnSync(command, args, options);
+};
+`;
+
+    assert.match((await w.desk(['start'], { env: preload(w, slowClock) })).stdout, / 1 started or woken in the last 5 minutes, avail 8G < 12G\n$/);
+  });
+
+  it('a real measurement of the CPU fits into the time limit', async () => {
+    const w = await busyBoard();
+    w.memory(8);
+    const stat = join(w.fake, 'stat');
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 10;
+      replaceStat(stat, `cpu  0 0 0 ${ticks * 8} 0 0 0 0 0 0\n${Array.from({ length: 8 }, (_, core) => `cpu${core} 0 0 0 ${ticks} 0 0 0 0 0 0\n`).join('')}`);
+    }, 100);
+
+    try {
+      await until(() => existsSync(stat));
+      assert.equal((await w.desk(['start'], { env: { BUILD_SLOT_CPUSTAT: stat } })).stdout, 'started next [00000003]\n');
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it('wait names a kept answer when the machine has room for it, and measures no more once it is named', async () => {
+    const w = await keptWorld();
+    const line = 'abc: its kept answer can go out now\n';
+    const env = preload(w, spyRoom(['1 a\n']));
+    assert.equal((await w.desk(['wait'], { env })).stdout, line);
+    assert.equal(measurementsOf(w), 2);
+
+    const waiting = w.desk(['wait'], { env });
+    await twoRounds(w);
+    endWait(w);
+
+    assert.equal((await waiting).stdout, 'replaced\n');
+    assert.equal(measurementsOf(w), 2);
   });
 
   const ORDER_ROWS = [{ slug: 'aaa', text: 'x' }, { slug: 'bbb', after: ['aaa'] }, { slug: 'ccc', after: ['bbb'], text: 'x' }];

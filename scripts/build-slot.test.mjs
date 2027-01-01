@@ -131,6 +131,15 @@ async function assertFiveAtOnce(env) {
   for (let run = 0; run < 5; run++) await hold(env, 8);
 }
 
+// Exit code and stdout of a --room that measures the CPU; not `call`, which would stop the clock of fakeCpu.
+async function roomOf(env) {
+  const child = start(env, ['--room']);
+  const closed = new Promise((resolve) => child.on('close', resolve));
+  const code = await Promise.race([closed, sleep(9000).then(() => 'still running')]);
+
+  return `${code} ${child.out}`;
+}
+
 // A /proc/stat that moves on by itself; `idle` is how many of the cores do nothing.
 function fakeCpu(file, cores) {
   const cpu = { idle: 0 };
@@ -376,6 +385,109 @@ describe('build-slot', () => {
     const r = call(env, 3, 'sh', '-c', 'echo "[$BUILD_SLOT_CAPPED]"');
     assert.deepEqual([r.status, r.stdout], [0, '[]\n']);
   });
+
+  it('10b. WHEN --room runs THEN it says how many more runs the memory has room for, also nested or switched off', () => {
+    const { env, meminfo } = fresh();
+    for (const [gb, line] of [[1, '0 avail 1G < 6G'], [14, '2 avail 14G < 18G']]) {
+      writeFileSync(meminfo, `MemAvailable: ${gb * 1024 ** 2} kB\n`);
+      for (const inherited of [{}, { BUILD_SLOT_HELD: '1' }, { BUILD_SLOT_OFF: '1' }]) {
+        const r = call({ ...env, ...inherited }, 3, '--room');
+        assert.deepEqual([r.status, r.stdout, r.stderr], [0, `${line}\n`, '']);
+      }
+    }
+
+    assert.equal(call(env, 3, '--room', 'true').status, 2);
+  });
+
+  it('10c. WHEN --room runs beside a run THEN the growth of that run counts; it writes nothing and needs no state folder', async () => {
+    const { dir, env, meminfo } = fresh();
+    writeFileSync(meminfo, `MemAvailable: ${14 * 1024 ** 2} kB\n`);
+    const missing = join(dir, 'missing');
+    assert.equal(call({ ...env, BUILD_SLOT_DIR: missing }, 3, '--room').stdout, '2 avail 14G < 18G\n');
+    assert.equal(existsSync(missing), false);
+
+    await hold(env, 4);
+    const state = () => readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]);
+    const before = state();
+    assert.equal(call(env, 3, '--room').stdout, '1 avail 14G < 18G\n');
+    assert.deepEqual(state(), before);
+  });
+
+  it('10d. WHEN --room has a CPU file THEN it measures the idle cores, also without a run; one that gives no number is left out', async () => {
+    const { dir, env, meminfo } = fresh();
+    writeFileSync(meminfo, `MemAvailable: ${14 * 1024 ** 2} kB\n`);
+    const files = ['nine', 'three', 'eight', 'still'].map((name) => join(dir, name));
+    const [nine, three, eight, still] = files;
+    const cpus = [[nine, 9], [three, 3], [eight, 8]].map(([file, idle]) => {
+      const cpu = fakeCpu(file, 16);
+      cpu.idle = idle;
+
+      return cpu;
+    });
+    writeFileSync(still, 'cpu 1 0 1 1 0 0 0 0 0 0\ncpu0 1 0 1 1 0 0 0 0 0 0\ncpu1 1 0 1 1 0 0 0 0 0 0\nintr 5\n');
+    const noMemory = { BUILD_SLOT_MEMINFO: join(dir, 'missing') };
+    try {
+      const results = await Promise.all([
+        roomOf({ ...env, ...noMemory, BUILD_SLOT_CPUSTAT: nine }),
+        roomOf({ ...env, BUILD_SLOT_CPUSTAT: three }),
+        roomOf({ ...env, BUILD_SLOT_CPUSTAT: eight }),
+        roomOf({ ...env, BUILD_SLOT_CPUSTAT: still }),
+        roomOf({ ...env, ...noMemory, BUILD_SLOT_CPUSTAT: still }),
+        roomOf({ ...env, BUILD_MEM_FLOOR_GB: '0', BUILD_SLOT_CPUSTAT: nine }),
+      ]);
+      assert.deepEqual(results, [
+        '0 2 cpu 9.0 of 16 cores idle, needs 12\n',
+        '0 0 cpu 3.0 of 16 cores idle, needs 4\n',
+        '0 2 avail 14G < 18G\n', // a tie: the memory comes first
+        '0 2 avail 14G < 18G\n',
+        '3 ',
+        '0 2 cpu 9.0 of 16 cores idle, needs 12\n', // a run that needs no memory: only the CPU sets a limit
+      ]);
+    } finally {
+      for (const cpu of cpus) cpu.stop();
+    }
+  });
+
+  it('10e. WHEN fewer slots than runs fit THEN --room gives the free slots', async () => {
+    const { dir, env } = fresh({ BUILD_JOBS: '1' });
+    const stat = join(dir, 'stat');
+    const cpu = fakeCpu(stat, 3);
+    cpu.idle = 3;
+    try {
+      await hold(env, 9);
+      assert.equal(await roomOf({ ...env, BUILD_SLOT_CPUSTAT: stat }), '0 2 busy 1, one run per core\n');
+    } finally {
+      cpu.stop();
+    }
+  });
+
+  it('10f. WHEN neither the memory nor the CPU gives a number, or flock is missing, THEN --room exits 3 without a word', () => {
+    const { dir, env, meminfo } = fresh();
+    const silent = (r) => assert.deepEqual([r.status, r.stdout, r.stderr], [3, '', '']);
+    silent(call({ ...env, BUILD_SLOT_MEMINFO: join(dir, 'missing') }, 3, '--room'));
+
+    const stat = join(dir, 'stat');
+    for (const [memory, cpu] of [['', ''], ['MemAvailable:\n', 'cpu\n'], ['MemAvailable: none kB\n', 'cpu none\ncpu0 none\n']]) {
+      writeFileSync(meminfo, memory);
+      writeFileSync(stat, cpu);
+      silent(call({ ...env, BUILD_SLOT_CPUSTAT: stat }, 3, '--room'));
+    }
+
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    symlinkSync(which('bash'), join(bin, 'bash'));
+    silent(spawnSync(SCRIPT, ['--room'], { env: { PATH: bin, HOME: dir }, encoding: 'utf8' }));
+  });
+
+  it('10g. WHEN bash cannot read a number THEN --room exits 3 and does not go on as a run', () => {
+    const { dir, env, meminfo } = fresh();
+    const missing = join(dir, 'missing');
+    writeFileSync(meminfo, 'MemAvailable: 0812345 kB\n'); // octal, and 8 is no octal digit
+
+    const r = call({ ...env, BUILD_SLOT_DIR: missing }, 3, '--room');
+
+    assert.deepEqual([r.status, r.stdout, r.stderr, existsSync(missing)], [3, '', '', false]);
+  });
 });
 
 const RUN_CAP = join(import.meta.dirname, 'run-cap.sh');
@@ -532,6 +644,16 @@ describe('build-slot caps', { skip: !manager }, () => {
     writeFileSync(meminfo, meminfoText(7 * 1024, 65536));
     await hold(env, 4);
     assert.equal(call({ ...env, BUILD_CAPS: 'off' }, 3, 'true').status, 0);
+  });
+
+  it('15c. WHEN caps are on THEN --room keeps the reserve free and counts the growth of a run, also of the one it runs in', () => {
+    const { env, meminfo } = capped();
+    writeFileSync(meminfo, meminfoText(21 * 1024, 65536)); // the reserve of 3 GB plus three normal caps, to the byte
+    assert.equal(call(env, 4, '--room').stdout, '3 avail 21G < 27G\n');
+    assert.equal(call(env, 4, SCRIPT, '--room').stdout, '2 avail 21G < 22G\n');
+
+    writeFileSync(meminfo, meminfoText(5 * 1024, 65536)); // more than one cap below what the reserve and the run still take
+    assert.equal(call({ ...env, BUILD_RESERVE_GB: '20' }, 4, '--room').stdout, '0 avail 5G < 26G\n');
   });
 
   it('16. WHEN a big run waits at the front THEN a later normal run does not pass it', async () => {

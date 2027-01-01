@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # shellcheck disable=SC2034,SC2154 # shared with build-slot, which sources this file and sets its settings first
 # run-cap.sh — the hard memory cap of one heavy run, what a run is expected to need, the room that the running runs
-# leave, and the hold of the newest run when memory gets tight.
+# leave (also for `build-slot --room`), and the hold of the newest run when memory gets tight.
 # A run gets its own slice, build-run<pid>x<start in ms>.slice, below build.slice. Everything CMD starts counts
 # toward its MemoryMax, so a run that grows too large kills only itself. No dash after "run": a dash means a child slice.
 NORMAL_CAP_MB=6144
@@ -263,24 +263,26 @@ read_runs() {
   done
 }
 
-# Sets avail and total in MiB, or na.
+# Sets avail and total in MiB, or na. No number behind a name: na too, 0 would hold back every run.
 read_memory() {
   local key kb rest
   avail=na total=na
   [ -r "$meminfo" ] || return 0
   while read -r key kb rest; do
+    [[ $kb =~ ^[0-9]+$ ]] || continue
     case $key in MemAvailable:) avail=$((kb / 1024)) ;; MemTotal:) total=$((kb / 1024)) ;; esac
   done < "$meminfo"
 }
 
-# Sets cores and, once the log covers CPU_WINDOW_MS, idle: the idle cores over that time, in tenths. No file: no idle.
+# Sets cores and, once the log covers CPU_WINDOW_MS, idle: the idle cores over that time, in tenths. No file or no numbers: no idle.
 read_cpu() {
   local name user nice system rest irq softirq steal waiting unused now count=0 at was_unused was_all all
   idle=
   [ -r "$cpustat" ] || return 0
   while read -r name user nice system unused waiting irq softirq steal rest; do
     case $name in
-      cpu) unused=$((unused + waiting)) all=$((user + nice + system + unused + irq + softirq + steal))
+      cpu) [[ $user$nice$system$unused$waiting$irq$softirq$steal =~ ^[0-9]+$ ]] || return 0
+        unused=$((unused + waiting)) all=$((user + nice + system + unused + irq + softirq + steal))
         now=$(now_ms)
         cpu_log+=("$now $unused $all") ;;
       cpu*) count=$((count + 1)) ;;
@@ -305,6 +307,11 @@ stamp_ms() {
   whole_or "$last" 0
 }
 
+# Each sets why, in words that a wait and --room share. short_of_memory takes the MiB needed, short_of_cores the idle cores.
+short_of_memory() { why="avail $((avail / 1024))G < $((($1 + 1023) / 1024))G"; }
+short_of_cores() { why="cpu $((idle / 10)).$((idle % 10)) of $cores cores idle, needs $1"; }
+short_of_slots() { why="busy $busy, one run per core"; }
+
 # Sets why, the reason to wait; empty admits. alone: this machine can never cover the need plus reserve.
 check_room() {
   local need=$((expect + growth))
@@ -313,14 +320,46 @@ check_room() {
     need=$((need + reserve_gb * 1024))
     if [ "$total" != na ] && [ "$total" -lt $((expect + reserve_gb * 1024)) ] && [ "$busy" -eq 0 ]; then alone=1; fi
   fi
-  if [ "$busy" -ge "$cores" ]; then why="busy $busy, one run per core"
+  if [ "$busy" -ge "$cores" ]; then short_of_slots
   elif [ -z "$alone" ] && [ "$avail" != na ] && [ "$avail" -lt "$need" ]
-    then why="avail $((avail / 1024))G < $(((need + 1023) / 1024))G"
+    then short_of_memory "$need"
   elif [ "$busy" -eq 0 ]; then return 0
   elif [ -n "$idle" ] && [ "$idle" -lt $((BUILD_JOBS * 10)) ]
-    then why="cpu $((idle / 10)).$((idle % 10)) of $cores cores idle, needs $BUILD_JOBS"
+    then short_of_cores "$BUILD_JOBS"
   elif [ -z "$idle" ] && [ "${#cpu_log[@]}" -gt 0 ]; then why="measuring idle cores, busy $busy"
   elif [ $(($(now_ms) - $(stamp_ms last-admit))) -lt "$gap_ms" ]; then why="start gap, busy $busy"; fi
+}
+
+# Prints how many more normal runs without a history fit now, and why one more than that does not; 3 without any number.
+# Unlike check_room it measures the CPU also when no run is busy: anything else may use the cores.
+# The CPU comes first, since it takes 5 s and the memory should be read last. A file that never gives a number costs 6 s.
+print_room() {
+  local need=$((floor * 1024)) taken=0 count='' fits tick
+  if [ "$caps" = on ]; then need=$NORMAL_CAP_MB taken=$((reserve_gb * 1024)); fi
+  read_cpu
+  for ((tick = 0; tick < 12; tick++)); do
+    if [ -n "$idle" ] || [ "${#cpu_log[@]}" -eq 0 ]; then break; fi
+    sleep 0.5
+    read_cpu
+  done
+  read_runs
+  read_memory
+  taken=$((taken + growth))
+  # A floor of 0 GB: the memory sets no limit.
+  if [ "$avail" != na ] && [ "$need" -gt 0 ]; then
+    count=$(((avail - taken) / need))
+    if [ "$count" -lt 0 ]; then count=0; fi
+    short_of_memory $((taken + (count + 1) * need))
+  fi
+  if [ -n "$idle" ]; then
+    fits=$((idle / (BUILD_JOBS * 10)))
+    if [ -z "$count" ] || [ "$fits" -lt "$count" ]; then count=$fits; short_of_cores $(((count + 1) * BUILD_JOBS)); fi
+  fi
+  [ -n "$count" ] || return 3
+  fits=$((cores - busy))
+  if [ "$fits" -lt 0 ]; then fits=0; fi
+  if [ "$fits" -lt "$count" ]; then count=$fits; short_of_slots; fi
+  echo "$count $why"
 }
 
 # <> and not >: opening must not wipe the reservation of a busy slot. The slot taken is emptied, whoever left it.
