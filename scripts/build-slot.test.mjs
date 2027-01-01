@@ -433,6 +433,7 @@ describe('build-slot', () => {
         roomOf({ ...env, BUILD_SLOT_CPUSTAT: eight }),
         roomOf({ ...env, BUILD_SLOT_CPUSTAT: still }),
         roomOf({ ...env, ...noMemory, BUILD_SLOT_CPUSTAT: still }),
+        roomOf({ ...env, BUILD_MEM_FLOOR_GB: '0', BUILD_SLOT_CPUSTAT: nine }),
       ]);
       assert.deepEqual(results, [
         '0 2 cpu 9.0 of 16 cores idle, needs 12\n',
@@ -440,6 +441,7 @@ describe('build-slot', () => {
         '0 2 avail 14G < 18G\n', // a tie: the memory comes first
         '0 2 avail 14G < 18G\n',
         '3 ',
+        '0 2 cpu 9.0 of 16 cores idle, needs 12\n', // a run that needs no memory: only the CPU sets a limit
       ]);
     } finally {
       for (const cpu of cpus) cpu.stop();
@@ -475,6 +477,16 @@ describe('build-slot', () => {
     mkdirSync(bin);
     symlinkSync(which('bash'), join(bin, 'bash'));
     silent(spawnSync(SCRIPT, ['--room'], { env: { PATH: bin, HOME: dir }, encoding: 'utf8' }));
+  });
+
+  it('10g. WHEN bash cannot read a number THEN --room exits 3 and does not go on as a run', () => {
+    const { dir, env, meminfo } = fresh();
+    const missing = join(dir, 'missing');
+    writeFileSync(meminfo, 'MemAvailable: 0812345 kB\n'); // octal, and 8 is no octal digit
+
+    const r = call({ ...env, BUILD_SLOT_DIR: missing }, 3, '--room');
+
+    assert.deepEqual([r.status, r.stdout, r.stderr, existsSync(missing)], [3, '', '', false]);
   });
 });
 
@@ -639,6 +651,9 @@ describe('build-slot caps', { skip: !manager }, () => {
     writeFileSync(meminfo, meminfoText(21 * 1024, 65536)); // the reserve of 3 GB plus three normal caps, to the byte
     assert.equal(call(env, 4, '--room').stdout, '3 avail 21G < 27G\n');
     assert.equal(call(env, 4, SCRIPT, '--room').stdout, '2 avail 21G < 22G\n');
+
+    writeFileSync(meminfo, meminfoText(5 * 1024, 65536)); // more than one cap below what the reserve and the run still take
+    assert.equal(call({ ...env, BUILD_RESERVE_GB: '20' }, 4, '--room').stdout, '0 avail 5G < 26G\n');
   });
 
   it('16. WHEN a big run waits at the front THEN a later normal run does not pass it', async () => {

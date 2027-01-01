@@ -73,7 +73,8 @@ gap_ms=$(($(whole_or "${BUILD_GAP_S:-}" 5) * 1000))
 . "$(dirname "$0")/run-cap.sh"
 caps=off
 if caps_ready; then caps=on; fi
-if [ -n "$room" ]; then print_room; exit; fi
+# In a shell of its own: a number that bash cannot read would end only that one, and not go on below as a run.
+if [ -n "$room" ]; then (print_room) 2>/dev/null || exit 3; exit 0; fi
 
 job=
 pid=
