@@ -158,6 +158,9 @@ const NO_ROOM = ', and there is no room for one more: ';
 const ROOM = /^(\d+) (.+)\n$/; // what build-slot --room prints: how many more builds fit, and why not one more than that
 const ROOM_TIMEOUT_MS = 15_000; // it takes 5 to 6 s, to measure the CPU
 const ROOM_LOCK_TIMEOUT_MS = 30_000; // another board measures for 5 s and then starts its requests
+// A start that was killed leaves its lock, and another process can get its id. No start takes this long, and with a lock that
+// nobody gives back none would go above the limits again.
+const ROOM_LOCK_MAX_AGE_MS = 900_000;
 const MAX_NAMINGS = 2; // how often wait says that there is room for a request, until a start has judged it
 const FRESH_MS = 300_000; // a request that was started or woken so shortly before a measurement does not show there what it uses
 const WEIGHT_OPTIONS = new Map([['heavy', 'heavy'], ['native', 'native'], ['no-heavy', 'light']]);
@@ -441,17 +444,19 @@ function measureRoom() {
   if (!match) return undefined;
 
   const [, count, reason] = match;
-  const room = { count: Number(count), reason, at: Date.now(), isMeasured: true };
+  const room = { count: Number(count), reason, at: Date.now() };
 
   return room;
 }
+
+const toRoomLockPath = ({ dir }) => join(dirname(dir), '.room', 'lock');
 
 // Measures with the lock that all boards share, which withBoard gives back. Without it two boards could give away the same free
 // place: each would measure before the request of the other is on its board. A lock that stays taken is no room, and not a
 // failed measurement: start then notes the refusal, so that wait names the request later.
 function measureLocked(board) {
-  const lockPath = join(dirname(board.dir), '.room', 'lock');
-  const isLocked = tryStep(() => takeLock(lockPath, { timeoutMs: ROOM_LOCK_TIMEOUT_MS, what: 'the lock of the room' }));
+  const lockPath = toRoomLockPath(board);
+  const isLocked = tryStep(() => takeLock(lockPath, { timeoutMs: ROOM_LOCK_TIMEOUT_MS, maxAgeMs: ROOM_LOCK_MAX_AGE_MS, what: 'the lock of the room' }));
 
   if (!isLocked) return { count: 0, reason: 'another project starts requests', at: Date.now() };
 
@@ -521,9 +526,16 @@ function isGone(pid) {
   return false;
 }
 
+// Whether nobody holds the lock with this text any more.
+function isLeftBehind(path, holder, maxAgeMs) {
+  const madeAt = statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
+
+  return isGone(Number(holder)) || Date.now() - madeAt > maxAgeMs;
+}
+
 // Returns undefined once this process holds the lock, else the text of the lock: a process id, or nothing while its
 // holder is still writing it.
-function tryLock(path) {
+function tryLock(path, maxAgeMs) {
   try {
     writeInFolder(path, String(process.pid), 'wx');
 
@@ -536,7 +548,7 @@ function tryLock(path) {
 
   if (holder === '') return holder;
 
-  const isStale = isGone(Number(holder));
+  const isStale = isLeftBehind(path, holder, maxAgeMs);
 
   if (!isStale) return holder;
 
@@ -547,11 +559,11 @@ function tryLock(path) {
   return holder;
 }
 
-function takeLock(path, { timeoutMs = LOCK_TIMEOUT_MS, what = 'the board' } = {}) {
+function takeLock(path, { timeoutMs = LOCK_TIMEOUT_MS, maxAgeMs = Infinity, what = 'the board' } = {}) {
   const end = Date.now() + Number(process.env.DESK_LOCK_TIMEOUT_MS || timeoutMs);
 
   for (;;) {
-    const holder = tryLock(path);
+    const holder = tryLock(path, maxAgeMs);
 
     if (holder === undefined) return;
 
@@ -1493,15 +1505,13 @@ const toRoomKey = (slug) => `room ${slug}`; // in seen.json, as toAnswerKey
 
 // Notes for wait that start refused the request for lack of room, as the number of times that wait may still name it. Each naming
 // takes one. A start that fails before it has judged the request leaves the note, so wait names it again; but a start that fails
-// each time, as on a detached HEAD, ends that by itself. A measurement that failed, or a lock that stayed taken, tells nothing
-// about the room, so it gives no new namings.
+// each time, as on a detached HEAD, ends that by itself. A measurement that failed tells nothing, so it leaves the note too.
 function noteRoom({ slug }, obstacle, board) {
   const key = toRoomKey(slug);
   const isRefused = obstacle?.includes(NO_ROOM) === true;
-  const isUnknown = board.measured !== undefined && board.measured.room?.isMeasured !== true;
-  const isLeft = isUnknown && (isRefused ? board.seen[key] != null : obstacle !== undefined);
+  const isUnknown = obstacle !== undefined && board.measured !== undefined && !board.measured.room;
 
-  if (isLeft) return;
+  if (isUnknown) return;
   // A refusal is always written, because wait may have changed the note since the board was read.
   if (isRefused || board.seen[key] != null) saveSeen(board, { [key]: isRefused ? MAX_NAMINGS : null });
 }
@@ -3011,6 +3021,14 @@ function findRoomy(noted, sessions, board) {
   });
 }
 
+// Whether another command holds the lock of the room, as takeLock would find.
+function isRoomTaken(board) {
+  const path = toRoomLockPath(board);
+  const holder = readText(path);
+
+  return holder !== undefined && (holder === '' || !isLeftBehind(path, holder, ROOM_LOCK_MAX_AGE_MS));
+}
+
 // What wait takes for the room: the lower of its last two measurements, so that a short dip in the load does not end it.
 // Returns undefined, so that the fixed limits hold, while there are fewer or one of them failed.
 function toSteadyRoom(rooms) {
@@ -3099,7 +3117,8 @@ async function waitForChange(root, waiterPath, token) {
     board.readRoom = () => {
       isRoomNeeded = true;
 
-      return toSteadyRoom(rooms);
+      // A start would be refused now, so a name would only let the two call each other.
+      return isRoomTaken(board) ? undefined : toSteadyRoom(rooms);
     };
 
     failures += 1;

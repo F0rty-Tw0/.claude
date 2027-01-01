@@ -3,7 +3,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
+  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
+  utimesSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -4256,13 +4257,47 @@ childProcess.spawnSync = (command, args, options) => {
     assert.equal(roomNote(w), 2);
     assert.equal(readFileSync(join(w.home, '.room', 'lock'), 'utf8'), String(process.pid));
 
-    for (const left of [1, 0]) { // a lock that is never given back must not let wait and start call each other without end
-      assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
-      await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } });
-      assert.equal(roomNote(w), left);
-    }
-    assert.equal(await waitTwoRounds(w), 'replaced\n');
+    assert.equal(await waitTwoRounds(w), 'replaced\n'); // else the two would call each other until the lock is free
+    rmSync(join(w.home, '.room', 'lock'));
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
   });
+
+  it('a lock of the room that is 15 minutes old was left behind, also when its process id is in use', async () => {
+    const w = await refusedBoard();
+    const lock = join(w.home, '.room', 'lock');
+    mkdirSync(join(w.home, '.room'));
+    writeFileSync(lock, String(process.pid));
+    utimesSync(lock, new Date(), new Date(Date.now() - 16 * 60_000));
+    w.memory(8);
+
+    assert.equal((await w.desk(['wait'])).stdout, ROOM_LINE);
+    assert.deepEqual(await w.desk(['start'], { env: { DESK_LOCK_TIMEOUT_MS: '100' } }), { status: 0, stdout: 'started next [00000003]\n', stderr: '' });
+  });
+
+  for (const [name, save, line] of [
+    ['a kept answer', () => {}, 'abc: its kept answer can go out now\n'],
+    ['words that hold back a step', (w) => {
+      w.report('abc', 'done nothing');
+      writeBoard(w, w.board().map((row) => (row.slug === 'abc' ? { ...row, answer: undefined, hold: { text: 'wait', keptAt: minutesAgo(1) } } : row)));
+    }, 'abc: the words that hold back a step can go out now\n'],
+  ]) {
+    it(`wait does not name ${name} while another board holds the lock of the room`, async () => {
+      const w = await keptWorld({ state: 'done' });
+      const lock = join(w.home, '.room', 'lock');
+      await save(w);
+      await w.desk(['status']);
+      w.memory(20);
+      mkdirSync(join(w.home, '.room'));
+      writeFileSync(lock, String(process.pid));
+      const waiting = w.desk(['wait'], { env: preload(w, spyRoom()) });
+      await until(() => measurementsOf(w) >= 4); // it takes two to name a request
+      endWait(w);
+      assert.equal((await waiting).stdout, 'replaced\n');
+
+      rmSync(lock);
+      assert.equal((await w.desk(['wait'])).stdout, line);
+    });
+  }
 
   it('a request counts as fresh by its age at the measurement, not at the end of a long start', async () => {
     const w = await busyBoard();
