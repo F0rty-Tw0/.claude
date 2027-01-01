@@ -55,8 +55,8 @@
 //   process; an answer wakes the session again.
 // One board folder per repo, shared by its subfolders and linked worktrees: ~/.claude/local/desk/<name>-<hash>/ with
 // board.json (rows in queue order), seen.json (the state last shown per slug, with the question of a waiting one, and per
-// `answer <slug>` the kept answer that wait has named, and `room <slug>` for one that start refused for want of room: true, or
-// `named` once wait has said that there is room), waiter (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
+// `answer <slug>` the kept answer that wait has named, and `room <slug>` for one that start refused for want of room, as how
+// often wait may still say that there is room), waiter (token of the newest wait), lock (process id of the add, start, edit, cancel, answer, agree or decide that runs now, or of
 // a wait that closes sessions; status and report take no lock), agreement.json (the standing yes, if there is one; workers read it
 // before each push and merge), decide.json (the deciding words, if there are any; workers read it before each decision),
 // holds/<slug>.md (words that hold back a step and are still on their way), repairs.json (the user's word that lets the chat add repairs, if there is one),
@@ -158,6 +158,7 @@ const NO_ROOM = ', and there is no room for one more: ';
 const ROOM = /^(\d+) (.+)\n$/; // what build-slot --room prints: how many more builds fit, and why not one more than that
 const ROOM_TIMEOUT_MS = 15_000; // it takes 5 to 6 s, to measure the CPU
 const ROOM_LOCK_TIMEOUT_MS = 30_000; // another board measures for 5 s and then starts its requests
+const MAX_NAMINGS = 2; // how often wait says that there is room for a request, until a start has judged it
 const FRESH_MS = 300_000; // a request that was started or woken so shortly before a measurement does not show there what it uses
 const WEIGHT_OPTIONS = new Map([['heavy', 'heavy'], ['native', 'native'], ['no-heavy', 'light']]);
 const WEIGHT_FIELDS = new Map([
@@ -440,17 +441,17 @@ function measureRoom() {
   if (!match) return undefined;
 
   const [, count, reason] = match;
-  const room = { count: Number(count), reason, at: Date.now() };
+  const room = { count: Number(count), reason, at: Date.now(), isMeasured: true };
 
   return room;
 }
 
 // Measures with the lock that all boards share, which withBoard gives back. Without it two boards could give away the same free
-// place: each would measure before the request of the other is on its board. A lock that stays taken is no room, and no failure:
-// start then notes the refusal, so that wait names the request later.
+// place: each would measure before the request of the other is on its board. A lock that stays taken is no room, and not a
+// failed measurement: start then notes the refusal, so that wait names the request later.
 function measureLocked(board) {
   const lockPath = join(dirname(board.dir), '.room', 'lock');
-  const isLocked = tryStep(() => takeLock(lockPath, ROOM_LOCK_TIMEOUT_MS));
+  const isLocked = tryStep(() => takeLock(lockPath, { timeoutMs: ROOM_LOCK_TIMEOUT_MS, what: 'the lock of the room' }));
 
   if (!isLocked) return { count: 0, reason: 'another project starts requests', at: Date.now() };
 
@@ -546,7 +547,7 @@ function tryLock(path) {
   return holder;
 }
 
-function takeLock(path, timeoutMs = LOCK_TIMEOUT_MS) {
+function takeLock(path, { timeoutMs = LOCK_TIMEOUT_MS, what = 'the board' } = {}) {
   const end = Date.now() + Number(process.env.DESK_LOCK_TIMEOUT_MS || timeoutMs);
 
   for (;;) {
@@ -559,7 +560,7 @@ function takeLock(path, timeoutMs = LOCK_TIMEOUT_MS) {
     if (now > end) {
       const name = holder || 'unknown';
 
-      throw new Error(`process ${name} holds the board; if that is no desk command, delete ${path}`);
+      throw new Error(`process ${name} holds ${what}; if that is no desk command, delete ${path}`);
     }
 
     sleep(LOCK_POLL_MS);
@@ -1490,26 +1491,29 @@ function readRunning(elsewhere, sessions, board) {
 
 const toRoomKey = (slug) => `room ${slug}`; // in seen.json, as toAnswerKey
 
-// Notes for wait whether start refused the request for lack of room. The refusal is always written, because wait may have
-// changed the note since the board was read; only start sets one, so without one there is nothing to clear. A measurement that
-// failed tells nothing, so the note stays.
+// Notes for wait that start refused the request for lack of room, as the number of times that wait may still name it. Each naming
+// takes one. A start that fails before it has judged the request leaves the note, so wait names it again; but a start that fails
+// each time, as on a detached HEAD, ends that by itself. A measurement that failed, or a lock that stayed taken, tells nothing
+// about the room, so it gives no new namings.
 function noteRoom({ slug }, obstacle, board) {
   const key = toRoomKey(slug);
   const isRefused = obstacle?.includes(NO_ROOM) === true;
-  const isUnknown = obstacle !== undefined && board.measured !== undefined && !board.measured.room;
+  const isUnknown = board.measured !== undefined && board.measured.room?.isMeasured !== true;
+  const isLeft = isUnknown && (isRefused ? board.seen[key] != null : obstacle !== undefined);
 
-  if (isRefused || (board.seen[key] && !isUnknown)) saveSeen(board, { [key]: isRefused ? true : null });
+  if (isLeft) return;
+  // A refusal is always written, because wait may have changed the note since the board was read.
+  if (isRefused || board.seen[key] != null) saveSeen(board, { [key]: isRefused ? MAX_NAMINGS : null });
 }
 
 const canWaitForRoom = ({ slug, stored }, board) => stored === 'queued' || (stored === 'started' && readReport(slug, board)?.kind === 'parked');
 const findNoted = (board) => board.rows.filter(({ slug }) => board.seen[toRoomKey(slug)]);
 
-// Makes a note that wait has named count again, for a start that fails before it comes to the request. A request can leave the
-// queue or its park another way, such as by an answer: then its note goes, or it would count when it parks again.
-function renewNotes(board) {
-  const notes = findNoted(board).map((row) => [toRoomKey(row.slug), canWaitForRoom(row, board) ? true : null]);
+// A request can leave the queue or its park another way, such as by an answer. Its note must not count when it parks again.
+function dropOldNotes(board) {
+  const old = findNoted(board).filter((row) => !canWaitForRoom(row, board));
 
-  if (notes.length > 0) saveSeen(board, Object.fromEntries(notes));
+  if (old.length > 0) saveSeen(board, Object.fromEntries(old.map(({ slug }) => [toRoomKey(slug), null])));
 }
 
 // Counts for startQueued. A session that was just launched may not be in the list yet.
@@ -1535,14 +1539,9 @@ function startQueued(board) {
 
   const pushTargets = { target, branches: readProtectedBranches(target, board.root) };
   const launched = new Set();
-  const failures = [];
   let work = readQueueWork(launched, board);
 
   for (const row of queued) {
-    // What stopped one launch mostly stops the next one too, so that ends the start. Only a noted request still gets its turn:
-    // wait may have named it, and with its note left as it is the two would call each other for as long as the launch fails.
-    if (failures.length > 0 && !board.seen[toRoomKey(row.slug)]) continue;
-
     const { measured } = board;
     let obstacle = findObstacle(row, work.running, work.heavyElsewhere, board);
 
@@ -1558,19 +1557,13 @@ function startQueued(board) {
       continue;
     }
 
-    try {
-      const sessionId8 = launchRow(row, pushTargets, board);
+    const sessionId8 = launchRow(row, pushTargets, board);
 
-      launched.add(row.slug);
-      work.running.push({ ...row, state: 'working' });
-      spareDaemon();
-      process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
-    } catch (error) {
-      failures.push(error.message);
-    }
+    spareDaemon();
+    launched.add(row.slug);
+    work.running.push({ ...row, state: 'working' });
+    process.stdout.write(`started ${row.slug} [${sessionId8}]\n`);
   }
-
-  if (failures.length > 0) throw new Error(failures.join('\ndesk: '));
 }
 
 function start(args) {
@@ -1580,7 +1573,7 @@ function start(args) {
   withBoard(findRoot(), (board) => {
     sendKept(board); // before the queue: these requests are further than the queued ones
     sendHolds(board); // after the answers, which take these words along; until then the file of the hold stops the step
-    renewNotes(board); // after the answers, which can have ended a park
+    dropOldNotes(board);
     wakeParked(board);
     startQueued(board);
   });
@@ -2689,9 +2682,9 @@ function wakeParked(board) {
       return { session: found, isLeft: isAsleep, obstacle: isAsleep ? findParkObstacle(row, report, sessions, board) : undefined };
     });
 
-    noteRoom(row, obstacle, board);
+    if (!isLeft) continue; // the note stays too: the session may only be awake for a moment
 
-    if (!isLeft) continue;
+    noteRoom(row, obstacle, board);
 
     if (obstacle) {
       process.stdout.write(`${slug}: ${obstacle}\n`);
@@ -3098,7 +3091,7 @@ async function waitForChange(root, waiterPath, token) {
   while (!isReplaced()) {
     const board = openBoard(root);
     const rows = board.rows.filter((row) => row.stored !== 'cancelled');
-    const noted = findNoted(board).filter((row) => board.seen[toRoomKey(row.slug)] === true && canWaitForRoom(row, board));
+    const noted = findNoted(board).filter((row) => canWaitForRoom(row, board));
     const { sessions, error } = trySessions(rows, noted.length > 0);
     let isRoomNeeded = false;
 
@@ -3140,7 +3133,7 @@ async function waitForChange(root, waiterPath, token) {
       const namedHolds = Object.fromEntries(holds.map(({ slug, hold: { keptAt } }) => [toHoldKey(slug), keptAt]));
 
       const roomLines = roomy.map(({ slug }) => `${slug}: there is room for it now`);
-      const namedRooms = Object.fromEntries(roomy.map(({ slug }) => [toRoomKey(slug), 'named']));
+      const namedRooms = Object.fromEntries(roomy.map(({ slug }) => [toRoomKey(slug), board.seen[toRoomKey(slug)] - 1]));
 
       saveSeen(board, { ...toSeen(changed), ...named, ...namedHolds, ...namedRooms });
 
