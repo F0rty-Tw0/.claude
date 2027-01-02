@@ -478,7 +478,7 @@ Uses word-boundary matching (`\bnul\b`) so it won't affect `null`, `nulcheck.log
 
 ### Main Chat Rules (`hooks/main-chat.js`)
 
-A `SessionStart` hook that puts `MAIN-CHAT.md` in the context of the chat that talks to you, at a start, a `/clear` and a compaction. Subagents don't get it, so they start about 3,300 tokens lighter. Rules every agent needs go in `AGENTS.md`; rules only the main chat can use go in `MAIN-CHAT.md`. The text is split into parts under 9,000 characters, one hook command per part; `hooks/main-chat.test.mjs` fails when a part is missing from `settings.json`.
+A `SessionStart` hook that puts `MAIN-CHAT.md` in the context of the chat that talks to you, at a start, a `/clear` and a compaction. Subagents don't get it, so they start about 3,300 tokens lighter. Rules every agent needs go in `AGENTS.md`; rules only the main chat can use go in `MAIN-CHAT.md`. The text is split into parts under 9,000 characters, one hook command per part; `hooks/main-chat.test.mjs` fails when a part is missing from `settings.json`. In a chat in `~/.claude` itself it also says when `state/harness-problems.md` has rows older than a week.
 
 ### RTK
 

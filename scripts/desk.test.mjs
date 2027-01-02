@@ -6112,7 +6112,7 @@ describe('orchestrator role', () => {
     assert.deepEqual(places.toSorted((a, b) => a - b), places);
   });
   it('stays short, because its cases belong in the script', () => {
-    assert.ok(body.split(/\s+/).length < 5300, String(body.split(/\s+/).length));
+    assert.ok(body.split(/\s+/).length < 5450, String(body.split(/\s+/).length));
   });
 
   // Each rule with the few words that carry it. A sentence around them may change.
@@ -6125,6 +6125,7 @@ describe('orchestrator role', () => {
       "in the user's own words", 'The chat put this after <slug>, because both touch <files>.', '`Context from the chat:`',
       'In doubt, `--heavy`', 'it keeps its name and its place', 'set `--heavy` before you send the answer', 'ends with that line', 'Above 24 hours',
       'does not wait for the user at the spec or the plan',
+      'Above about 10 pull requests, split', 'more than 100 open rows', '-SIGNOFFS.md',
     ],
     'Repairs that you add yourself': [
       "Without the user's permission you only offer", 'lose work, give a wrong result or leak data', '`--repair <slug of the report>`',
@@ -6138,6 +6139,7 @@ describe('orchestrator role', () => {
       'a letter alone, or a letter with yes, means its advised option, also for a merge', 'a yes is yes and a no is no, whatever the advice says',
       'with `--hold` to each request they could belong to',
       'never answers a question that this line left out', 'could belong to more than one request', 'what you understood, with the name of the option',
+      "the question's own text",
     ],
     'Sending an answer': [
       'never with the Read tool', 'Never print a report only to get an id for older words', 'Never answer for the user', "the user's own words for this request, unchanged",
@@ -6169,7 +6171,7 @@ describe('orchestrator role', () => {
     'Small steps': [
       'one of three things in this folder', 'never ask, and never tell the user to run it', 'no option, no variable, no `$(`', 'an update of `~/.claude`', 'nothing that git tracks and no `.env`',
     ],
-    'What you never do': ['Never investigate, plan, edit or test', 'never write there', 'Cancel only what the user chose'],
+    'What you never do': ['the count of open rows before a bug hunt', 'Never investigate, plan, edit or test', 'never write there', 'Cancel only what the user chose'],
     Handoff: ['reads `nothing`', 'is asked once more, never sent on', 'requests that the user wants to keep on the board', 'a standing yes that you ended only for now'],
   };
 

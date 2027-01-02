@@ -125,6 +125,9 @@ const done = [];
 const failed = [];
 const stopped = [];
 const skipped = [];
+// The first task that returned BLOCKED. What blocks one agent (a folder it may not enter) mostly blocks the next too, so
+// nothing new starts after it (on 31 Dec 2026 ten agents were refused the same way, one after the other).
+let blockedId;
 
 const scratchName = (id, role, round) => `${id.replace(/[^A-Za-z0-9._-]/g, '-')}-${role}-${round}`;
 
@@ -221,6 +224,8 @@ const stop = (stage) => ({ kind: 'stopped', stage });
 
 const failure = (stage, reason, log) => ({ kind: 'failed', stage, reason, log });
 
+const unfinished = (stage, status, reason) => ({ ...failure(stage, reason, null), isBlocked: status === 'BLOCKED' });
+
 async function runTask(task, at) {
   const id = task.id;
   at.stage = 'impl';
@@ -228,7 +233,7 @@ async function runTask(task, at) {
   if (isolated) implOpts.isolation = 'worktree';
   const impl = await agent(prompt(task.expectedMin, scratchName(id, 'impl', 0), implText(task)), implOpts);
   if (impl === null) return stop('impl');
-  if (impl.status !== 'DONE') return failure('impl', `impl returned ${impl.status}: ${impl.summary}`, null);
+  if (impl.status !== 'DONE') return unfinished('impl', impl.status, `impl returned ${impl.status}: ${impl.summary}`);
   const unsafe = unsafeImpl(impl);
   if (unsafe) return failure('impl', unsafe, null);
   let head = impl;
@@ -262,7 +267,7 @@ async function runTask(task, at) {
     if (isolated) fixOpts.isolation = 'worktree';
     const fixed = await agent(prompt(task.expectedMin, scratchName(id, 'fix', round + 1), fixText(task, head, trouble.text, round + 1)), fixOpts);
     if (fixed === null) return stop('fix');
-    if (fixed.status !== 'DONE') return failure('fix', `fix returned ${fixed.status}`, null);
+    if (fixed.status !== 'DONE') return unfinished('fix', fixed.status, `fix returned ${fixed.status}`);
     const next = isolated ? fixed : { ...fixed, branch: head.branch, workdir: head.workdir };
     const badFix = unsafeImpl(next) ?? (isolated ? lostFix(next, head, round + 1, trouble.stage) : null);
     if (badFix) return failure('fix', badFix, null);
@@ -281,6 +286,7 @@ function settle(task, outcome) {
     stopped.push(id);
     log(`lane: stopped ${id} at ${outcome.stage} (agent returned null)`);
   } else {
+    if (outcome.isBlocked) blockedId ??= id;
     failed.push({ id, stage: outcome.stage, reason: outcome.reason, log: outcome.log });
     log(`lane: failed ${id} at ${outcome.stage}: ${outcome.reason}`);
   }
@@ -296,7 +302,7 @@ function start(task) {
 function skipBlocked() {
   for (const task of order) {
     if (state.get(task.id) !== 'pending') continue;
-    const because = (task.needs ?? []).find((need) => BAD.includes(state.get(need)));
+    const because = (task.needs ?? []).find((need) => BAD.includes(state.get(need))) ?? blockedId;
     if (because === undefined) continue;
     state.set(task.id, 'skipped');
     skipped.push({ id: task.id, because });
