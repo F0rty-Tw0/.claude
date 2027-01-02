@@ -1,7 +1,7 @@
 // Run: node --test hooks/main-chat.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,8 +15,8 @@ const read = (file) => readFileSync(join(REPO, file), 'utf8');
 const settings = JSON.parse(read('settings.json'));
 const rules = read('MAIN-CHAT.md');
 
-function contextOf(script, part, env = {}) {
-  const { stdout, status } = spawnSync(process.execPath, [script, String(part)], { encoding: 'utf8', env: { ...process.env, ...env } });
+function contextOf(script, part, env = {}, input = '') {
+  const { stdout, status } = spawnSync(process.execPath, [script, String(part)], { encoding: 'utf8', input, env: { ...process.env, ...env } });
   assert.equal(status, 0);
 
   if (!stdout) return '';
@@ -72,6 +72,36 @@ describe('main chat rules', () => {
       copyFileSync(join(REPO, 'hooks/main-chat.js'), join(root, 'hooks/main-chat.js'));
       assert.match(contextOf(join(root, 'hooks/main-chat.js'), 0), /^The main chat rules did not load \(ENOENT.*Tell the user\.$/);
       assert.equal(contextOf(join(root, 'hooks/main-chat.js'), 1), '');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('WHEN the problem log has a row older than 7 days THEN a chat in this folder is told so, and no other', () => {
+    const root = mkdtempSync(join(tmpdir(), 'main-chat-'));
+    const log = join(root, 'state/harness-problems.md');
+    const dayBefore = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const row = (date) => `${date} · repo · what broke · what was done\n`;
+    const [old, fresh] = [dayBefore(9), dayBefore(2)];
+    const reminder = (rows) => `\n\nThe problem log has ${rows} rows, the oldest from ${old}. Offer the user once to go through them with skill:wrap-up.`;
+    const here = JSON.stringify({ cwd: root });
+    const cases = [
+      ['an old and a new row', row(fresh) + row(old), here, reminder(2)],
+      ['a row without a date', `no date · repo\n${row(old)}${row(fresh)}`, here, reminder(2)],
+      ['only new rows', row(fresh), here, ''],
+      ['no log', null, here, ''],
+      ['a subfolder', row(old), JSON.stringify({ cwd: join(root, 'hooks') }), ''],
+      ['no input', row(old), '', ''],
+    ];
+    try {
+      for (const folder of ['hooks', 'state']) mkdirSync(join(root, folder));
+      copyFileSync(join(REPO, 'hooks/main-chat.js'), join(root, 'hooks/main-chat.js'));
+      writeFileSync(join(root, 'MAIN-CHAT.md'), '# Rules\n');
+      for (const [name, text, input, line] of cases) {
+        rmSync(log, { force: true });
+        if (text !== null) writeFileSync(log, text);
+        assert.equal(contextOf(join(root, 'hooks/main-chat.js'), 0, {}, input), `# Rules\n${line}`, name);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
