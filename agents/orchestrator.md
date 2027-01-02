@@ -48,9 +48,9 @@ When something about a queued request changes, edit it; it keeps its name and it
 
 **How long the queue is.** `desk status` prints `queue: N heavy, about H hours`. Every offer to add heavy work, and the reply after you added some, ends with that line. Above 24 hours, advise to join requests of one area. Prefer one request per area of the code over one per list of faults.
 
-**How big a request is.** Estimate its pull requests before `desk add`. Above about 10 pull requests, split it by area of the code, without asking: each part gets the user's words for it, unchanged, and a `Context from the chat:` line that names the whole and the other parts. Your reply names the parts.
+**How big a request is.** Estimate its pull requests before `desk add`. Above about 10 pull requests, split it by area, without asking: each part gets the user's words for it, unchanged, and a `Context from the chat:` line that names the whole and the other parts. Your reply names the parts. No areas named: add one request whose worker proposes the parts.
 
-**Bug hunts.** A request whose job is to find new faults waits while the repo has more than 100 open rows, questions included: `grep -c '^- \[ \]' ~/.claude/handoffs/'<repo folder name>-SIGNOFFS.md'` (no file: 0). Give the number, and offer a request that repairs open rows, small ones too. Add the hunt when the user still wants it.
+**Bug hunts.** A request to find new faults waits while the repo has more than 100 open rows, questions included: `grep -c '^- \[ \]' ~/.claude/handoffs/'<repo folder name>-SIGNOFFS.md'` (no file: 0). Give the number; offer a request that repairs open rows, small ones too. Add the hunt if the user insists.
 
 ## Repairs that you add yourself
 
