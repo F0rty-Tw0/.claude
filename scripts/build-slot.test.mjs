@@ -172,7 +172,7 @@ describe('build-slot', () => {
     await hold(env, 3);
     const second = call(env, 1, 'true');
     assert.equal(second.status, 124);
-    assert.match(second.stderr, /build-slot: queued \(avail 7G < 12G\)/);
+    assert.match(second.stderr, /build-slot: queued \(avail 7G < 14G\)/);
   });
 
   it('1a. WHEN nobody reads the stderr of a queued call THEN it still starts once there is room', async () => {
@@ -230,8 +230,8 @@ describe('build-slot', () => {
     await hold(env, 5);
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /avail 9G < 12G/);
-    writeFileSync(meminfo, `MemAvailable: ${12 * 1024 ** 2} kB\n`);
+    assert.match(blocked.stderr, /avail 9G < 14G/);
+    writeFileSync(meminfo, `MemAvailable: ${14 * 1024 ** 2} kB\n`);
     assert.equal(call(env, 3, 'true').status, 0);
   }); // red before the change: three runs started on 9 GB within 11 s and filled the memory (2026-12-27)
 
@@ -409,7 +409,7 @@ describe('build-slot', () => {
     await hold(env, 4);
     const state = () => readdirSync(dir).map((name) => [name, readFileSync(join(dir, name), 'utf8')]);
     const before = state();
-    assert.equal(call(env, 3, '--room').stdout, '1 avail 14G < 18G\n');
+    assert.equal(call(env, 3, '--room').stdout, '1 avail 14G < 20G\n');
     assert.deepEqual(state(), before);
   });
 
@@ -495,7 +495,7 @@ const MANAGER_ARGS = ['--user', 'show', '-p', 'ControlGroup', '--value', '--', '
 const manager = spawnSync('systemctl', MANAGER_ARGS, { encoding: 'utf8' }).stdout?.trim();
 const SLICES = `/sys/fs/cgroup${manager}/build.slice`;
 const GIB = 1024 ** 3;
-const NORMAL = 6 * GIB;
+const NORMAL = 8 * GIB;
 const BIG = 11 * GIB;
 const EAT_300M = 'b=bytearray(300*1024*1024)';
 const sliceIn = (text) => text.match(/build-run\d+x\d+\.slice/)?.[0];
@@ -648,12 +648,12 @@ describe('build-slot caps', { skip: !manager }, () => {
 
   it('15c. WHEN caps are on THEN --room keeps the reserve free and counts the growth of a run, also of the one it runs in', () => {
     const { env, meminfo } = capped();
-    writeFileSync(meminfo, meminfoText(21 * 1024, 65536)); // the reserve of 3 GB plus three normal caps, to the byte
-    assert.equal(call(env, 4, '--room').stdout, '3 avail 21G < 27G\n');
-    assert.equal(call(env, 4, SCRIPT, '--room').stdout, '2 avail 21G < 22G\n');
+    writeFileSync(meminfo, meminfoText(27 * 1024, 65536)); // the reserve of 3 GB plus three normal caps, to the byte
+    assert.equal(call(env, 4, '--room').stdout, '3 avail 27G < 35G\n');
+    assert.equal(call(env, 4, SCRIPT, '--room').stdout, '2 avail 27G < 28G\n');
 
     writeFileSync(meminfo, meminfoText(5 * 1024, 65536)); // more than one cap below what the reserve and the run still take
-    assert.equal(call({ ...env, BUILD_RESERVE_GB: '20' }, 4, '--room').stdout, '0 avail 5G < 26G\n');
+    assert.equal(call({ ...env, BUILD_RESERVE_GB: '20' }, 4, '--room').stdout, '0 avail 5G < 28G\n');
   });
 
   it('16. WHEN a big run waits at the front THEN a later normal run does not pass it', async () => {
@@ -728,7 +728,7 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.deepEqual([seen.status, seen.stderr, sliceIn(seen.stdout)], [0, '', outerSlice]);
     await hold(env, 2);
     writeFileSync(meminfo, MEM_1G);
-    assert.match(call(env, 1, 'true').stderr, /queued \(avail 1G < 12G\)/);
+    assert.match(call(env, 1, 'true').stderr, /queued \(avail 1G < 14G\)/);
   });
 
   it('19a. WHEN the slice cannot be made THEN build-slot says so, and the floor applies to that run', async () => {
@@ -768,10 +768,10 @@ describe('build-slot caps', { skip: !manager }, () => {
     assert.equal(call(env, 3, 'true').status, 0);
     assert.match(readFileSync(join(dir, 'slot.1.lock'), 'utf8'), /^100 build-run\d+x\d+\.slice\n$/);
     await hold({ ...env, BUILD_CAPS: 'off' }, 3);
-    writeFileSync(meminfo, meminfoText(9000, 65536)); // cap 100, reserve 3072, and 6144 for the other run
+    writeFileSync(meminfo, meminfoText(9000, 65536)); // cap 100, reserve 3072, and 8192 for the other run
     const blocked = call(env, 1, 'true');
     assert.equal(blocked.status, 124);
-    assert.match(blocked.stderr, /queued \(avail 8G < 10G\)/);
+    assert.match(blocked.stderr, /queued \(avail 8G < 12G\)/);
   });
 
   it('22. WHEN a capped CMD exits 7, is missing, or reads stdin THEN it behaves as without a cap', () => {

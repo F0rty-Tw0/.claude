@@ -4,7 +4,7 @@
 # leave (also for `build-slot --room`), and the hold of the newest run when memory gets tight.
 # A run gets its own slice, build-run<pid>x<start in ms>.slice, below build.slice. Everything CMD starts counts
 # toward its MemoryMax, so a run that grows too large kills only itself. No dash after "run": a dash means a child slice.
-NORMAL_CAP_MB=6144
+NORMAL_CAP_MB=8192 # a first incremental build of the seamboard tests takes up to 6.8 GB
 BIG_CAP_MB=11264
 slices= # cgroup folder of build.slice
 slice=  # slice of this run, from its reservation until it runs without a cap

@@ -191,7 +191,8 @@ describe('CLAUDE.md CPU-heavy runs (H)', () => {
   });
 
   test('each run has a hard memory cap, and the cap line says what to do next', () => {
-    assert.ok(read('CLAUDE.md').includes('Each run gets a hard memory cap of 6 GB, or 11 GB for a big one (cargo `--workspace` or three or more `-p`, `nx`, `turbo`). After the line "hit its hard cap" (out of memory, not a test failure), run fewer packages at once or put `RUN_SIZE=big` in front of the command: `RUN_SIZE=big ~/.claude/scripts/cpu-lock gate <cmd>`.'));
+    assert.ok(read('CLAUDE.md').includes('Each run gets a hard memory cap of 8 GB, or 11 GB for a big one (cargo `--workspace` or three or more `-p`, `nx`, `turbo`). After the line "hit its hard cap" (out of memory, not a test failure), run fewer packages at once or put `RUN_SIZE=big` in front of the command: `RUN_SIZE=big ~/.claude/scripts/cpu-lock gate <cmd>`.'));
+    assert.ok(read('CLAUDE.md').includes('or its cap when it has none (so 11 GB, or 14 GB for a big one)'));
   });
 });
 

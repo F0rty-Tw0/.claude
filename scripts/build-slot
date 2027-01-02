@@ -13,7 +13,7 @@
 # build-slot --room: runs nothing and writes nothing; prints how many more normal runs would fit now and why one more than
 # that would not, such as `3 avail 23G < 27G`. Takes 5 s, to measure the CPU. Exit 3, without a word: no memory or CPU
 # number, or no flock. The desk asks it before it starts one more heavy request.
-#   RUN_SIZE            normal (6 GB) or big (11 GB); default: a rule on the words of CMD
+#   RUN_SIZE            normal (8 GB) or big (11 GB); default: a rule on the words of CMD
 #   BUILD_CAP_MB        cap of this run, instead of the one of its size
 #   BUILD_RESERVE_GB    MemAvailable to leave free (default 3)
 #   BUILD_HOLD_GB       MemAvailable under which the newest run goes on hold (default 2)
