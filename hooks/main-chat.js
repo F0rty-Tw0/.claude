@@ -44,6 +44,7 @@ function rulesPart(index) {
 function problemReminder() {
   try {
     // Not only for a terminal: asking this also keeps the read below from waiting on a pipe that nobody closes.
+    // The price: input that comes late means no reminder.
     if (process.stdin.isTTY) return '';
     const { cwd } = JSON.parse(fs.readFileSync(0, 'utf8'));
     if (fs.realpathSync(cwd) !== fs.realpathSync(ROOT)) return '';
