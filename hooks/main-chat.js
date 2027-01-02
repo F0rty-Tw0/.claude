@@ -43,6 +43,7 @@ function rulesPart(index) {
 // A missing log, no input or a broken one must not cost the chat its rules, so every error means no reminder.
 function problemReminder() {
   try {
+    // Not only for a terminal: asking this also keeps the read below from waiting on a pipe that nobody closes.
     if (process.stdin.isTTY) return '';
     const { cwd } = JSON.parse(fs.readFileSync(0, 'utf8'));
     if (fs.realpathSync(cwd) !== fs.realpathSync(ROOT)) return '';

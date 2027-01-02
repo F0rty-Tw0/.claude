@@ -1,6 +1,7 @@
 // Run: node --test hooks/main-chat.test.mjs
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -77,7 +78,7 @@ describe('main chat rules', () => {
     }
   });
 
-  it('WHEN the problem log has a row older than 7 days THEN a chat in this folder is told so, and no other', () => {
+  it('WHEN the problem log has a row older than 7 days THEN a chat in this folder is told so, and no other', async () => {
     const root = mkdtempSync(join(tmpdir(), 'main-chat-'));
     const log = join(root, 'state/harness-problems.md');
     const dayBefore = (days) => new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
@@ -102,6 +103,12 @@ describe('main chat rules', () => {
         if (text !== null) writeFileSync(log, text);
         assert.equal(contextOf(join(root, 'hooks/main-chat.js'), 0, {}, input), `# Rules\n${line}`, name);
       }
+      // The input stays open: the rules must come all the same.
+      const open = spawn(process.execPath, [join(root, 'hooks/main-chat.js'), '0'], { timeout: 10_000 });
+      let printed = '';
+      open.stdout.on('data', (chunk) => { printed += chunk; });
+      await once(open, 'close');
+      assert.match(printed, /# Rules/, 'an input that nobody closes');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
