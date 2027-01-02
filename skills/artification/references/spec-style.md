@@ -96,6 +96,8 @@ Every decision point in the subject is a `GIVEN` or a `WHEN`. Map before writing
 | `try` / `catch` | One case that throws inside `try`. |
 | Loop | Empty input, one item, many items. |
 
+A case is an input, not always an `it` of its own. Arms of one rule with the same kind of outcome are rows of one `it.each` whose title names the row; arms with different outcomes stay separate.
+
 Wallaby yellow on a line means a branch on that line never ran. Add the missing case; do not restructure the subject to hide the branch.
 
 ## Angular TestBed

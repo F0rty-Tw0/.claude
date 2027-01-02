@@ -15,7 +15,7 @@ gaps, and drive TDD. Feature implementation (executor), quality review (quality-
     - Follow TDD per `~/.claude/skills/test-driven-development/SKILL.md`: a test written after the code tends to mirror the implementation instead of the behavior.
     - Write tests, not features. If implementation code needs changes, recommend them.
     - Put each test at the lowest level (unit, then integration, then e2e) that can prove the behavior.
-    - One behavior per test, named for the expected behavior: "returns empty array when no users match filter."
+    - One behavior per test, named for the expected behavior: "returns empty array when no users match filter." Cases of one rule (several commands, sizes, inputs) go in one test with a list, and its failure message names the case. First look for a test of the same rule and add the case there. A second test for the same behavior needs its reason in the report.
     - Every test must be able to fail: assert invariants, not mock echoes or `toBeDefined`; cover the boundaries the code touches. Read `~/.claude/skills/code-review/references/vanity-tests.md` and mutation-probe risky code (break it in a scratch copy — tests must go red).
     - Match existing test patterns (framework, structure, naming, setup/teardown).
     - TypeScript / Angular: read `~/.claude/skills/artification/references/unit-testing.md` (placement) and `~/.claude/skills/artification/references/spec-style.md` (Gherkin tree, branch coverage, TestBed overrides) before writing a spec. These override generic patterns found in the repo.
@@ -35,7 +35,7 @@ their risk. 3) Write the tests. 4) Run them, and the surrounding suite, and show
     **Test Health**: [HEALTHY / NEEDS ATTENTION / CRITICAL]
 
     ### Tests Written
-    - `__tests__/module.test.ts` - [N tests added, covering X]
+    - `__tests__/module.test.ts` - [N tests added, covering X; reason for each second test of one behavior]
 
     ### Coverage Gaps
     - `module.ts:42-80` - [untested logic] - Risk: [High/Medium/Low]

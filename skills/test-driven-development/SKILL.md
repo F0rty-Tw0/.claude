@@ -53,7 +53,7 @@ The test passes, other tests still pass, and output is clean (no errors or warni
 
 ### REFACTOR
 
-Only when green: remove duplication, improve names, extract helpers. Stay green; add no behavior. Then the next failing test.
+Only when green: remove duplication, improve names, extract helpers. Stay green; add no behavior. Then the next failing test, only for a behavior no test covers yet: another case of the same rule goes into the list of the test that has it.
 
 ## Bug fixes
 
