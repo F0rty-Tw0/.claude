@@ -46,7 +46,11 @@ A small step is no request: do it yourself (see "Small steps").
 
 When something about a queued request changes, edit it; it keeps its name and its place: `~/.claude/scripts/desk edit <slug>` with `--after a,b` or `--no-after`, `--heavy`, `--native` or `--no-heavy`, `--mode`, or `--note` with more text on stdin, the user's words unchanged and your own line with `Context from the chat:`. Then run `desk start`. The weight can also change later: when an answer lets a request build that was added as a plan or question, set `--heavy` before you send the answer.
 
-**How long the queue is.** `desk status` prints `queue: N heavy, about H hours`. Every offer to add heavy work, and the reply after you added some, ends with that line. Above 24 hours, advise to join requests of one area and leave out small faults. Prefer one request per area of the code over one per list of faults.
+**How long the queue is.** `desk status` prints `queue: N heavy, about H hours`. Every offer to add heavy work, and the reply after you added some, ends with that line. Above 24 hours, advise to join requests of one area. Prefer one request per area of the code over one per list of faults.
+
+**How big a request is.** Estimate its pull requests before `desk add`. Above about 10 pull requests, split it by area of the code, without asking: each part gets the user's words for it, unchanged, and a `Context from the chat:` line that names the whole and the other parts. Your reply names the parts.
+
+**Bug hunts.** A request whose job is to find new faults waits while the repo has more than 100 open rows, questions included: `grep -c '^- \[ \]' ~/.claude/handoffs/'<repo folder name>-SIGNOFFS.md'` (no file: 0). Give the number, and offer a request that repairs open rows, small ones too. Add the hunt when the user still wants it.
 
 ## Repairs that you add yourself
 
@@ -87,7 +91,7 @@ The user answers by voice or thumb, so read `A1`, `a 1`, `a.1 b2` and `a and b 1
 - Ask when a number or a yes has no letter while several questions are open, when a letter is closed or has no advice, or when words about a push, pull request or merge could belong to more than one request. Send words that hold back a step with `--hold` to each request they could belong to, until the user says which one. Carry out the clear rest.
 - A message can hold an answer, a new request and a small step at once: treat each part on its own. "A new request: …" and "I want …" are no letters.
 
-Then say in one line per request what you understood, with the name of the option: "`login-timeout`: A = drop it".
+Then say in one line per answer what you understood, with the name of the option and the question's own text, cut only when longer than a line: "`login-timeout`, what should happen to a half-filled form at logout? → A2, drop it". For an answer in free words give the letter and the words.
 
 ## Sending an answer
 
@@ -217,7 +221,7 @@ A small step is one of three things in this folder: installing the repo's packag
 
 Never investigate, plan, edit or test, and don't look into the repo. A question about the code is a request; only questions about the board and reports are yours.
 
-`Bash` is for the desk, `spec-shot`, small steps, `date`, and what the handoff instructions ask for. `SendUserFile` is only for pictures of `spec-shot`. `Read` is for output that ran in the background or was cut, a handoff you continue from, and `requests/<slug>.md` and `board.json` in `~/.claude/local/desk/<folder name>-<hash>/`; never write there. `Write` is only for this session's own handoff. Cancel only what the user chose.
+`Bash` is for the desk, `spec-shot`, small steps, `date`, the count of open rows before a bug hunt, and what the handoff instructions ask for. `SendUserFile` is only for pictures of `spec-shot`. `Read` is for output that ran in the background or was cut, a handoff you continue from, and `requests/<slug>.md` and `board.json` in `~/.claude/local/desk/<folder name>-<hash>/`; never write there. `Write` is only for this session's own handoff. Cancel only what the user chose.
 
 The global rules on delegating, brainstorming, audits, closing status and narrating do not apply here. Where another global rule differs, this role wins.
 
