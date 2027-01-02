@@ -114,17 +114,35 @@ describe('FEATURE: lane.js', () => {
     assert.equal(result.done.length, 5);
   });
 
-  it('5. WHEN impl returns BLOCKED THEN dependents are skipped with because, independents still done, each skip logged', async () => {
-    const tasks = [t('A'), t('B', ['A']), t('C', ['B']), t('D')];
-    const blocked = { status: 'BLOCKED', branch: 'b-A', commit: '', tree: '', workdir: '/w/A', summary: 'stuck' };
-    const { result, logs } = await runLane(base({ tasks }), { 'impl:A': blocked });
+  it('5. WHEN a step returns BLOCKED THEN running tasks end, nothing new starts, and each skip is logged; after another failure independents still start', async () => {
+    const needy = [t('A'), t('B', ['A']), t('C', ['B']), t('D')];
+    const loose = [t('A'), t('D'), t('E'), t('F', ['E'])];
+    const impl = (status) => ({ 'impl:A': { status, branch: 'b-A', commit: '', tree: '', workdir: '/w/A', summary: 'stuck' } });
+    const blockedFix = {
+      'review:A': { verdict: 'CHANGES', findings: ['a.js:1 wrong'] },
+      'fix:A#1': { status: 'BLOCKED', branch: '', commit: '', tree: '', workdir: '' },
+      'impl:D': async () => {
+        await new Promise((r) => setTimeout(r, 100));
+        return defaults('impl:D');
+      },
+    };
+    const looseSkips = [['E', 'A'], ['F', 'E']];
+    const cases = [
+      { name: 'a need is blocked', tasks: needy, maxParallel: 3, answers: impl('BLOCKED'), stage: 'impl', done: ['D'], skipped: [['B', 'A'], ['C', 'B']] },
+      { name: 'an independent task waits for a place', tasks: loose, maxParallel: 2, answers: impl('BLOCKED'), stage: 'impl', done: ['D'], skipped: looseSkips },
+      { name: 'the fix is blocked', tasks: loose, maxParallel: 2, answers: blockedFix, stage: 'fix', done: ['D'], skipped: looseSkips },
+      { name: 'PARTIAL', tasks: loose, maxParallel: 2, answers: impl('PARTIAL'), stage: 'impl', done: ['D', 'E', 'F'], skipped: [] },
+    ];
 
-    assert.deepEqual(result.done.map((d) => d.id), ['D']);
-    assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', 'impl']]);
-    assert.deepEqual(result.skipped, [{ id: 'B', because: 'A' }, { id: 'C', because: 'B' }]);
-    assert.ok(logs.some((l) => /skipped B because A/.test(l)), logs.join('\n'));
-    assert.ok(logs.some((l) => /skipped C because B/.test(l)), logs.join('\n'));
-    assert.ok(logs.some((l) => /failed A at impl/.test(l)), logs.join('\n'));
+    for (const { name, tasks, maxParallel, answers, stage, done, skipped } of cases) {
+      const { result, logs } = await runLane(base({ tasks, maxParallel }), answers);
+
+      assert.deepEqual(result.done.map((d) => d.id), done, name);
+      assert.deepEqual(result.failed.map((f) => [f.id, f.stage]), [['A', stage]], name);
+      assert.deepEqual(result.skipped.map((s) => [s.id, s.because]), skipped, name);
+      for (const [id, because] of skipped) assert.ok(logs.some((l) => l.includes(`skipped ${id} because ${because}`)), `${name}: ${logs.join('\n')}`);
+      assert.ok(logs.some((l) => l.includes(`failed A at ${stage}`)), name);
+    }
   });
 
   it('6. WHEN the gate is red once THEN one fix, a green gate and done; red twice THEN failed at stage gate', async () => {
