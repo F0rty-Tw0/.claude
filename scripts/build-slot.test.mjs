@@ -298,7 +298,8 @@ describe('build-slot', () => {
     assert.ok(await until(() => polling.err.includes('queued'), 3000), 'the poller never queued');
     const behind = start(queued.env, ['sh', '-c', 'touch ran'], queued.dir);
     assert.ok(await until(() => childRuns(behind.pid, 'flock \\d+'), 3000), 'the call behind never waited on admit.lock');
-    assert.match(behind.err, /^build-slot: queued \(behind another call\)$/m);
+    // Polled: the line is printed first, but the look at the processes can come before this test has read it.
+    assert.ok(await until(() => /^build-slot: queued \(behind another call\)$/m.test(behind.err), 3000), behind.err);
     behind.kill('SIGTERM');
     assert.equal(await exitOf(behind, 500), 143);
     assert.equal(existsSync(join(queued.dir, 'ran')), false);
